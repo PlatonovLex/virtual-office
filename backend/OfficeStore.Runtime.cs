@@ -6,10 +6,12 @@ namespace VirtualOffice.Api;
 
 public sealed partial class OfficeStore
 {
-    private const string RunColumns = "id,work_item_id,task_id,agent_id,runtime_id,fence,attempt,status,created_at,finished_at,error,output,session_ref";
+    private const string RunColumns = "id,work_item_id,task_id,agent_id,runtime_id,fence,attempt," +
+        "CASE WHEN status='failed' AND EXISTS(SELECT 1 FROM agent_run_failure_kinds k WHERE k.run_id=agent_runs.id AND k.kind='budget') THEN 'budget' ELSE status END," +
+        "created_at,finished_at,error,output,session_ref";
     private static readonly string[] DemoStages = ["kitty", "sam", "victor", "foxy"];
     private static readonly HashSet<string> ExecutionOutcomes = new(StringComparer.Ordinal)
-        { "succeeded", "failed", "quota", "timeout", "unavailable" };
+        { "succeeded", "failed", "quota", "budget", "timeout", "unavailable" };
 
     public RuntimeRunView[] RuntimeRuns()
     {
@@ -30,10 +32,10 @@ public sealed partial class OfficeStore
     /// <summary>One permanent demo-to-real employee activation, explicitly requested by the operator.</summary>
     internal AgentView BindClaude(string? agentId) => BindLive(agentId, RuntimeBindings.Claude);
     internal AgentView BindCodex(string? agentId) => BindLive(agentId, RuntimeBindings.Codex);
-    private AgentView BindLive(string? agentId, string runtimeId)
+    internal AgentView BindLive(string? agentId, string runtimeId)
     {
         if (agentId is null || agentId != RuntimeBindings.Employee(runtimeId)) throw Bad("Этот runtime разрешён только закреплённому сотруднику.");
-        var provider = runtimeId == RuntimeBindings.Claude ? RuntimeBindings.ClaudeProvider : RuntimeBindings.CodexProvider;
+        var provider = RuntimeBindings.Provider(runtimeId);
         RecoverExpiredWork();
         return Write((connection, tx) =>
         {
@@ -52,18 +54,30 @@ public sealed partial class OfficeStore
         });
     }
 
-    internal ClaimedRun? ClaimRun(string? workItemId, string expectedRuntime = RuntimeBindings.Demo, bool ownerChat = false)
+    internal ClaimedRun? ClaimRun(string? workItemId, string expectedRuntime = RuntimeBindings.Demo, bool ownerChat = false,
+        string? teamWorkId = null, int? teamStage = null, string? productWorkId = null, int? productStage = null,
+        string? revisionWorkId = null, string? revisionId = null, int? revisionStage = null)
     {
         var live = RuntimeBindings.IsLive(expectedRuntime);
         if (expectedRuntime != RuntimeBindings.Demo && !live) throw Bad("Неизвестный runtime.");
-        if (live && string.IsNullOrWhiteSpace(workItemId)) throw Bad("Укажите конкретный workItemId для реального runtime.");
+        if ((teamWorkId is null) != (teamStage is null) || (productWorkId is null) != (productStage is null) ||
+            (revisionId is null) != (revisionStage is null) || (revisionId is null) != (revisionWorkId is null) ||
+            ((teamWorkId is not null ? 1 : 0) + (productWorkId is not null ? 1 : 0) + (revisionId is not null ? 1 : 0) > 1) ||
+            (teamWorkId is not null || productWorkId is not null || revisionId is not null) && (!live || ownerChat || workItemId is not null))
+            throw Bad("Неверный режим запуска совместной проработки.");
+        if (live && string.IsNullOrWhiteSpace(workItemId) && teamWorkId is null && productWorkId is null && revisionId is null)
+            throw Bad("Укажите конкретный workItemId для реального runtime.");
         RecoverExpiredWork();
         return Write<ClaimedRun?>((connection, tx) =>
         {
             WorkItemView? item;
-            if (workItemId is not null)
+            var teamRow = teamWorkId is not null ? AuthorizeTeamStage(connection, tx, teamWorkId, teamStage!.Value, expectedRuntime) :
+                productWorkId is not null ? AuthorizeProductStage(connection, tx, productWorkId, productStage!.Value, expectedRuntime) :
+                revisionId is not null ? AuthorizeProductRevisionStage(connection, tx, revisionWorkId!, revisionId, revisionStage!.Value, expectedRuntime) : null;
+            var requestedWorkId = teamRow?.WorkItemId ?? workItemId;
+            if (requestedWorkId is not null)
             {
-                item = FindWorkItem(connection, tx, workItemId);
+                item = FindWorkItem(connection, tx, requestedWorkId);
                 if (item.Status != "pending") throw Conflict("Элемент очереди не ожидает исполнения.");
                 if (FindTask(connection, tx, item.TaskId).Status == "done") throw Conflict("Задача уже завершена.");
                 if (Scalar(connection, tx, "SELECT id FROM work_items WHERE assignee_id=$agent AND status='running'",
@@ -76,14 +90,29 @@ public sealed partial class OfficeStore
                     SELECT w.id FROM work_items w JOIN tasks t ON t.id=w.task_id JOIN agents a ON a.id=w.assignee_id
                     WHERE w.status='pending' AND t.status <> 'done' AND a.runtime_id=$runtime AND NOT EXISTS(
                       SELECT 1 FROM work_items r WHERE r.assignee_id=w.assignee_id AND r.status='running')
+                    AND NOT EXISTS(SELECT 1 FROM team_workflow_steps s WHERE s.work_item_id=w.id)
+                    AND NOT EXISTS(SELECT 1 FROM product_workflow_steps s WHERE s.work_item_id=w.id)
+                    AND NOT EXISTS(SELECT 1 FROM product_revision_steps s WHERE s.work_item_id=w.id)
+                    AND NOT EXISTS(SELECT 1 FROM engineering_document_runs d WHERE d.work_item_id=w.id)
+                    AND NOT EXISTS(SELECT 1 FROM engineering_tasks e WHERE e.task_id=t.id)
                     ORDER BY w.rowid LIMIT 1
                     """, ("$runtime", RuntimeBindings.Demo)) as string;
                 if (nextId is null) return null;
                 item = FindWorkItem(connection, tx, nextId);
             }
             var task = FindTask(connection, tx, item.TaskId);
+            if (task.ProjectId is not null || IsEngineeringDocumentWork(connection, tx, item.Id))
+                throw Conflict("Инженерная задача недоступна для старой очереди выполнения.");
+            if (live && Scalar(connection, tx, "SELECT work_item_id FROM runtime_workflows WHERE work_item_id=$id AND status='active'", ("$id", item.Id)) is not null)
+                throw Conflict("Учебный маршрут не исполняется реальной моделью. Передайте работу явно отдельным решением.");
             var isOwnerChat = IsOwnerChatWork(connection, tx, item.Id);
             if (isOwnerChat != ownerChat) throw Conflict("Личные сообщения исполняются только через отправку в чате.");
+            if (IsTeamWorkItem(connection, tx, item.Id) != (teamRow is not null))
+                throw Conflict("Совместная проработка запускается только по согласованному маршруту.");
+            if (teamRow is null && IsTeamContextProtected(connection, tx, item.AssigneeId))
+                throw Conflict("Контекст сотрудника занят согласованным маршрутом.");
+            if (teamRow is not null && (teamRow.TaskId != task.Id || teamRow.AgentId != item.AssigneeId))
+                throw Conflict("Назначение этапа совместной проработки изменилось.");
             if (task.AssigneeId != item.AssigneeId) throw Conflict("Назначение на карточке и в очереди не совпадает.");
             var agent = ReadExecutionAgent(connection, tx, item.AssigneeId, item.TaskId);
             if (agent.RuntimeId != expectedRuntime || (live && agent.Id != RuntimeBindings.Employee(expectedRuntime)))
@@ -110,8 +139,25 @@ public sealed partial class OfficeStore
                 ("$now", run.CreatedAt), ("$session", sessionRef));
             Event(connection, tx, "runtime.started", agent.Id, null, task.Id,
                 $"{label}: запуск {run.Id}, попытка {attempt}.", origin);
+            if (teamWorkId is not null)
+            {
+                RecordTeamStageClaim(connection, tx, teamWorkId, teamStage!.Value, run);
+                task = task with { Description = TeamStagePrompt(connection, tx, teamWorkId, teamStage.Value) };
+            }
+            else if (productWorkId is not null)
+            {
+                RecordProductStageClaim(connection, tx, productWorkId, productStage!.Value, run);
+                task = task with { Description = ProductStagePrompt(connection, tx, productWorkId, productStage.Value) };
+            }
+            else if (revisionId is not null)
+            {
+                RecordProductRevisionStageClaim(connection, tx, revisionWorkId!, revisionId, revisionStage!.Value, run);
+                task = task with { Description = ProductRevisionStagePrompt(connection, tx, revisionWorkId!, revisionId, revisionStage.Value) };
+            }
             return new ClaimedRun(run, new AgentExecutionRequest(run.Id, attempt, agent, task, context, sessionRef,
-                IsConsultationWork(connection, tx, item.Id), isOwnerChat));
+                teamWorkId is not null || productWorkId is not null || revisionId is not null || IsConsultationWork(connection, tx, item.Id), isOwnerChat,
+                agent.Id == TeamProjectManager && expectedRuntime == RuntimeBindings.SamClaude &&
+                (productWorkId is not null && productStage == 2 || revisionId is not null && revisionStage == 3)));
         });
     }
 
@@ -122,6 +168,7 @@ public sealed partial class OfficeStore
         return Write((connection, tx) =>
         {
             var run = FindRun(connection, tx, runId);
+            RecordRunUsage(connection, tx, run, result.Usage);
             if (run.Status != "running") return run;
             var live = RuntimeBindings.IsLive(run.RuntimeId);
             var origin = RuntimeBindings.Origin(run.RuntimeId);
@@ -140,15 +187,22 @@ public sealed partial class OfficeStore
                 if (preservesLease)
                     _ = UpdateWorkItem(connection, tx, item, "blocked", checked(item.Fence + 1), null,
                         interrupted.Error, "work.blocked", interrupted.Error!, origin);
+                BlockEngineeringDocumentForWork(connection, tx, item.Id, EngineeringDocumentInterrupted);
                 return interrupted;
             }
 
             var outcome = ExecutionOutcomes.Contains(result.Outcome) ? result.Outcome : "failed";
+            if (outcome == "budget" && run.RuntimeId is not (RuntimeBindings.Claude or RuntimeBindings.SamClaude)) outcome = "failed";
             var output = result.Output?.Trim() ?? "";
             var sessionRef = string.IsNullOrWhiteSpace(result.SessionRef) ? run.SessionRef : result.SessionRef.Trim();
             var recipient = result.MessageToAgentId;
             var message = result.MessageText?.Trim();
             var proposal = result.Consultation;
+            var productPlanning = IsClaimedProductPlanning(connection, tx, run);
+            var engineeringRow = FindEngineeringDocument(connection, tx, run.TaskId);
+            var engineeringDocument = engineeringRow is not null && engineeringRow.WorkItemId == item.Id;
+            EngineeringDocumentProposal? engineeringProposal = null;
+            var originalOutput = output;
             if (live)
             {
                 // An opaque real session handle is never returned in the public run or stored as checkpoint text.
@@ -157,7 +211,8 @@ public sealed partial class OfficeStore
                 if (proposal is not null) proposal = proposal with { Question = RedactSession(proposal.Question, run.SessionRef, sessionRef) };
             }
             // Validate normalized text-only output before touching either the context or the queue.
-            if (outcome == "succeeded" && (output.Length is < 1 or > 4000 || sessionRef?.Length > 500 ||
+            if (outcome == "succeeded" && (output.Length < 1 || output.Length > (engineeringDocument ? EngineeringDocumentMaxOutputChars : productPlanning ? ProductPlanningMaxOutputChars : 4000) ||
+                ((productPlanning || engineeringDocument) && proposal is not null) || sessionRef?.Length > 500 ||
                 (live && (!Guid.TryParse(sessionRef, out _) || (run.SessionRef is not null && !string.Equals(run.SessionRef, sessionRef, StringComparison.OrdinalIgnoreCase)) ||
                     recipient is not null || message is not null)) ||
                 (recipient is null) != string.IsNullOrWhiteSpace(message) || message?.Length > 4000 ||
@@ -167,16 +222,29 @@ public sealed partial class OfficeStore
                 outcome = "failed";
                 output = "Адаптер вернул недопустимый текстовый результат.";
             }
+            if (engineeringDocument && outcome == "succeeded" &&
+                (!EngineeringDocumentProposalAuthorized(connection, tx, run, engineeringRow!) || originalOutput != output ||
+                 !TryParseEngineeringDocumentProposal(output, run, sessionRef, out engineeringProposal)))
+            {
+                outcome = "failed";
+                output = "Инженерное предложение не соответствует разрешённому формату или рабочее место изменилось.";
+            }
             if (outcome != "succeeded")
             {
+                if (engineeringDocument) output = "Инженерное предложение не подтверждено. Автоматического повтора нет.";
                 var error = output.Length == 0 ? "Адаптер завершился без результата." : Bound(output, 4000);
                 var failed = FinishRun(connection, tx, run, outcome, error, null, run.SessionRef);
                 _ = UpdateWorkItem(connection, tx, item, "blocked", item.Fence, null, error,
                     "work.blocked", $"{label}: исполнение остановлено; требуется явный повтор или передача.", origin);
+                BlockEngineeringDocumentForWork(connection, tx, item.Id, error);
                 return failed;
             }
 
             // The SQLite transaction is the sole commit point: run, context, message and work item are atomic.
+            var fullProductOutput = productPlanning ? output : null;
+            if (productPlanning) output = ClipProductCheckpoint(output);
+            if (engineeringProposal is not null)
+                output = $"Предложен файл {EngineeringDocumentPath}, SHA-256 {engineeringProposal.Sha256}. Файл ещё не записан; требуется подтверждение.";
             var ownerChat = IsOwnerChatWork(connection, tx, item.Id);
             AppendContextEntry(connection, tx, run.AgentId, "checkpoint", output, ownerChat ? null : task.Id, origin, null);
             if (sessionRef is not null)
@@ -189,7 +257,10 @@ public sealed partial class OfficeStore
                 InsertMessage(connection, tx, run.AgentId, recipient, message!, task.Id,
                     run.AgentId == "victor" && recipient == "foxy" ? "review.requested" : "message.sent", origin);
             var succeeded = FinishRun(connection, tx, run, "succeeded", null, output, sessionRef);
-            ProcessConsultationResult(connection, tx, succeeded, proposal, output);
+            if (fullProductOutput is not null) SaveProductOutput(connection, tx, succeeded.Id, fullProductOutput, "terminal");
+            if (engineeringProposal is not null) SaveEngineeringDocumentProposal(connection, tx, succeeded, engineeringProposal);
+            if (!engineeringDocument && !IsTeamWorkItem(connection, tx, item.Id))
+                ProcessConsultationResult(connection, tx, succeeded, proposal, output);
             if (ownerChat)
                 Event(connection, tx, "chat.answered", run.AgentId, null, task.Id, "Сотрудник ответил владельцу.", origin);
             if (live || !AdvanceDemoWorkflow(connection, tx, item, run))
@@ -215,6 +286,7 @@ public sealed partial class OfficeStore
             if (item.Status == "running" && item.Fence == run.Fence)
                 _ = UpdateWorkItem(connection, tx, item, live ? "blocked" : "pending", checked(item.Fence + 1), null,
                     interrupted.Error, live ? "work.blocked" : "work.recovered", interrupted.Error!, RuntimeBindings.Origin(run.RuntimeId));
+            BlockEngineeringDocumentForWork(connection, tx, item.Id, EngineeringDocumentInterrupted);
             return interrupted;
         });
     }
@@ -228,9 +300,12 @@ public sealed partial class OfficeStore
         return Write((connection, tx) =>
         {
             var item = FindWorkItem(connection, tx, id);
+            if (IsEngineeringDocumentWork(connection, tx, item.Id) || FindTask(connection, tx, item.TaskId).ProjectId is not null)
+                throw Conflict("Инженерная задача недоступна для передачи в старой очереди.");
             CheckFence(item, expectedFence);
             if (IsConsultationWork(connection, tx, item.Id)) throw Conflict("Адресная консультация не передаётся другому сотруднику.");
             if (IsOwnerChatWork(connection, tx, item.Id)) throw Conflict("Личное сообщение нельзя передать другому сотруднику.");
+            if (IsTeamWorkItem(connection, tx, item.Id)) throw Conflict("Маршрут совместной проработки фиксирован и не передаётся.");
             if (item.Status == "running") throw Conflict("Сначала завершите или дождитесь истечения аренды.");
             if (item.AssigneeId == assignee) throw Bad("Передача требует другого сотрудника.");
             if (FindTask(connection, tx, item.TaskId).Status == "done") throw Conflict("Задача уже завершена.");
@@ -243,6 +318,8 @@ public sealed partial class OfficeStore
 
     public WorkItemView CreateRuntimeDemoScenario() => Write((connection, tx) =>
     {
+        if (Scalar(connection, tx, "SELECT id FROM agents WHERE id IN ('kitty','sam','victor','foxy') AND runtime_id<>$demo LIMIT 1", ("$demo", RuntimeBindings.Demo)) is not null)
+            throw Conflict("Учебный маршрут недоступен после привязки его участника к реальной модели.");
         var task = InsertTask(connection, tx, Guid.NewGuid().ToString("N"),
             "ДЕМО: Китти → Сэм → Виктор → Фокси", "Проверка маршрута оркестратора; не реальная инженерная работа или независимое ревью.", "kitty", "medium");
         var id = Guid.NewGuid().ToString("N");
@@ -268,6 +345,13 @@ public sealed partial class OfficeStore
             return false;
         }
         var next = DemoStages[stage + 1];
+        if (Scalar(connection, tx, "SELECT id FROM agents WHERE id=$next AND runtime_id=$demo", ("$next", next), ("$demo", RuntimeBindings.Demo)) is null)
+        {
+            Execute(connection, tx, "UPDATE runtime_workflows SET status='cancelled' WHERE work_item_id=$id", ("$id", item.Id));
+            Event(connection, tx, "work.demo.stopped", null, null, item.TaskId,
+                "ДЕМО-маршрут остановлен перед сотрудником, закреплённым за реальной моделью. Реальных вызовов нет.", "scripted-demo");
+            return false;
+        }
         _ = ReassignWork(connection, tx, item, next, "ДЕМО: передача по учебному маршруту, без смены AI сотрудника.", "scripted-demo");
         Execute(connection, tx, "UPDATE runtime_workflows SET stage=$stage WHERE work_item_id=$id", ("$stage", stage + 1), ("$id", item.Id));
         return true;
@@ -321,9 +405,11 @@ public sealed partial class OfficeStore
         using var cmd = Command(connection, tx, """
             UPDATE agent_runs SET status=$status,finished_at=$now,error=$error,output=$output,session_ref=$session
             WHERE id=$id AND status='running' AND fence=$fence
-            """, ("$status", status), ("$now", now), ("$error", error), ("$output", output), ("$session", sessionRef),
+            """, ("$status", status == "budget" ? "failed" : status), ("$now", now), ("$error", error), ("$output", output), ("$session", sessionRef),
             ("$id", run.Id), ("$fence", run.Fence));
         if (cmd.ExecuteNonQuery() != 1) throw Conflict("Запуск уже изменён.");
+        if (status == "budget")
+            Execute(connection, tx, "INSERT INTO agent_run_failure_kinds(run_id,kind) VALUES($id,'budget')", ("$id", run.Id));
         var type = status == "succeeded" ? "runtime.succeeded" : status == "interrupted" ? "runtime.interrupted" : "runtime.failed";
         Event(connection, tx, type, run.AgentId, null, run.TaskId, $"{RuntimeBindings.Label(run.RuntimeId)}: запуск {run.Id} — {status}.", RuntimeBindings.Origin(run.RuntimeId));
         return run with { Status = status, FinishedAt = now, Error = error, Output = output, SessionRef = sessionRef };

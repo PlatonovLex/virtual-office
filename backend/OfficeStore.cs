@@ -85,7 +85,14 @@ public sealed partial class OfficeStore : IDisposable
             }
             // Runtime execution is authoritative even if the board status remains backlog/review.
             using (var cmd = Command(connection, tx, """
-                SELECT r.agent_id,r.task_id FROM agent_runs r JOIN work_items w ON w.id=r.work_item_id
+                SELECT r.agent_id,COALESCE(f.task_id,pf.task_id,rf.task_id,r.task_id) FROM agent_runs r JOIN work_items w ON w.id=r.work_item_id
+                LEFT JOIN team_workflow_steps s ON s.work_item_id=w.id
+                LEFT JOIN team_workflows f ON f.id=s.workflow_id
+                LEFT JOIN product_workflow_steps ps ON ps.work_item_id=w.id
+                LEFT JOIN team_workflows pf ON pf.id=ps.workflow_id
+                LEFT JOIN product_revision_steps rs ON rs.work_item_id=w.id
+                LEFT JOIN product_revision_rounds rr ON rr.id=rs.revision_id
+                LEFT JOIN team_workflows rf ON rf.id=rr.workflow_id
                 WHERE r.status='running' AND w.status='running' AND r.fence=w.fence AND w.lease_expires_at > $now
                 """, ("$now", Now())))
             using (var reader = cmd.ExecuteReader())
@@ -104,7 +111,7 @@ public sealed partial class OfficeStore : IDisposable
         }
     }
 
-    public TaskView CreateTask(CreateTaskRequest request)
+    public TaskView CreateTask(CreateTaskRequest request, EngineeringProject? project = null)
     {
         var title = Required(request.Title, "title", 200);
         var description = Optional(request.Description, "description", 4000);
@@ -112,13 +119,16 @@ public sealed partial class OfficeStore : IDisposable
         var priority = request.Priority?.Trim() ?? "medium";
         if (priority == "normal") priority = "medium";
         if (!Priorities.Contains(priority)) throw Bad("Неизвестный приоритет задачи.");
+        if ((request.ProjectId is null) != (project is null) ||
+            (project is not null && !string.Equals(request.ProjectId, project.Id, StringComparison.Ordinal)))
+            throw Bad("Проект задачи должен быть разрешён сервером.");
         return Write((connection, tx) =>
         {
             EnsureAgent(connection, tx, assignee);
             var task = InsertTask(connection, tx, Guid.NewGuid().ToString("N"), title, description, assignee, priority);
             Event(connection, tx, "task.created", null, assignee, task.Id, task.Title, "manual");
             Event(connection, tx, "task.assigned", null, assignee, task.Id, task.Title, "manual");
-            return task;
+            return project is null ? task : BindEngineeringTask(connection, tx, task, project);
         });
     }
 
@@ -129,6 +139,11 @@ public sealed partial class OfficeStore : IDisposable
         return Write((connection, tx) =>
         {
             if (IsOwnerChatTask(connection, tx, id)) throw Conflict("Личный разговор не является карточкой доски.");
+            if (IsTeamWorkTask(connection, tx, id)) throw Conflict("Статус совместной проработки управляется её фактическими этапами.");
+            var task = FindTask(connection, tx, id);
+            if (task.ProjectId is not null && task.Status != target &&
+                (target is "review" or "done" || FindEngineeringDocument(connection, tx, id) is not null))
+                throw Conflict("Статус инженерной задачи управляется подтверждённым исполнением; ручной переход запрещён.");
             return UpdateStatus(connection, tx, id, target, null, "manual");
         });
     }
@@ -139,7 +154,12 @@ public sealed partial class OfficeStore : IDisposable
         var to = Required(request.ToAgentId, "toAgentId", 100);
         var text = Required(request.Text, "text", 4000);
         var taskId = string.IsNullOrWhiteSpace(request.TaskId) ? null : Required(request.TaskId, "taskId", 100);
-        return Write((connection, tx) => InsertMessage(connection, tx, from, to, text, taskId, "message.sent", "manual"));
+        return Write((connection, tx) =>
+        {
+            if (taskId is not null && IsTeamWorkTask(connection, tx, taskId))
+                throw Conflict("Сообщения совместной проработки формируются только фактическими этапами.");
+            return InsertMessage(connection, tx, from, to, text, taskId, "message.sent", "manual");
+        });
     }
 
     public void DemoStep()
@@ -181,7 +201,7 @@ public sealed partial class OfficeStore : IDisposable
         using var tx = connection.BeginTransaction();
         var schema = File.ReadAllText(schemaPath);
         Execute(connection, tx, schema);
-        Execute(connection, tx, "INSERT OR IGNORE INTO settings(key,value) VALUES('schema_version','7')");
+        Execute(connection, tx, "INSERT OR IGNORE INTO settings(key,value) VALUES('schema_version','15')");
         var version = Scalar(connection, tx, "SELECT value FROM settings WHERE key='schema_version'") as string;
         if (version is "1" or "2" or "3" or "4" or "5")
         {
@@ -209,9 +229,9 @@ public sealed partial class OfficeStore : IDisposable
             // Renamed tables carried original index names until removed; restore indexes now.
             Execute(connection, tx, schema);
         }
-        else if (version is not ("6" or "7"))
+        else if (version is not ("6" or "7" or "8" or "9" or "10" or "11" or "12" or "13" or "14" or "15"))
             throw new InvalidOperationException("Unsupported office schema version.");
-        Execute(connection, tx, "UPDATE settings SET value='7' WHERE key='schema_version'");
+        Execute(connection, tx, "UPDATE settings SET value='15' WHERE key='schema_version'");
 
         Execute(connection, tx, "INSERT OR IGNORE INTO settings(key,value) VALUES('demo_step','0')");
         SeedAgent(connection, tx, "kitty", "Китти", "Product Owner",
@@ -247,6 +267,13 @@ public sealed partial class OfficeStore : IDisposable
             UPDATE work_items SET status='blocked',fence=fence+1,note='Сервер перезапущен до отправки сообщения. Автоматического повтора нет.',updated_at=$now
             WHERE status='pending' AND id IN (SELECT work_item_id FROM owner_chat_turns)
             """, ("$now", Now()));
+        RecoverEngineeringWorkspaces(connection, tx);
+        RecoverEngineeringDocuments(connection, tx);
+        RecoverTeamWorkflows(connection, tx);
+        RecoverProductWorkflows(connection, tx);
+        RecoverProductRevisions(connection, tx);
+        RouteCompletedTeamWorkToProductReview(connection, tx);
+        RouteRejectedProductWorkToRevision(connection, tx);
         tx.Commit();
     }
 
@@ -276,6 +303,8 @@ public sealed partial class OfficeStore : IDisposable
     {
         var task = FindTask(connection, tx, id);
         if (target == task.Status) return task;
+        if (task.ProjectId is not null && target == "done")
+            throw Conflict("Инженерную задачу нельзя завершить без инженерных проверок.");
         if (!CanTransition(task.Status, target)) throw Bad($"Недопустимый переход {task.Status} → {target}.");
         var now = Now();
         Execute(connection, tx, "UPDATE tasks SET status=$status, updated_at=$now WHERE id=$id",
@@ -316,7 +345,7 @@ public sealed partial class OfficeStore : IDisposable
     private static TaskView FindTask(SqliteConnection connection, SqliteTransaction tx, string id)
     {
         using var cmd = Command(connection, tx,
-            "SELECT id,title,description,status,assignee_id,priority,created_at,updated_at FROM tasks WHERE id=$id",
+            "SELECT t.id,t.title,t.description,t.status,t.assignee_id,t.priority,t.created_at,t.updated_at,e.project_id,e.state,f.id,f.status FROM tasks t LEFT JOIN engineering_tasks e ON e.task_id=t.id LEFT JOIN team_workflows f ON f.task_id=t.id WHERE t.id=$id",
             ("$id", id));
         using var reader = cmd.ExecuteReader();
         return reader.Read() ? ReadTask(reader) : throw new OfficeApiException(404, "Задача не найдена.");
@@ -325,7 +354,15 @@ public sealed partial class OfficeStore : IDisposable
     private static TaskView[] ReadTasks(SqliteConnection connection, SqliteTransaction tx)
     {
         using var cmd = Command(connection, tx,
-            "SELECT id,title,description,status,assignee_id,priority,created_at,updated_at FROM tasks WHERE id NOT IN (SELECT task_id FROM owner_chat_turns) ORDER BY rowid");
+            """
+            SELECT t.id,t.title,t.description,t.status,t.assignee_id,t.priority,t.created_at,t.updated_at,e.project_id,e.state,f.id,f.status
+            FROM tasks t LEFT JOIN engineering_tasks e ON e.task_id=t.id LEFT JOIN team_workflows f ON f.task_id=t.id
+            WHERE t.id NOT IN (SELECT task_id FROM owner_chat_turns)
+                AND NOT EXISTS(SELECT 1 FROM team_workflow_steps s WHERE s.task_id=t.id AND s.stage>1)
+                AND NOT EXISTS(SELECT 1 FROM product_workflow_steps s WHERE s.task_id=t.id)
+                AND NOT EXISTS(SELECT 1 FROM product_revision_steps s WHERE s.task_id=t.id)
+            ORDER BY t.rowid
+            """);
         using var reader = cmd.ExecuteReader();
         var result = new List<TaskView>();
         while (reader.Read()) result.Add(ReadTask(reader));
@@ -334,7 +371,8 @@ public sealed partial class OfficeStore : IDisposable
 
     private static TaskView ReadTask(SqliteDataReader reader) =>
         new(reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetString(3),
-            reader.GetString(4), reader.GetString(5), reader.GetString(6), reader.GetString(7));
+            reader.GetString(4), reader.GetString(5), reader.GetString(6), reader.GetString(7),
+            NullableString(reader, 8), NullableString(reader, 9), NullableString(reader, 10), NullableString(reader, 11));
 
     private static void EnsureAgent(SqliteConnection connection, SqliteTransaction tx, string id)
     {

@@ -20,7 +20,10 @@ public sealed partial class OfficeStore
         return Write((connection, tx) =>
         {
             var task = FindTask(connection, tx, taskId);
+            if (task.ProjectId is not null)
+                throw Conflict("Инженерная задача не может исполняться в текстовой очереди или DEMO.");
             if (IsOwnerChatTask(connection, tx, taskId)) throw Conflict("Личные сообщения отправляются только из чата.");
+            if (IsTeamWorkTask(connection, tx, taskId)) throw Conflict("Совместная проработка не исполняется в обычной очереди.");
             var existing = Scalar(connection, tx, "SELECT id FROM work_items WHERE task_id=$task", ("$task", taskId)) as string;
             // A repeated request is idempotent even if the task was advanced meanwhile.
             if (existing is not null) return FindWorkItem(connection, tx, existing);
@@ -45,7 +48,12 @@ public sealed partial class OfficeStore
         return Write((connection, tx) =>
         {
             var item = FindWorkItem(connection, tx, id);
+            if (IsEngineeringDocumentWork(connection, tx, id) || FindTask(connection, tx, item.TaskId).ProjectId is not null)
+                throw Conflict("Инженерная задача недоступна для старой очереди.");
             if (IsOwnerChatWork(connection, tx, id)) throw Conflict("Личные сообщения исполняются только из чата.");
+            if (IsTeamWorkItem(connection, tx, id)) throw Conflict("Аренда этапа совместной проработки принадлежит её оркестратору.");
+            if (IsTeamContextProtected(connection, tx, item.AssigneeId))
+                throw Conflict("Сотрудник участвует в активной совместной проработке. Дождитесь её завершения.");
             CheckFence(item, fence);
             if (item.Status != "pending") throw Conflict("Элемент очереди не ожидает исполнения.");
             if (FindTask(connection, tx, item.TaskId).Status == "done") throw Conflict("Задача уже завершена.");
@@ -66,7 +74,10 @@ public sealed partial class OfficeStore
         return Write((connection, tx) =>
         {
             var item = FindWorkItem(connection, tx, id);
+            if (IsEngineeringDocumentWork(connection, tx, id) || FindTask(connection, tx, item.TaskId).ProjectId is not null)
+                throw Conflict("Инженерная задача недоступна для старой очереди.");
             if (IsOwnerChatWork(connection, tx, id)) throw Conflict("Личные сообщения исполняются только из чата.");
+            if (IsTeamWorkItem(connection, tx, id)) throw Conflict("Результат этапа определяется только фактическим запуском.");
             CheckFence(item, fence);
             if (item.Status != "running" || item.LeaseExpiresAt is null ||
                 DateTimeOffset.Parse(item.LeaseExpiresAt, CultureInfo.InvariantCulture) <= DateTimeOffset.UtcNow)
@@ -88,7 +99,10 @@ public sealed partial class OfficeStore
         return Write((connection, tx) =>
         {
             var item = FindWorkItem(connection, tx, id);
+            if (IsEngineeringDocumentWork(connection, tx, id) || FindTask(connection, tx, item.TaskId).ProjectId is not null)
+                throw Conflict("Инженерная задача недоступна для старой очереди.");
             if (IsOwnerChatWork(connection, tx, id)) throw Conflict("Личные сообщения не повторяются автоматически или через очередь.");
+            if (IsTeamWorkItem(connection, tx, id)) throw Conflict("Этап совместной проработки нельзя повторять через очередь.");
             CheckFence(item, fence);
             if (item.Status != "blocked") throw Conflict("Повтор доступен только для заблокированного элемента.");
             if (FindTask(connection, tx, item.TaskId).Status == "done") throw Conflict("Задача уже завершена.");
@@ -121,6 +135,19 @@ public sealed partial class OfficeStore
             var note = live ? reason + ": исход внешнего запуска неизвестен, автоматический повтор запрещён." : reason;
             _ = UpdateWorkItem(connection, tx, item, live ? "blocked" : "pending", checked(item.Fence + 1), null, note,
                 live ? "work.blocked" : "work.recovered", note + ": прежний fence недействителен.", origin);
+            var workflowId = Scalar(connection, tx, "SELECT workflow_id FROM team_workflow_steps WHERE work_item_id=$id",
+                ("$id", item.Id)) as string;
+            if (workflowId is not null)
+                _ = BlockTeamWorkInTransaction(connection, tx, workflowId, "interrupted");
+            var productId = Scalar(connection, tx, "SELECT workflow_id FROM product_workflow_steps WHERE work_item_id=$id",
+                ("$id", item.Id)) as string;
+            if (productId is not null)
+                _ = BlockProductWorkInTransaction(connection, tx, productId, "interrupted");
+            var revisionId = Scalar(connection, tx, "SELECT revision_id FROM product_revision_steps WHERE work_item_id=$id",
+                ("$id", item.Id)) as string;
+            if (revisionId is not null)
+                _ = BlockProductRevisionInTransaction(connection, tx, revisionId, "interrupted");
+            BlockEngineeringDocumentForWork(connection, tx, item.Id, EngineeringDocumentInterrupted);
         }
     }
 
@@ -148,7 +175,15 @@ public sealed partial class OfficeStore
 
     private static WorkItemView[] ReadWorkItems(SqliteConnection connection, SqliteTransaction tx)
     {
-        using var cmd = Command(connection, tx, $"SELECT {WorkColumns} FROM work_items WHERE id NOT IN (SELECT work_item_id FROM owner_chat_turns) ORDER BY rowid");
+        using var cmd = Command(connection, tx, $"""
+            SELECT {WorkColumns} FROM work_items
+            WHERE id NOT IN (SELECT work_item_id FROM owner_chat_turns)
+                AND NOT EXISTS(SELECT 1 FROM team_workflow_steps s WHERE s.work_item_id=work_items.id)
+                AND NOT EXISTS(SELECT 1 FROM product_workflow_steps s WHERE s.work_item_id=work_items.id)
+                AND NOT EXISTS(SELECT 1 FROM product_revision_steps s WHERE s.work_item_id=work_items.id)
+                AND NOT EXISTS(SELECT 1 FROM engineering_document_runs d WHERE d.work_item_id=work_items.id)
+            ORDER BY rowid
+            """);
         using var reader = cmd.ExecuteReader();
         var result = new List<WorkItemView>();
         while (reader.Read()) result.Add(ReadWorkItem(reader));

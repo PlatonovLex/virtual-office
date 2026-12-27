@@ -14,7 +14,7 @@ for(const m of html.matchAll(/(?:src|href)="([^"#]+)"/g)) {
   await access(new URL(`../frontend/${m[1]}`,import.meta.url));
 }
 for(const name of ['Китти','Сэм','Сквирри','Анна','Стив','Виктор','Фокси','Луис']) assert(js.includes(name),`Missing name ${name}`);
-for(const file of ['frontend/app.js','preview.mjs','qa/smoke.mjs','qa/context-smoke.mjs','qa/queue-smoke.mjs','qa/runtime-smoke.mjs','qa/claude-smoke.mjs','qa/consultation-smoke.mjs','qa/codex-smoke.mjs','qa/owner-chat-smoke.mjs','qa/frontend-http.mjs','qa/browser-smoke.mjs','qa/static-check.mjs']) {
+for(const file of ['frontend/app.js','frontend/engineering.js','frontend/engineering-task.js','frontend/team-work.js','qa/engineering-smoke.mjs','qa/workspace-smoke.mjs','preview.mjs','qa/smoke.mjs','qa/context-smoke.mjs','qa/queue-smoke.mjs','qa/runtime-smoke.mjs','qa/claude-smoke.mjs','qa/consultation-smoke.mjs','qa/codex-smoke.mjs','qa/owner-chat-smoke.mjs','qa/frontend-http.mjs','qa/browser-smoke.mjs','qa/static-check.mjs']) {
   const result=spawnSync(process.execPath,['--check',file],{cwd:root,encoding:'utf8'});
   assert.equal(result.status,0,`${file}: ${result.stderr}`);
 }

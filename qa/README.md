@@ -101,3 +101,50 @@ See [evidence.md](evidence.md) for actual executions.
 
 ## V7 direct chat
 The existing run-claude-isolated.ps1 also runs owner-chat-smoke.mjs and verifies both employees, idempotency, context isolation, hidden task/work records and persistence after restart. It configures only the compiled CLI fixture on a disposable database and rejects port 5187.
+
+## V8.1 local engineering workspaces
+
+`qa/workspace-isolated.ps1` runs native Git against a disposable synthetic repository only, with isolated DB/port and real providers disabled. Covers default-off policy, allowlist/role/status and legacy queue guards, pinned committed non-HEAD base, independent worktrees, idempotency, redacted failures, interruption recovery and additive V7→V8 migration. Never run on port 5187. `-NegativeOnly` deliberately skips normal successful cloning/checkout and uses synthetic reserved-state data only in the disposable DB; it cannot pass the full native acceptance. See evidence.md for actual results. `frontend/tests/engineering-task-logic.mjs` covers the UI using mock HTTP and DOM; it is not a browser acceptance test.
+
+## V8.2 bounded team work
+
+`qa/team-work-isolated.ps1` uses only freshly compiled fake native CLI processes and a disposable DB/port (15230 by default; never 5187). Covers fixed live-route employee bindings, exactly three sequential calls, session separation, task/previous-output sharing, handoff events, protected lease/queue, idempotence, quota stop, crash/restart, and V8→V9 exact prior-table preservation. No provider auth, model quotas or real live response are verified. `frontend/tests/team-work-logic.mjs` tests UI with mock HTTP/DOM and qa/browser-smoke.mjs checks disconnected/demo guarding when browser is available. The workspace negative suite supports final V9 schema; no positive clone test in the restricted session.
+
+## V8.3 token accounting
+
+```powershell
+powershell -NoProfile -File qa/token-usage-isolated.ps1 -Port 15232
+```
+
+The isolated runner configures only a freshly built fake native CLI with a unique database under `qa/.runs/`. It verifies additive V9 → V10 migration with historical real runs whose usage stays unknown, persistence of both providers' reported token fields and normalized totals, partial quota usage, DEMO exclusion, no duplicate consumption records on conflicting dispatch, read-only local reports, and exact day/week/month boundaries in Asia/Tbilisi (including exclusive end, known zero, failed attempts and restart). A second disposable database tests exact raw-JSON aggregation above `Int64.MaxValue`. It rejects port 5187 and may reuse a compiled V8.3 API DLL only from `qa/.runs/`. No provider account, subscription, real output or live usage response is tested.
+
+## V8.4 four fixed roles and product workflow
+
+```powershell
+.\qa\product-work-isolated.ps1 -Port 15242
+```
+
+Freshly compiled fake CLI only, test directories and dummy credential metadata markers inside qa/.runs. Tests missing independent auth while existing slots stay available, explicit binding and cross-employee rejection, no converting old script demo into paid invocation, separate role context/session/direct chats and reported usage, explicit bounded PO/PM dispatch, approval and atomic backlog insert, revision and malformed PO, invalid PM batch all-or-none, local API guards, idempotent repeats, crash during Sam after valid PO followed by restart/blocked/no replay, SQLite integrity/FK. No actual authorization, provider account, production SQLite, Git mutation or browser acceptance. Run existing team/token/workspace regression suites with V8.4/v11. The native positive Git clone remains a separately blocked acceptance.
+## V8.5 explicit product revision / V12 migration
+
+```powershell
+.\qa\product-revision-isolated.ps1
+```
+
+Disposable run directory in `qa/.runs`, fake provider only, separate loopback port 15243 (production 5187 refused). Compiles API and synthetic CLI, verifies initial PO reason and return to Steve, reconstructs V11 rejected-plan database and checks exactly-once V12 routing without provider calls or rewriting original run outputs. Explicit revision accepts only checked round/client UUID; Steve→Kitty→Sam runs once if Kitty approves, another rejection permits a later explicit round. Checks all stage roles and isolated native-session/context markers, real-fixture feedback and revised plan, immutable initial evidence, hidden tasks and generic-route guards, concurrent/stale/replay guards, validated atomic PM backlog and no partial invalid PM cards, crash during PM followed by blocked/no retry after restart, SQLite integrity. Does not consume real subscription quota or access production.
+
+## V8.7 structured Sam results / V14 migration and explicit recovery
+
+```powershell
+.\qa\product-revision-isolated.ps1
+.\qa\product-work-isolated.ps1
+.\qa\token-usage-isolated.ps1
+```
+
+The revision suite now reconstructs a disposable V13 blocked PM stage with a successful clipped run and a matching synthetic native transcript in its dedicated Sam config. It checks V14 migration without changing the original run/checkpoint, exact six-card recovery in the same round without new provider calls, missing/tampered/ambiguous/wrong-session/time/cwd/model/tool transcript rejection, and concurrent/stale replay guards. The fresh structured-answer tests verify fenced JSON longer than 4,000 characters and full six-card descriptions, with a separately stored complete payload and bounded ordinary context checkpoint; malformed, extra prose, duplicate titles, invalid assignee, and >12,000-character responses leave the board unchanged. The initial PO→PM route also tests six-card long results, and existing token-meter, role/session, crash/restart and SQLite integrity assertions remain active. All transcript data, native binaries, and database files are synthetic and isolated under `qa/.runs`.
+
+## V8.8 GitHub and engineering readiness
+
+- `Test-Virtual-Office-GitHub.cmd` in the normal Windows user session runs `qa/github-readiness.ps1`. It checks the exact registered GitHub origin and local committed `main` without updating the real source or index, reports whether the source is dirty, and tries a **synthetic** independent local Git clone, pinned to committed main with the dirty/untracked source excluded. On denial the fixture stops; no retry, permission change or fallback shell.
+- The launcher asks separately whether to check authenticated **read** access to the fixed GitHub repository. Choose **N** to stay offline; choose **Y** to use `git ls-remote` with noninteractive SSH, already trusted host key and native existing credentials. It does not read private-key/token contents, assume write rights, establish rulesets, push anything, or update local refs. A successful read proves remote `main` reachability only; compare its returned commit to local committed `main` and independently check branch protection and write authorization later.
+- `qa/workspace-isolated.ps1 -Port 15253 -NegativeOnly` now also verifies the V8.8 owner attachment/clarification endpoint in a disposable DB: existing untouched Developer/Tech Lead backlog card, no added task/AI run/workspace, exact original ID/description, idempotent concurrent replay, stale/conflicting/wrong-role/status/queue/project/hidden-chat and HTTP guards, restart and V7→V14 migration. The positive native **office API** workspace acceptance still requires running the same suite without `-NegativeOnly` in a normal Windows environment with allowed Git process/metadata access. Passing the standalone synthetic clone does not establish that API acceptance, remote push, or actual agent code execution.

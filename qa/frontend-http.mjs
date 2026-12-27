@@ -9,6 +9,9 @@ try{
     ['/','index.html',/^text\/html\b/i],
     ['/app.css','app.css',/^text\/css\b/i],
     ['/app.js','app.js',/^(?:text|application)\/(?:javascript|ecmascript)\b/i],
+    ['/engineering.js','engineering.js',/^(?:text|application)\/(?:javascript|ecmascript)\b/i],
+    ['/engineering-task.js','engineering-task.js',/^(?:text|application)\/(?:javascript|ecmascript)\b/i],
+    ['/team-work.js','team-work.js',/^(?:text|application)\/(?:javascript|ecmascript)\b/i],
   ]){
     const response=await fetch(new URL(route,base),{signal:AbortSignal.timeout(10_000)});
     assert.equal(response.status,200,`${route} must return HTTP 200`);

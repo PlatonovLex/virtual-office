@@ -28,6 +28,8 @@ public sealed partial class OfficeStore
         if (request.ExpectedRevision is null or < 0) throw Bad("expectedRevision обязателен и не может быть отрицательным.");
         return Write((connection, tx) =>
         {
+            if ((taskId is not null && IsTeamWorkTask(connection, tx, taskId)) || IsTeamContextProtected(connection, tx, agentId))
+                throw Conflict("Контекст активной совместной проработки не редактируется вручную.");
             AppendContextEntry(connection, tx, agentId, kind, text, taskId, "manual", request.ExpectedRevision);
             return ReadContext(connection, tx, agentId);
         });

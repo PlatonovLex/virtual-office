@@ -91,3 +91,45 @@ The standalone native Codex adapter is available only through explicit configura
 ## V7 Owner chat
 
 POST /api/chat/{agentId} receives clientTurnId (UUID) and text. Same-origin loopback JSON, fixed provider identity, one explicit dispatch; SQLite schema 7 adds owner_chat_turns, hides its internal task/work items from board and queue. The conversation returns persisted reply, error, status and provenance. Duplicate IDs never relaunch; shutdown/crash recovery blocks interrupted runs. No real provider is called by polling or startup.
+
+## V8.0 Engineering project diagnostics
+
+The **Projects** view uses `GET /api/engineering/projects` and an explicitly clicked `POST /api/engineering/projects/{id}/preflight` with JSON `{}`. Both require loopback/local Host and reject foreign Origins. No repository writes, model calls, remote connections, task execution or raw Git command endpoints are implemented. The diagnostic checks an ordinary standalone repo's root, effective fetch/push origin, branch/HEAD and dirty status (ignores submodule internals). It cannot establish write access or authentication.
+
+Configuration is a startup snapshot. Set `VirtualOffice:Engineering:Projects` via normal .NET configuration; optionally specify the absolute installed `VirtualOffice:Engineering:GitExecutable`. If no engineering startup section is supplied, the service looks for `engineering-projects.json` next to its SQLite database (ignored local data, not committed). It reads only engineering settings from that file. Explicit `VirtualOffice:Engineering:Enabled=false` disables the whole module even if the local file exists. Missing configuration yields an empty list; malformed or invalid configurations fail closed without shutting down the office. Example, with illustrative paths/remote:
+
+```json
+{
+  "VirtualOffice": {
+    "Engineering": {
+      "GitExecutable": "C:\\Program Files\\Git\\cmd\\git.exe",
+      "Projects": [
+        {
+          "Id": "example-project",
+          "Name": "Example Project",
+          "RepositoryPath": "C:\\Projects\\example-project",
+          "RemoteUrl": "git@github.com:example-owner/example-project.git",
+          "BaseBranch": "main"
+        }
+      ]
+    }
+  }
+}
+```
+
+The local config is operator-owned and must remain in its protected local directory. Only explicitly configured local non-reparse repositories and GitHub URLs without credentials are supported. The app does not modify Windows or sandbox permissions.
+
+### V8.1 task binding and local workspaces
+
+- `POST /api/tasks` optionally accepts `projectId` from the engineering allowlist. Project association is immutable. `GET /api/office` exposes projectId/workspaceState on these cards.
+- `GET /api/engineering/capabilities` reports whether local preparation is enabled. By default it is disabled; the operator may explicitly set `VirtualOffice:Engineering:AllowWorkspaceCreation=true` in the same scoped startup configuration.
+- `GET /api/engineering/tasks/{id}` returns the persisted workspace state, assignee, and verified branch/base hash. `POST /api/engineering/tasks/{id}/workspace` with JSON `{}` explicitly prepares one reserved, unique independent local clone, for Developer/Tech Lead in backlog or in_progress. No arbitrary path, command, branch, remote or executable is accepted from the API. The clone is stored next to the SQLite database under `engineering-workspaces/<workspaceId>`, using committed local base branch only; the task branch is `vo/task-<taskId>`. The source repository is not modified. When nested under source the workspace root must already be ignored and untracked.
+- Reservation and completion are durable; duplicate requests do not clone again. On interruption or error the reservation becomes blocked without auto-retry or reuse. Existing/partial directories are never overwritten or deleted by the app. A ready record describes the last verification, not live disk integrity.
+- The strict MVP rejects unsafe/unusual local Git metadata and unsupported checkout trees (including links, submodules and ambiguous Windows names). All provisioning is local; no fetch, push, provider requests or model workspace access. Legacy text queue and manual Done are prohibited for engineering tasks. Actual runtime editing, testing, remote authentication, commit/push, audit and PR gates remain planned.
+
+### V8.2 bounded technical team work
+
+- `GET /api/team-work/capabilities` checks the configured native adapters / exact permanent employee bindings and dispatcher busy status. It never makes a provider call or guarantees valid auth/quota.
+- `GET /api/team-work` and `GET /api/team-work/{id}` return persisted workflows, latest first, with three steps (fixed Steve/Anna/Steve, result/error state and public run IDs). No calls or dispatch on GET.
+- `POST /api/team-work` accepts strict local/same-origin JSON `{clientId,title,description}` (UUID, title ≤150, text ≤3000), initiated explicitly by the operator. Browser shows a consent for up to three calls and shares task text plus bounded preceding answers with the two named colleagues. One durable UUID is idempotent; changed content conflicts. The server holds its existing exclusive dispatch for the full sequence; each live call uses the same existing 90s deadline, separate employee context/session, and lease/fence. Browser disconnect after acceptance does not cancel the run. No retries or continuation on restart; error/quota blocks subsequent stages and preserves proven prior results.
+- One root task appears on the board; intermediate tasks/work items are not exposed through ordinary queue manipulation. Two actual directed handoffs trigger office movement. Success stores the technical plan and moves the card to Review, not Done. The feature is planning only; no repository files or tools are accessed, no tests/Git/push. The text itself is not a proof of code quality.

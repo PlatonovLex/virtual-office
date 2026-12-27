@@ -108,6 +108,8 @@ using (var client = new HttpClient(new MockHandler((_, _) => throw new InvalidOp
 Console.WriteLine($"PASS {passes} adapter contract groups; all HTTP mocked; no real provider contacted.");
 await ClaudeCodeContract.RunAsync();
 CodexCliContract.Run();
+await FourNativeSlotsContract.RunAsync();
+await VictorNativeSlotContract.RunAsync();
 
 sealed class MockHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> respond) : HttpMessageHandler
 {

@@ -1,4 +1,5 @@
 using System.Net;
+using System.Text.Json;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.Extensions.FileProviders;
 using VirtualOffice.Api;
@@ -18,6 +19,26 @@ builder.Services.AddSingleton<IAgentRuntimeAdapter, DeterministicDemoAdapter>();
 builder.Services.AddSingleton<IAgentExecutionAdapter, DeterministicExecutionAdapter>();
 builder.Services.AddSingleton(sp => new ClaudeRuntimeCapability(ClaudeCodeRuntimeAdapter.TryCreate(sp.GetRequiredService<IConfiguration>())));
 builder.Services.AddSingleton(sp => new CodexRuntimeCapability(CodexCliRuntimeAdapter.TryCreate(sp.GetRequiredService<IConfiguration>())));
+builder.Services.AddSingleton(sp => new KittyCodexRuntimeCapability(CodexCliRuntimeAdapter.TryCreate(sp.GetRequiredService<IConfiguration>(), kitty: true)));
+builder.Services.AddSingleton(sp => new VictorCodexRuntimeCapability(CodexCliRuntimeAdapter.TryCreate(sp.GetRequiredService<IConfiguration>(), victor: true)));
+builder.Services.AddSingleton(sp => new SamClaudeRuntimeCapability(ClaudeCodeRuntimeAdapter.TryCreate(sp.GetRequiredService<IConfiguration>(), sam: true)));
+builder.Services.AddSingleton(sp => new EngineeringSettings(sp.GetRequiredService<IConfiguration>(), backendPath));
+builder.Services.AddSingleton(sp => new EngineeringProjectRegistry(sp.GetRequiredService<EngineeringSettings>().RequireConfiguration()));
+builder.Services.AddSingleton(sp => new GitRepositoryGateway(sp.GetRequiredService<EngineeringSettings>().RequireConfiguration()));
+builder.Services.AddSingleton(sp =>
+{
+    var settings = sp.GetRequiredService<IConfiguration>();
+    var dbPath = Path.GetFullPath(settings["VirtualOffice:DbPath"] ?? Path.Combine(backendPath, "data", "virtual-office.db"));
+    return new EngineeringWorkspaceProvisioner(sp.GetRequiredService<EngineeringSettings>().RequireConfiguration(),
+        sp.GetRequiredService<GitRepositoryGateway>(), Path.GetDirectoryName(dbPath)!);
+});
+builder.Services.AddSingleton(sp =>
+{
+    var settings = sp.GetRequiredService<IConfiguration>();
+    var dbPath = Path.GetFullPath(settings["VirtualOffice:DbPath"] ?? Path.Combine(backendPath, "data", "virtual-office.db"));
+    return new EngineeringDocumentGateway(sp.GetRequiredService<EngineeringSettings>().RequireConfiguration(),
+        sp.GetRequiredService<GitRepositoryGateway>(), Path.GetDirectoryName(dbPath)!);
+});
 builder.Services.AddSingleton<RuntimeOrchestrator>();
 builder.Services.AddHostedService<RuntimeOrchestrator>(sp => sp.GetRequiredService<RuntimeOrchestrator>());
 var managedInstance = builder.Configuration["VirtualOffice:ManagedHost:Instance"];
@@ -52,7 +73,16 @@ app.Use(async (context, next) =>
 // direct loopback API clients may omit Origin, but browser cross-site requests are rejected.
 app.Use(async (context, next) =>
 {
-    if (context.Request.Path.StartsWithSegments("/api/runtime/claude") || context.Request.Path.StartsWithSegments("/api/runtime/codex") ||
+    if (context.Request.Path.StartsWithSegments("/api/engineering") ||
+        context.Request.Path.StartsWithSegments("/api/team-work") ||
+        context.Request.Path.StartsWithSegments("/api/usage"))
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        RequireLocalLiveRequest(context, !HttpMethods.IsGet(context.Request.Method));
+    }
+    else if (context.Request.Path.StartsWithSegments("/api/runtime/claude") || context.Request.Path.StartsWithSegments("/api/runtime/codex") ||
+        context.Request.Path.StartsWithSegments("/api/runtime/kitty-codex") || context.Request.Path.StartsWithSegments("/api/runtime/sam-claude") ||
+        context.Request.Path.StartsWithSegments("/api/runtime/victor-codex") ||
         context.Request.Path.StartsWithSegments("/api/chat") ||
         (HttpMethods.IsPost(context.Request.Method) && context.Request.Path.StartsWithSegments("/api/consultations")))
         RequireLocalLiveRequest(context);
@@ -74,8 +104,123 @@ else
     app.MapGet("/", () => Results.Ok(new { name = "Virtual Office", mode = "demo", office = "/api/office" }));
 }
 
-app.MapGet("/api/health", () => Results.Ok(new { status = "ok", mode = "demo", build = "V7.1", managedInstance, pid = Environment.ProcessId }));
+app.MapGet("/api/health", () => Results.Ok(new { status = "ok", mode = "demo", build = "V8.9", managedInstance, pid = Environment.ProcessId }));
 app.MapGet("/api/office", () => store.Snapshot());
+app.MapGet("/api/usage", (string? period) => store.ReportUsage(period));
+// The bounded discussion is launched only by an explicit local JSON POST.
+// The server fixes the order and identities; GETs are read-only. No repository
+// access, engineering acceptance or additional calls are implied by this route.
+app.MapGet("/api/team-work/capabilities", () => runtime.TeamCapability());
+app.MapGet("/api/team-work/product-capabilities", () => runtime.ProductCapability());
+app.MapGet("/api/team-work/revision-capabilities", () => runtime.RevisionCapability());
+app.MapGet("/api/team-work/pm-recovery-capabilities", () => runtime.PmRecoveryCapability());
+app.MapGet("/api/team-work", () => store.TeamWorks());
+app.MapGet("/api/team-work/{id}", (string id) => store.TeamWork(id));
+app.MapGet("/api/team-work/{id}/product-review", (string id) => store.ProductWork(id));
+app.MapPost("/api/team-work/{id}/product-review", async (string id, JsonElement request, CancellationToken cancellationToken) =>
+{
+    // The caller authorizes only the fixed, bounded workflow. No caller-supplied prompt, model, tool or recipient.
+    if (request.ValueKind != JsonValueKind.Object || request.EnumerateObject().Any())
+        throw new OfficeApiException(400, "Ожидается пустой JSON-объект.");
+    return Results.Ok(await runtime.ProductWorkAsync(id, cancellationToken));
+});
+app.MapPost("/api/team-work/{id}/product-revision", async (string id, JsonElement request, CancellationToken cancellationToken) =>
+{
+    // Strict scope: no caller-supplied instructions or recipients, and no ambiguous replay key.
+    if (request.ValueKind != JsonValueKind.Object || request.EnumerateObject().Count() != 2 ||
+        !request.TryGetProperty("clientId", out var clientId) || clientId.ValueKind != JsonValueKind.String ||
+        !Guid.TryParseExact(clientId.GetString(), "D", out var clientGuid) || clientGuid == Guid.Empty ||
+        !request.TryGetProperty("expectedRound", out var expectedRound) || expectedRound.ValueKind != JsonValueKind.Number ||
+        !expectedRound.TryGetInt32(out var round) || round < 0)
+        throw new OfficeApiException(400, "Укажите clientId (UUID) и expectedRound (номер предыдущего раунда).");
+    return Results.Ok(await runtime.ProductRevisionAsync(id, new ProductRevisionRequest(clientGuid.ToString("D"), round), cancellationToken));
+});
+app.MapPost("/api/team-work/{id}/recover-pm", async (string id, JsonElement request, CancellationToken cancellationToken) =>
+{
+    // Only the existing round can be recovered; the caller cannot supply any result,
+    // native session, payload, filesystem path, provider or task definition.
+    if (request.ValueKind != JsonValueKind.Object || request.EnumerateObject().Count() != 1 ||
+        !request.TryGetProperty("expectedRound", out var expectedRound) || expectedRound.ValueKind != JsonValueKind.Number ||
+        !expectedRound.TryGetInt32(out var round) || round <= 0)
+        throw new OfficeApiException(400, "Укажите expectedRound — номер текущего раунда доработки.");
+    return Results.Ok(await runtime.RecoverPmAsync(id, round, cancellationToken));
+});
+app.MapPost("/api/team-work", async (TeamWorkRequest request, CancellationToken cancellationToken) =>
+    Results.Ok(await runtime.TeamWorkAsync(request, cancellationToken)));
+// Diagnostic-only engineering API. The caller can select an allowlisted project, never supply
+// a working directory, executable, remote, arguments or perform repository mutations.
+app.MapGet("/api/engineering/projects", (EngineeringProjectRegistry projects) => Results.Ok(projects.List()));
+app.MapPost("/api/engineering/projects/{id}/preflight", async (string id, EngineeringProjectRegistry projects,
+    GitRepositoryGateway git, CancellationToken cancellationToken) =>
+    Results.Ok(await git.PreflightAsync(projects.Get(id), cancellationToken)));
+app.MapGet("/api/engineering/capabilities", (EngineeringWorkspaceProvisioner workspaces, EngineeringDocumentGateway documents) =>
+    Results.Ok(new { workspaceCreationEnabled = workspaces.Enabled, backlogBindingEnabled = true,
+        documentEngineering = runtime.EngineeringDocumentCapability(documents) }));
+app.MapGet("/api/engineering/tasks/{id}", (string id) => Results.Ok(store.GetEngineeringTask(id)));
+app.MapGet("/api/engineering/tasks/{id}/document", (string id) => Results.Ok(new { document = store.GetEngineeringDocument(id) }));
+app.MapPost("/api/engineering/tasks/{id}/document/propose", async (string id, JsonElement request,
+    EngineeringProjectRegistry projects, EngineeringDocumentGateway documents, CancellationToken cancellationToken) =>
+{
+    var fields = ReadEngineeringFields(request, "clientId", "expectedWorkspaceId");
+    if (!Guid.TryParseExact(fields["clientId"], "D", out var clientId) || clientId == Guid.Empty || !IsEngineeringHex(fields["expectedWorkspaceId"], 32))
+        throw new OfficeApiException(400, "Нужны clientId (UUID) и ID текущей рабочей копии.");
+    var task = store.GetEngineeringTask(id);
+    return Results.Ok(await runtime.ProposeEngineeringDocumentAsync(id, fields["clientId"], fields["expectedWorkspaceId"],
+        projects.Get(task.ProjectId), documents, cancellationToken));
+});
+app.MapPost("/api/engineering/tasks/{id}/document/apply", async (string id, JsonElement request,
+    EngineeringProjectRegistry projects, EngineeringDocumentGateway documents, CancellationToken cancellationToken) =>
+{
+    var fields = ReadEngineeringFields(request, "expectedWorkspaceId", "runId", "expectedProposalSha256");
+    if (!IsEngineeringHex(fields["expectedWorkspaceId"], 32) || !IsEngineeringHex(fields["runId"], 32) ||
+        !IsEngineeringHex(fields["expectedProposalSha256"], 64))
+        throw new OfficeApiException(400, "Укажите ID копии, запуска и контрольную сумму предложения.");
+    var task = store.GetEngineeringTask(id);
+    return Results.Ok(await runtime.ApplyEngineeringDocumentAsync(id, fields["expectedWorkspaceId"], fields["runId"],
+        fields["expectedProposalSha256"], projects.Get(task.ProjectId), documents, cancellationToken));
+});
+// Owner-only clarification of a still-unstarted PM backlog item; no path, ref, model or command input.
+app.MapPost("/api/engineering/tasks/{id}/bind", async (string id, JsonElement request, EngineeringProjectRegistry projects,
+    IHubContext<OfficeHub> hub) =>
+{
+    var names = new HashSet<string>(StringComparer.Ordinal) { "projectId", "expectedUpdatedAt", "title", "amendment" };
+    if (request.ValueKind != JsonValueKind.Object || request.EnumerateObject().Count() != names.Count ||
+        request.EnumerateObject().Any(field => !names.Remove(field.Name) || field.Value.ValueKind != JsonValueKind.String) || names.Count != 0)
+        throw new OfficeApiException(400, "Укажите только projectId, expectedUpdatedAt, title и amendment.");
+    var projectId = request.GetProperty("projectId").GetString();
+    if (string.IsNullOrWhiteSpace(projectId) || projectId.Length > 64)
+        throw new OfficeApiException(400, "Некорректный ID проекта.");
+    var result = store.BindExistingEngineeringTask(id, projects.Get(projectId),
+        request.GetProperty("expectedUpdatedAt").GetString()!, request.GetProperty("title").GetString()!,
+        request.GetProperty("amendment").GetString()!);
+    await Notify(hub, app.Logger);
+    return Results.Ok(result);
+});
+// An explicitly configured operator action, not a model-controlled shell endpoint.
+// Repository writes are limited to a fresh unique local workspace under the application's data directory.
+app.MapPost("/api/engineering/tasks/{id}/workspace", async (string id, EngineeringProjectRegistry projects,
+    EngineeringWorkspaceProvisioner workspaces, IHubContext<OfficeHub> hub, CancellationToken cancellationToken) =>
+{
+    if (!workspaces.Enabled) throw new OfficeApiException(403, "Создание рабочих копий не разрешено конфигурацией офиса.");
+    var task = store.GetEngineeringTask(id);
+    var project = projects.Get(task.ProjectId);
+    var reservation = store.ReserveEngineeringWorkspace(id, project);
+    if (!reservation.Created) return Results.Ok(reservation.Task);
+    var workspaceId = reservation.Task.WorkspaceId ?? throw new InvalidOperationException("Missing workspace reservation.");
+    await Notify(hub, app.Logger);
+    EngineeringWorkspaceResult result;
+    try { result = await workspaces.PrepareAsync(project, id, workspaceId, cancellationToken); }
+    catch (OperationCanceledException) { result = new(false, null, null, "cancelled"); }
+    catch (Exception ex)
+    {
+        // Runner output and paths must not become contextual instructions or browser error text.
+        app.Logger.LogWarning("Engineering workspace provisioning failed ({ErrorType}).", ex.GetType().Name);
+        result = new(false, null, null, "verification_failed");
+    }
+    var completed = store.FinishEngineeringWorkspace(id, workspaceId, result.Success, result.Branch, result.BaseCommit, result.Error);
+    await Notify(hub, app.Logger);
+    return Results.Ok(completed);
+});
 app.MapPost("/api/chat/{agentId}", async (string agentId, OwnerChatRequest request, CancellationToken cancellationToken) =>
     Results.Ok(await runtime.ChatAsync(agentId, request, cancellationToken)));
 app.MapPost("/api/consultations", async (ProposeConsultationRequest request, IHubContext<OfficeHub> hub) =>
@@ -177,15 +322,46 @@ app.MapPost("/api/runtime/codex/bind", async (ClaudeBindRequest request, IHubCon
 });
 app.MapPost("/api/runtime/codex/step", async (RuntimeStepRequest request, CancellationToken cancellationToken) =>
     Results.Ok(new RuntimeStepResponse(await runtime.CodexStepAsync(request.WorkItemId, cancellationToken))));
+app.MapPost("/api/runtime/kitty-codex/bind", async (ClaudeBindRequest request, IHubContext<OfficeHub> hub) =>
+{
+    var agent = runtime.BindProductEmployee(request.AgentId, RuntimeBindings.KittyCodex);
+    await Notify(hub, app.Logger);
+    return Results.Ok(agent);
+});
+app.MapPost("/api/runtime/kitty-codex/step", async (RuntimeStepRequest request, CancellationToken cancellationToken) =>
+    Results.Ok(new RuntimeStepResponse(await runtime.ProductEmployeeStepAsync(request.WorkItemId, RuntimeBindings.KittyCodex, cancellationToken))));
+app.MapPost("/api/runtime/victor-codex/bind", async (ClaudeBindRequest request, IHubContext<OfficeHub> hub) =>
+{
+    var agent = runtime.BindProductEmployee(request.AgentId, RuntimeBindings.VictorCodex);
+    await Notify(hub, app.Logger);
+    return Results.Ok(agent);
+});
+app.MapPost("/api/runtime/victor-codex/step", async (RuntimeStepRequest request, CancellationToken cancellationToken) =>
+    Results.Ok(new RuntimeStepResponse(await runtime.ProductEmployeeStepAsync(request.WorkItemId, RuntimeBindings.VictorCodex, cancellationToken))));
+app.MapPost("/api/runtime/sam-claude/bind", async (ClaudeBindRequest request, IHubContext<OfficeHub> hub) =>
+{
+    var agent = runtime.BindProductEmployee(request.AgentId, RuntimeBindings.SamClaude);
+    await Notify(hub, app.Logger);
+    return Results.Ok(agent);
+});
+app.MapPost("/api/runtime/sam-claude/step", async (RuntimeStepRequest request, CancellationToken cancellationToken) =>
+    Results.Ok(new RuntimeStepResponse(await runtime.ProductEmployeeStepAsync(request.WorkItemId, RuntimeBindings.SamClaude, cancellationToken))));
 app.MapPost("/api/runtime/demo-scenario", async (IHubContext<OfficeHub> hub) =>
 {
     var item = store.CreateRuntimeDemoScenario();
     await Notify(hub, app.Logger);
     return Results.Ok(item);
 });
-app.MapPost("/api/tasks", async (CreateTaskRequest request, IHubContext<OfficeHub> hub) =>
+app.MapPost("/api/tasks", async (CreateTaskRequest request, HttpContext context, IHubContext<OfficeHub> hub) =>
 {
-    var task = store.CreateTask(request);
+    EngineeringProject? project = null;
+    if (request.ProjectId is not null)
+    {
+        RequireLocalLiveRequest(context);
+        if (string.IsNullOrWhiteSpace(request.ProjectId)) throw new OfficeApiException(400, "Укажите ID разрешённого проекта или не задавайте проект.");
+        project = context.RequestServices.GetRequiredService<EngineeringProjectRegistry>().Get(request.ProjectId);
+    }
+    var task = store.CreateTask(request, project);
     await Notify(hub, app.Logger);
     return Results.Json(task, statusCode: StatusCodes.Status201Created);
 });
@@ -217,7 +393,27 @@ static async Task Notify(IHubContext<OfficeHub> hub, ILogger logger)
     catch (Exception error) { logger.LogWarning(error, "Office notification failed after commit."); }
 }
 
-static void RequireLocalLiveRequest(HttpContext context)
+static Dictionary<string, string> ReadEngineeringFields(JsonElement request, params string[] names)
+{
+    var expected = new HashSet<string>(names, StringComparer.Ordinal);
+    var fields = new Dictionary<string, string>(StringComparer.Ordinal);
+    if (request.ValueKind != JsonValueKind.Object || request.EnumerateObject().Count() != names.Length)
+        throw new OfficeApiException(400, "Неверный формат запроса.");
+    foreach (var field in request.EnumerateObject())
+    {
+        if (!expected.Remove(field.Name) || field.Value.ValueKind != JsonValueKind.String ||
+            field.Value.GetString() is not { Length: > 0 and <= 64 } value)
+            throw new OfficeApiException(400, "Недопустимое поле запроса.");
+        fields.Add(field.Name, value);
+    }
+    if (expected.Count != 0) throw new OfficeApiException(400, "Отсутствует обязательное поле запроса.");
+    return fields;
+}
+
+static bool IsEngineeringHex(string value, int length) => value.Length == length &&
+    value.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f');
+
+static void RequireLocalLiveRequest(HttpContext context, bool requireJson = true)
 {
     var request = context.Request;
     var remote = context.Connection.RemoteIpAddress;
@@ -244,7 +440,7 @@ static void RequireLocalLiveRequest(HttpContext context)
             !string.IsNullOrEmpty(origin.Query) || !string.IsNullOrEmpty(origin.Fragment))
             throw new OfficeApiException(403, "Live API требует запрос с того же origin.");
     }
-    if (!request.HasJsonContentType())
+    if (requireJson && !request.HasJsonContentType())
         throw new OfficeApiException(415, "Live API требует Content-Type: application/json.");
 }
 

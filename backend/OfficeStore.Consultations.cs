@@ -56,6 +56,10 @@ public sealed partial class OfficeStore
         return Write((connection, tx) =>
         {
             var run = FindRun(connection, tx, runId);
+            if (IsEngineeringDocumentWork(connection, tx, run.WorkItemId) || FindTask(connection, tx, run.TaskId).ProjectId is not null)
+                throw Conflict("Инженерная задача недоступна для консультации через старую очередь.");
+            if (IsTeamWorkItem(connection, tx, run.WorkItemId))
+                throw Conflict("Совместная проработка ограничена тремя согласованными этапами.");
             if (run.Status != "succeeded" || IsConsultationWork(connection, tx, run.WorkItemId))
                 throw Conflict("Консультация доступна только для успешного исходного запуска; вложенные консультации запрещены.");
             if (recipient == run.AgentId) throw Bad("Нельзя консультироваться с собой.");

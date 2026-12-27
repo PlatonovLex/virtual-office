@@ -98,6 +98,11 @@ try {
   for(const name of ['Китти','Сэм','Сквирри','Анна','Стив','Виктор','Фокси','Луис']) assert(roster.includes(name),`Missing roster name: ${name}`);
   assert.match(await devtools.eval(`document.querySelector('#connection').innerText`),/demo|демо/i);
   check('All eight named employees rendered; disconnected mode clearly labelled DEMO');
+  await devtools.click('#open-team-work');
+  await eventually(()=>devtools.eval(`document.querySelector('#team-work-form-dialog').open && document.querySelector('#team-work-submit').disabled`),'Team work is unavailable in disconnected demo');
+  assert.match(await devtools.eval(`document.querySelector('#team-work-availability').innerText`),/недоступен|демо/i);
+  await devtools.click('#team-work-form-dialog .dialog-close');
+  check('Team-work entry point renders, explicitly disables real execution in demo');
   const canvas=await devtools.eval(`(()=>{const c=document.querySelector('#office'); const ctx=c.getContext('2d'); const d=ctx.getImageData(0,0,c.width,c.height).data; const set=new Set();for(let i=0;i<d.length;i+=16)set.add(d[i]+','+d[i+1]+','+d[i+2]+','+d[i+3]);return {colors:set.size,width:c.width,height:c.height};})()`);
   assert(canvas.colors>20 && canvas.width>300 && canvas.height>200,'Empty/invalid office pixel scene');
   const shot=await devtools.send('Page.captureScreenshot',{format:'png',captureBeyondViewport:false});

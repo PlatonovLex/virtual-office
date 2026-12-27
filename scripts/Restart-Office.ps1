@@ -98,6 +98,14 @@ try {
     $env:APPDATA=$originalAppData; $env:TEMP=$originalTemp; $env:TMP=$originalTmp
     . (Join-Path $PSScriptRoot 'Configure-Claude.ps1')
     . (Join-Path $PSScriptRoot 'Configure-Codex.ps1')
+    # PO/PM are separate optional native accounts. Missing login or invalid optional paths must
+    # never stop existing Steve/Anna or fall back to their identity. Do not invoke login here.
+    try { & (Join-Path $PSScriptRoot 'Configure-Claude.ps1') -Sam }
+    catch { $env:VirtualOffice__SamClaude__Enabled = 'false'; Write-Warning 'Optional Sam slot could not be prepared. Steve remains available.' }
+    try { & (Join-Path $PSScriptRoot 'Configure-Codex.ps1') -Kitty }
+    catch { $env:VirtualOffice__KittyCodex__Enabled = 'false'; Write-Warning 'Optional Kitty slot could not be prepared. Anna remains available.' }
+    try { & (Join-Path $PSScriptRoot 'Configure-Codex.ps1') -Victor }
+    catch { $env:VirtualOffice__VictorCodex__Enabled = 'false'; Write-Warning 'Optional Victor slot could not be prepared. Anna and Kitty remain unchanged.' }
     # Configure-Codex is dot-sourced and uses its own $exe variable; restore the backend path.
     $exe = Get-ReleaseExe $instance
     $env:ASPNETCORE_URLS=$base
@@ -186,10 +194,14 @@ try {
     foreach ($a in $fresh.agents) {
         if ($previousBindings.ContainsKey($a.id) -and $previousBindings[$a.id] -ne $a.runtimeId) { throw "Employee binding changed: $($a.id)" }
     }
-    Assert-Providers (Invoke-RestMethod "$base/api/runtime" -TimeoutSec 5)
+    $newRuntime = Invoke-RestMethod "$base/api/runtime" -TimeoutSec 5
+    Assert-Providers $newRuntime
+    $kittyReady = @($newRuntime.providers | Where-Object { $_.id -eq 'codex-cli-kitty-v1' -and $_.available -eq $true }).Count -eq 1
+    $samReady = @($newRuntime.providers | Where-Object { $_.id -eq 'claude-code-sam-sonnet-v1' -and $_.available -eq $true }).Count -eq 1
+    $victorReady = @($newRuntime.providers | Where-Object { $_.id -eq 'codex-cli-victor-v1' -and $_.available -eq $true }).Count -eq 1
     [IO.File]::WriteAllText($activePath,(@{instance=$instance;pid=$child.Id;exe=$exe;startedAt=(Get-Date).ToString('o')}|ConvertTo-Json -Compress),$encoding)
     $phase='ready'
-    Write-State 'ready' "Virtual Office $($newHealth.build) is serving port 5187. PID $($child.Id). Both AI adapters available."
+    Write-State 'ready' "Virtual Office $($newHealth.build) is serving port 5187. PID $($child.Id). Steve/Anna adapters available. Kitty configured: $kittyReady; Sam configured: $samReady; Victor configured: $victorReady."
     # The prepared build is consumed; next restart must create a new marker/release.
     if (Test-Path -LiteralPath $preparedPath) { Remove-Item -LiteralPath $preparedPath }
 } catch {

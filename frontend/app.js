@@ -28,7 +28,23 @@ const claudeRuntimeId='claude-code-sonnet-v1';
 const claudeState={busy:'',workItemId:'',fence:null,bindConsent:false,stepConsent:false,boundObserved:false,result:''};
 const codexRuntimeId='codex-cli-v1';
 const codexState={busy:'',workItemId:'',fence:null,bindConsent:false,stepConsent:false,boundObserved:false,result:''};
-const runLabels={running:'Выполняется',succeeded:'Успешно',failed:'Ошибка',quota:'Квота',timeout:'Тайм-аут',unavailable:'Недоступен',interrupted:'Прерван'};
+const kittyRuntimeId='codex-cli-kitty-v1',samRuntimeId='claude-code-sam-sonnet-v1',victorRuntimeId='codex-cli-victor-v1';
+const newLiveState=()=>({busy:'',workItemId:'',fence:null,bindConsent:false,stepConsent:false,boundObserved:false,result:''});
+const kittyState=newLiveState(),samState=newLiveState(),victorState=newLiveState();
+const liveSlots=[
+ {key:'claude',agentId:'steve',runtimeId:claudeRuntimeId,name:'Стив',genitive:'Стива',provider:'Claude Code',state:claudeState},
+ {key:'codex',agentId:'anna',runtimeId:codexRuntimeId,name:'Анна',genitive:'Анны',provider:'OpenAI Codex',state:codexState},
+ {key:'kitty-codex',agentId:'kitty',runtimeId:kittyRuntimeId,name:'Китти',genitive:'Китти',provider:'OpenAI Codex',state:kittyState},
+ {key:'sam-claude',agentId:'sam',runtimeId:samRuntimeId,name:'Сэм',genitive:'Сэма',provider:'Claude Code',state:samState},
+ {key:'victor-codex',agentId:'victor',runtimeId:victorRuntimeId,name:'Виктор',genitive:'Виктора',provider:'OpenAI Codex',state:victorState}
+];
+function liveSlotForAgent(agent){return liveSlots.find(slot=>slot.agentId===agent?.id&&slot.runtimeId===agent.runtimeId);}
+function liveSlotForRuntime(id){return liveSlots.find(slot=>slot.runtimeId===id);}
+function liveProviderLabel(id){return liveSlotForRuntime(id)?.provider;}
+function teamBusy(){return typeof teamWorkBusy==='function'&&teamWorkBusy();}
+function liveRequestBusy(){return liveSlots.some(slot=>slot.state.busy)||teamBusy()||Boolean(runtimeState.snapshot?.runs.some(r=>r.status==='running'&&liveSlotForRuntime(r.runtimeId)));}
+function anyLiveBound(){return liveSlots.some(slot=>slotBound(slot));}
+const runLabels={running:'Выполняется',succeeded:'Успешно',failed:'Ошибка',quota:'Квота',budget:'Бюджет запуска',timeout:'Тайм-аут',unavailable:'Недоступен',interrupted:'Прерван'};
 const canvas=$('office'),ctx=canvas.getContext('2d');ctx.imageSmoothingEnabled=false;
 let agentRects=[],hoverBoard=false;
 const boardRect={x:626,y:43,w:125,h:76};
@@ -54,9 +70,16 @@ function orderedEvents(){return [...state.events].sort((a,b)=>String(a.createdAt
 function applySnapshot(snapshot){if(!snapshot||!['agents','tasks','messages','events'].every(k=>Array.isArray(snapshot[k])))throw new Error('Неверный ответ API');state=snapshot;const unseen=orderedEvents().filter(e=>e.id&&!seenEvents.has(e.id));for(const e of unseen){seenEvents.add(e.id);if(!firstSnapshot&&e.fromAgentId!==e.toAgentId&&seats[e.fromAgentId]&&seats[e.toAgentId])startWalk(e);}
  firstSnapshot=false;render();}
 async function fetchOffice(){const r=await fetch('/api/office',{cache:'no-store',signal:AbortSignal.timeout(3500)});if(!r.ok)throw new Error('HTTP '+r.status);return r.json();}
-function updateMode(){const el=$('connection'),demoApi=mode==='live'&&state.demoMode===true,realApi=mode==='live'&&(steveBound()||annaBound());el.className='mode'+(mode==='live'&&(!demoApi||realApi)?' live':mode==='offline'?' offline':'');el.textContent=realApi?'API · '+[steveBound()?'Claude Code (Стив)':'',annaBound()?'Codex (Анна)':''].filter(Boolean).join(' + '):demoApi?'API · ДЕМО без AI':mode==='live'?'Локальный API':mode==='offline'?'API недоступен':mode==='demo'?'ДЕМО · без AI':'Подключаемся…';el.title=mode==='demo'?'Локальная демонстрация. Сообщения и задачи сохраняются в браузере, AI не подключён.':mode==='offline'?'Связь с backend потеряна. Данные последнего снимка; операции отключены.':realApi?'Реальные сотрудники запускаются только вручную. DEMO не вызывает AI.':demoApi?(state.runtimeLabel||'Сценарий API; реальный AI не подключён.'):'Состояние локального backend';$('step').disabled=mode==='offline'||mode==='connecting'||(mode==='live'&&!demoApi)||realApi||Boolean(claudeState.busy||codexState.busy);$('step').title=realApi?'Старый сценарий отключён после привязки Стива. Используйте ДЕМО в разделе Исполнение.':'Сценарное событие; AI не вызывается.';}
+function updateMode(){
+ const el=$('connection'),demoApi=mode==='live'&&state.demoMode===true,bound=liveSlots.filter(slot=>slotBound(slot)),realApi=mode==='live'&&bound.length>0;
+ el.className='mode'+(mode==='live'&&(!demoApi||realApi)?' live':mode==='offline'?' offline':'');
+ el.textContent=realApi?'API · AI '+bound.filter(slot=>runtimeState.fresh&&slotProvider(slot)?.available===true).length+'/'+bound.length:demoApi?'API · ДЕМО без AI':mode==='live'?'Локальный API':mode==='offline'?'API недоступен':mode==='demo'?'ДЕМО · без AI':'Подключаемся…';
+ el.title=mode==='demo'?'Локальная демонстрация. Сообщения и задачи сохраняются в браузере, AI не подключён.':mode==='offline'?'Связь с backend потеряна. Данные последнего снимка; операции отключены.':realApi?bound.map(slot=>slot.name+' — '+slot.provider+(runtimeState.fresh?(slotProvider(slot)?.available?' (доступен)':' (недоступен)'):' (не проверен)')).join('; ')+'. Реальные сотрудники запускаются только вручную. ДЕМО не вызывает AI.':demoApi?(state.runtimeLabel||'Сценарий API; реальный AI не подключён.'):'Состояние локального backend';
+ $('step').disabled=mode==='offline'||mode==='connecting'||(mode==='live'&&!demoApi)||realApi||liveRequestBusy();
+ $('step').title=realApi?'Старый сценарий отключён после привязки реального сотрудника.':'Сценарное событие; AI не вызывается.';
+}
 async function connect(){const demo=location.protocol==='file:'||location.port==='4177'||new URLSearchParams(location.search).get('demo')==='1';if(demo){mode='demo';applySnapshot(loadDemo());}else{try{const snapshot=await fetchOffice();mode='live';applySnapshot(snapshot);void refreshRuntime({quiet:true,force:true});}catch{mode='offline';render();}setInterval(poll,2500);}updateMode();}
-async function poll(){if(pollBusy)return;pollBusy=true;try{const s=await fetchOffice(),recovered=mode!=='live';mode='live';if(JSON.stringify(s)!==JSON.stringify(state)||recovered)applySnapshot(s);if(selection)void refreshContext(selection,{quiet:true});if($('board-dialog').open||$('runtime-dialog').open)void refreshQueue({quiet:true});void refreshRuntime({quiet:true,force:recovered});}catch{mode='offline';runtimeState.fresh=false;if(selection){renderContext(selection);renderAgentRuns(selection);renderOwnerChat(selection);}if($('board-dialog').open)renderQueue();renderRuntime();}finally{pollBusy=false;updateMode();}}
+async function poll(){if(pollBusy)return;pollBusy=true;try{const s=await fetchOffice(),recovered=mode!=='live';mode='live';if(JSON.stringify(s)!==JSON.stringify(state)||recovered)applySnapshot(s);if(selection)void refreshContext(selection,{quiet:true});if($('board-dialog').open||$('runtime-dialog').open)void refreshQueue({quiet:true});void refreshRuntime({quiet:true,force:recovered});}catch{mode='offline';runtimeState.fresh=false;if(selection){renderContext(selection);renderAgentRuns(selection);renderOwnerChat(selection);}if($('board-dialog').open)renderQueue();renderRuntime();}finally{pollBusy=false;updateMode();if(typeof refreshTeamWork==='function')void refreshTeamWork();}}
 async function action(path,data,local){if(mode==='demo'){local();persistDemo();applySnapshot(state);return true;}if(mode!=='live'){notify('Backend недоступен. Изменения не отправлены.',true);return false;}
  try{const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data??{}),signal:AbortSignal.timeout(5000)});if(!r.ok){const response=await r.text();throw new Error(response||'HTTP '+r.status);}const snapshot=await fetchOffice();applySnapshot(snapshot);return true;}catch(e){notify('Не удалось подтвердить изменение: '+String(e.message).slice(0,130),true);return false;}}
 function statusDot(status){return node('i','dot '+(status||'idle'));}
@@ -85,7 +108,7 @@ function renderContext(id){if(selection!==id)return;const host=$('profile').quer
  const renderKey=JSON.stringify([mode,c.snapshot,c.loading,c.saving,c.error,c.conflict,d.expectedRevision,state.tasks.map(t=>[t.id,t.title])]);if(host.dataset.renderKey===renderKey)return;host.dataset.renderKey=renderKey;
  const pane=host.closest('.employee-pane'),paneScroll=pane?.scrollTop??0;
  host.replaceChildren();const title=node('div','context-heading'),heading=node('h4','','Контекст сотрудника'),refresh=node('button','button text-button','Обновить');refresh.type='button';refresh.setAttribute('aria-label','Обновить контекст '+nameOf(id));refresh.disabled=c.loading||c.saving||mode==='offline'||mode==='connecting';refresh.onclick=()=>void refreshContext(id);append(title,heading,refresh);host.append(title);
- const storage=mode==='demo'?'Локальное демо · только в этом браузере':getAgent(id)?.runtimeId===claudeRuntimeId?'SQLite · контекст Claude Code':getAgent(id)?.runtimeId===codexRuntimeId?'SQLite · контекст Codex':state.demoMode?'SQLite · демо-адаптер':'Серверное хранилище';const source=node('div','context-source');append(source,node('span','context-storage',storage),node('strong','context-revision',snapshot?'Ревизия '+snapshot.revision:'Ревизия —'));host.append(source);
+ const storage=mode==='demo'?'Локальное демо · только в этом браузере':liveSlotForAgent(getAgent(id))?'SQLite · контекст '+liveSlotForAgent(getAgent(id)).provider:state.demoMode?'SQLite · демо-адаптер':'Серверное хранилище';const source=node('div','context-source');append(source,node('span','context-storage',storage),node('strong','context-revision',snapshot?'Ревизия '+snapshot.revision:'Ревизия —'));host.append(source);
  if(mode==='offline')host.append(node('p','context-warning','Сервер недоступен. Показан последний полученный контекст; запись отключена.'));else if(c.error)host.append(node('p','context-warning',c.error+' Повторите обновление.'));else if(c.loading&&!snapshot)host.append(node('p','context-muted','Загрузка контекста…'));
  if(snapshot){const list=node('div','context-list');list.setAttribute('aria-label','Записи контекста');const entries=[...snapshot.entries].sort((a,b)=>(b.revision??0)-(a.revision??0));if(!entries.length)list.append(node('p','context-muted','Контекст пока пуст. Добавьте заметку, решение или контрольную точку.'));for(const entry of entries){const item=node('article','context-entry'),top=node('div','context-entry-top');append(top,node('strong','context-kind',contextListLabel(entry.kind)),node('span','context-entry-revision','r'+(entry.revision??'—')));const text=node('p','context-entry-text',entry.text),meta=node('div','context-entry-meta');append(meta,node('span','',originLabel(entry.origin)),node('time','',formatMoment(entry.createdAt)));if(entry.taskId){const task=state.tasks.find(t=>t.id===entry.taskId);meta.append(node('span','context-task','Задача: '+(task?.title||entry.taskId)));}append(item,top,text,meta);list.append(item);}host.append(list);list.scrollTop=priorScroll;}
  const form=node('form','context-form');form.setAttribute('aria-label','Новая запись контекста');const typeLabel=node('label','','Тип записи'),kind=node('select');kind.name='contextKind';for(const [k,label] of Object.entries(contextKinds)){const opt=node('option','',label);opt.value=k;kind.append(opt);}kind.value=d.kind;typeLabel.append(kind);
@@ -128,14 +151,15 @@ const ownerChatDrafts=new Map(),ownerChatInFlight=new Map(),ownerChatNotices=new
 function ownerChatActive(){return (state.ownerChatTurns||[]).some(t=>['pending','running'].includes(t.status));}
 function ownerChatReady(id){
  const a=getAgent(id);
- return mode==='live'&&Array.isArray(state.ownerChatTurns)&&[claudeRuntimeId,codexRuntimeId].includes(a?.runtimeId)
-  &&!ownerChatInFlight.size&&!ownerChatActive()&&!claudeState.busy&&!codexState.busy;
+ const slot=liveSlotForAgent(a);
+ return mode==='live'&&Array.isArray(state.ownerChatTurns)&&Boolean(slot)&&runtimeState.fresh&&slotProvider(slot)?.available===true
+  &&!ownerChatInFlight.size&&!ownerChatActive()&&!liveRequestBusy();
 }
 function renderOwnerChat(id){
  if(selection!==id)return;
  const a=getAgent(id),history=$('owner-chat-history'),composer=$('owner-chat-composer'),consults=$('owner-chat-consultations');
  const turns=(state.ownerChatTurns||[]).filter(t=>t.agentId===id),pending=ownerChatInFlight.get(id),notice=ownerChatNotices.get(id)||'';
- const available=[claudeRuntimeId,codexRuntimeId].includes(a?.runtimeId)&&Array.isArray(state.ownerChatTurns);
+ const slot=liveSlotForAgent(a),available=Boolean(slot)&&Array.isArray(state.ownerChatTurns);
  const pane=$('profile-chat'),nearBottom=pane.scrollHeight-pane.clientHeight-pane.scrollTop<100;
  const changed=updateProfileRegion(history,[id,turns,pending],()=>{
   const list=node('div','owner-chat-lines');list.setAttribute('aria-label','Переписка с '+a.name);
@@ -177,7 +201,7 @@ function renderOwnerChat(id){
  input.disabled=!available||mode!=='live'||Boolean(pending);
  send.disabled=!ownerChatReady(id)||!draft.trim();
  send.textContent=pending?'Ожидаем ответ…':'Отправить';
- hint.textContent=notice||(!available?(Array.isArray(state.ownerChatTurns)?'Этот сотрудник ещё не подключён к AI.':'Чат станет доступен после обновления сервера.'):'Отправка вызывает '+(a.runtimeId===claudeRuntimeId?'Claude Code':'Codex')+' и может расходовать лимит подписки. Enter — отправить, Shift+Enter — новая строка.');
+ hint.textContent=notice||(!available?(Array.isArray(state.ownerChatTurns)?'Этот сотрудник ещё не подключён к AI.':'Чат станет доступен после обновления сервера.'):!runtimeState.fresh||slotProvider(slot)?.available!==true?'Отправка недоступна: сервер не подтвердил готовность '+slot.provider+'.':'Отправка вызывает '+slot.provider+' и может расходовать лимит подписки. '+(slot.agentId==='victor'?'Пока только текстовый ответ, без изменения файлов и Git. ':'')+'Enter — отправить, Shift+Enter — новая строка.');
  if(changed&&nearBottom&&!pane.hidden)pane.scrollTop=pane.scrollHeight;
 }
 async function sendOwnerChat(id){
@@ -256,26 +280,26 @@ function renderProfile(){
   return [section('AI / Runtime',runtime),a.instructions?section('Инструкции',node('p','employee-prose',a.instructions)):section('Инструкции',node('p','context-muted','Инструкции не указаны.')),section('Навыки',skills)];
  });
 }
-function renderBoard(){const select=$('task-form').elements.assigneeId,selected=select.value;select.replaceChildren();for(const a of state.agents){const opt=node('option','',a.name);opt.value=a.id;select.append(opt);}if(selected&&Array.from(select.options).some(o=>o.value===selected))select.value=selected;const root=$('board-columns');root.replaceChildren();for(const [status,label] of Object.entries(taskLabels)){const items=state.tasks.filter(t=>t.status===status),column=node('section','board-column'),h=node('h3','',label);h.append(node('span','',items.length));column.append(h);for(const task of items){const card=node('article','task-card');append(card,node('h4','',task.title),node('p','',task.description||''));const meta=node('div','task-meta');append(meta,node('span','pill',nameOf(task.assigneeId)),node('span','pill',priorityLabels[task.priority]||task.priority||'Обычный'));card.append(meta);const dropdown=node('select');dropdown.setAttribute('aria-label','Статус задачи '+task.title);for(const s of transitions[status]||[status]){const opt=node('option','',taskLabels[s]||s);opt.value=s;dropdown.append(opt);}dropdown.disabled=transitions[status]?.length===1;dropdown.value=status;dropdown.addEventListener('change',async()=>{const next=dropdown.value;if(next===status)return;if(!await action('/api/tasks/'+encodeURIComponent(task.id)+'/status',{status:next},()=>{task.status=next;syncDemoStatuses();addEvent('task.status',null,task.assigneeId,'Статус «'+task.title+'»: '+taskLabels[next],task.id);})){dropdown.value=status;}});card.append(dropdown);column.append(card);}root.append(column);}}
+function renderBoard(){const select=$('task-form').elements.assigneeId,selected=select.value;select.replaceChildren();for(const a of state.agents){const opt=node('option','',a.name);opt.value=a.id;select.append(opt);}if(selected&&Array.from(select.options).some(o=>o.value===selected))select.value=selected;const root=$('board-columns');root.replaceChildren();for(const [status,label] of Object.entries(taskLabels)){const items=state.tasks.filter(t=>t.status===status),column=node('section','board-column'),h=node('h3','',label);h.append(node('span','',items.length));column.append(h);for(const task of items){const card=node('article','task-card');append(card,node('h4','',task.title),node('p','',task.description||''));const meta=node('div','task-meta');append(meta,node('span','pill',nameOf(task.assigneeId)),node('span','pill',priorityLabels[task.priority]||task.priority||'Обычный'));card.append(meta);if(!task.projectId&&mode==='live'&&typeof renderEngineeringTaskBind==='function')renderEngineeringTaskBind(card,task);if(task.projectId){const project=node('div','task-engineering'),info=node('div','task-engineering-info');append(info,node('span','pill',task.projectId),node('span','context-muted',typeof engineeringWorkspaceLabel==='function'?engineeringWorkspaceLabel(task.workspaceState):'Инженерная задача'));const workspace=node('button','button secondary','Рабочая копия');workspace.type='button';workspace.disabled=mode!=='live'||typeof openEngineeringTask!=='function';workspace.onclick=()=>void openEngineeringTask(task.id,task.title);append(project,info,workspace);card.append(project);}if(task.teamWorkId){const details=node('div','task-engineering'),info=node('div','task-engineering-info');append(info,node('span','pill','Совместная работа'),node('span','context-muted',typeof teamWorkStatusLabel==='function'?teamWorkStatusLabel(task.teamWorkStatus):'Сценарий команды'));const open=node('button','button secondary','Ход работы');open.type='button';open.disabled=typeof openTeamWorkDetail!=='function';open.onclick=()=>void openTeamWorkDetail(task.teamWorkId);append(details,info,open);card.append(details);}const dropdown=node('select');dropdown.setAttribute('aria-label','Статус задачи '+task.title);const allowed=(transitions[status]||[status]).filter(s=>!task.projectId||s!=="done"||status==="done");for(const s of allowed){const opt=node('option','',taskLabels[s]||s);opt.value=s;dropdown.append(opt);}dropdown.disabled=Boolean(task.teamWorkId)||allowed.length===1;dropdown.value=status;dropdown.addEventListener('change',async()=>{const next=dropdown.value;if(next===status)return;if(!await action('/api/tasks/'+encodeURIComponent(task.id)+'/status',{status:next},()=>{task.status=next;syncDemoStatuses();addEvent('task.status',null,task.assigneeId,'Статус «'+task.title+'»: '+taskLabels[next],task.id);})){dropdown.value=status;}});card.append(dropdown);column.append(card);}root.append(column);}}
 function renderActivities(){const events=orderedEvents().reverse();for(const [id,items] of [['activity-preview',events.slice(0,4)],['activity-full',events]]){const root=$(id);root.replaceChildren();if(!items.length){root.append(node('p','empty-line','Пока нет событий. Запустите демо-сценарий или создайте задачу.'));continue;}for(const e of items){const row=node('div','event-row'),mark=node('span','event-mark',e.type?.includes('message')?'↔':'▤'),body=node('div','event-content');append(body,node('strong','',(e.fromAgentId?nameOf(e.fromAgentId):'Founder / UI')+(e.toAgentId?' → '+nameOf(e.toAgentId):'')),node('p','',e.text||e.type),node('p','',originLabel(e.origin)));append(row,mark,body,node('time','',formatTime(e.createdAt)));root.append(row);}}}
-async function refreshQueue({quiet=false}={}){if(mode!=='live'||queueState.loading||queueState.saving)return;queueState.loading=true;if(!quiet||!queueState.items)renderQueue();let changed=false;try{const r=await fetch('/api/work-items',{cache:'no-store',signal:AbortSignal.timeout(4000)});if(!r.ok)throw new Error('Очередь недоступна (HTTP '+r.status+').');const items=await r.json();if(!Array.isArray(items))throw new Error('Некорректный ответ очереди');changed=JSON.stringify(queueState.items)!==JSON.stringify(items)||Boolean(queueState.error);queueState.items=items;queueState.error='';}catch(e){const msg=String(e.message||e);changed=queueState.error!==msg;queueState.error=msg;}finally{queueState.loading=false;if(changed||!quiet||!queueState.items)renderQueue();if($('runtime-dialog').open){renderHandoff();renderClaude();renderCodex();}}}
+async function refreshQueue({quiet=false}={}){if(mode!=='live'||queueState.loading||queueState.saving)return;queueState.loading=true;if(!quiet||!queueState.items)renderQueue();let changed=false;try{const r=await fetch('/api/work-items',{cache:'no-store',signal:AbortSignal.timeout(4000)});if(!r.ok)throw new Error('Очередь недоступна (HTTP '+r.status+').');const items=await r.json();if(!Array.isArray(items))throw new Error('Некорректный ответ очереди');changed=JSON.stringify(queueState.items)!==JSON.stringify(items)||Boolean(queueState.error);queueState.items=items;queueState.error='';}catch(e){const msg=String(e.message||e);changed=queueState.error!==msg;queueState.error=msg;}finally{queueState.loading=false;if(changed||!quiet||!queueState.items)renderQueue();if($('runtime-dialog').open){renderHandoff();for(const slot of liveSlots)renderLiveSlot(slot);}}}
 function renderQueue(){const host=$('work-queue'),q=queueState,priorScroll=host.querySelector('.queue-list')?.scrollTop||0,keepFocus=host.contains(document.activeElement)&&document.activeElement.name==='queueTask';host.replaceChildren();const header=node('div','queue-heading'),title=node('div');append(title,node('h3','','Очередь исполнения'),node('p','','Очередь исполнения отделена от статусов задач. ДЕМО-воркер может обработать очередь только после явного запуска; внешние AI не запускаются.'));const refresh=node('button','button secondary','Обновить');refresh.type='button';refresh.disabled=mode!=='live'||q.loading||q.saving;refresh.onclick=()=>void refreshQueue();append(header,title,refresh);host.append(header);
  if(mode==='demo'){host.append(node('p','queue-empty','В локальном демо очередь исполнения недоступна. Подключите backend для работы с постоянной очередью.'));return;}
  if(mode==='offline')host.append(node('p','context-warning','Backend недоступен. Новые рабочие элементы не могут быть созданы.'));else if(q.error)host.append(node('p','context-warning',q.error));else if(q.loading&&!q.items)host.append(node('p','queue-empty','Загрузка очереди…'));
  if(q.items){const items=[...q.items].sort((a,b)=>String(b.updatedAt).localeCompare(String(a.updatedAt)));const list=node('div','queue-list');if(!items.length)list.append(node('p','queue-empty','Очередь пуста.'));for(const item of items){const task=state.tasks.find(t=>t.id===item.taskId),row=node('article','queue-row'),body=node('div','queue-main');append(body,node('strong','',task?.title||item.taskId),node('p','',nameOf(item.assigneeId)+(item.updatedAt?' · '+formatMoment(item.updatedAt):'')));if(item.note)body.append(node('p','queue-note',item.note));append(row,body,node('span','queue-badge '+(Object.keys(queueLabels).includes(item.status)?item.status:''),queueLabels[item.status]||item.status));list.append(row);}host.append(list);list.scrollTop=priorScroll;}
- const enqueued=new Set((q.items||[]).map(x=>x.taskId));const tasks=state.tasks.filter(t=>t.status!=='done'&&!enqueued.has(t.id));const form=node('form','queue-form'),label=node('label','','Задача'),select=node('select');select.name='queueTask';const placeholder=node('option','','Выберите задачу');placeholder.value='';select.append(placeholder);for(const t of tasks){const opt=node('option','',t.title+' · '+nameOf(t.assigneeId));opt.value=t.id;select.append(opt);}if(tasks.some(t=>t.id===q.taskId))select.value=q.taskId;else q.taskId='';select.required=true;select.disabled=mode!=='live'||q.saving||!q.items||Boolean(q.error);select.onchange=()=>{q.taskId=select.value;button.disabled=select.disabled||!q.taskId;};label.append(select);const button=node('button','button secondary',q.saving?'Постановка…':'Поставить в очередь');button.type='submit';button.disabled=select.disabled||!q.taskId;append(form,label,button);form.onsubmit=e=>{e.preventDefault();void enqueueTask();};host.append(form);if(keepFocus&&!select.disabled)select.focus({preventScroll:true});}
+ const enqueued=new Set((q.items||[]).map(x=>x.taskId));const tasks=state.tasks.filter(t=>t.status!=='done'&&!t.projectId&&!t.teamWorkId&&!enqueued.has(t.id));const form=node('form','queue-form'),label=node('label','','Задача'),select=node('select');select.name='queueTask';const placeholder=node('option','','Выберите задачу');placeholder.value='';select.append(placeholder);for(const t of tasks){const opt=node('option','',t.title+' · '+nameOf(t.assigneeId));opt.value=t.id;select.append(opt);}if(tasks.some(t=>t.id===q.taskId))select.value=q.taskId;else q.taskId='';select.required=true;select.disabled=mode!=='live'||q.saving||!q.items||Boolean(q.error);select.onchange=()=>{q.taskId=select.value;button.disabled=select.disabled||!q.taskId;};label.append(select);const button=node('button','button secondary',q.saving?'Постановка…':'Поставить в очередь');button.type='submit';button.disabled=select.disabled||!q.taskId;append(form,label,button);form.onsubmit=e=>{e.preventDefault();void enqueueTask();};host.append(form);if(keepFocus&&!select.disabled)select.focus({preventScroll:true});}
 async function enqueueTask(){const q=queueState;if(mode!=='live'||q.saving||!q.taskId)return;const id=q.taskId;q.saving=true;renderQueue();try{const r=await fetch('/api/work-items',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({taskId:id}),signal:AbortSignal.timeout(5000)});if(!r.ok)throw new Error('HTTP '+r.status);q.taskId='';notify('Задача поставлена в очередь. Внешний AI не запущен.');}catch(e){notify('Не удалось поставить задачу в очередь: '+String(e.message).slice(0,100),true);}finally{q.saving=false;await refreshQueue();renderQueue();}}
 function isRuntimeSnapshot(s){return Boolean(s&&typeof s.enabled==='boolean'&&typeof s.mode==='string'&&Array.isArray(s.runs)&&Array.isArray(s.providers)&&s.runs.every(r=>r&&typeof r.id==='string'&&typeof r.agentId==='string'&&typeof r.status==='string')&&s.providers.every(p=>p&&typeof p.id==='string'&&typeof p.isSimulation==='boolean'&&typeof p.available==='boolean'));}
 function runtimeApiReady(){return mode==='live'&&state.demoMode===true&&runtimeState.supported===true&&runtimeState.fresh&&runtimeState.snapshot?.mode==='demo'&&!runtimeState.saving&&!runtimeState.loading;}
-function runtimeDemoReady(){return runtimeApiReady()&&!ownerChatInFlight.size&&!ownerChatActive()&&!claudeState.busy&&!codexState.busy;}
+function runtimeDemoReady(){return runtimeApiReady()&&!ownerChatInFlight.size&&!ownerChatActive()&&!liveRequestBusy();}
 function demoAdapterAvailable(){return Boolean(runtimeState.snapshot?.providers.some(p=>p.isSimulation&&p.available));}
-function canRuntimeAction(kind){if(!runtimeDemoReady())return false;const enabled=runtimeState.snapshot.enabled;if(kind==='stop')return enabled;if(!demoAdapterAvailable())return false;return kind==='scenario'||(!enabled&&(kind==='start'||kind==='step'));}
+function canRuntimeAction(kind){if(!runtimeDemoReady())return false;const enabled=runtimeState.snapshot.enabled;if(kind==='stop')return enabled;if(!demoAdapterAvailable())return false;return kind==='scenario'?(!liveSlots.some(slot=>['kitty','sam','victor','foxy'].includes(slot.agentId)&&slotBound(slot))):(!enabled&&(kind==='start'||kind==='step'));}
 async function refreshRuntime({quiet=false,force=false}={}){
  const r=runtimeState;if(mode!=='live'||r.loading||r.saving||(!force&&Date.now()<r.retryAfter))return;
  r.loading=true;if(!quiet){renderRuntime();if(selection)renderAgentRuns(selection);}
  try{const response=await fetch('/api/runtime',{cache:'no-store',signal:AbortSignal.timeout(4000)});if(response.status===404||response.status===405){r.supported=false;r.fresh=false;r.retryAfter=Date.now()+15000;r.error='Этот сервер ещё не поддерживает оркестратор.';return;}if(!response.ok)throw new Error('HTTP '+response.status);const snapshot=await response.json();if(!isRuntimeSnapshot(snapshot))throw new Error('Некорректный ответ runtime API');if(mode!=='live')return;r.snapshot=snapshot;r.supported=true;r.fresh=true;r.error='';r.retryAfter=0;}
  catch(e){r.fresh=false;r.error='Не удалось получить состояние исполнения: '+String(e.message||e).slice(0,120);}
- finally{r.loading=false;renderRuntime();if(selection)renderAgentRuns(selection);}
+ finally{r.loading=false;renderRuntime();if(selection){renderAgentRuns(selection);renderOwnerChat(selection);}}
 }
 async function performRuntimeAction(kind){
  if(!canRuntimeAction(kind))return false;const r=runtimeState,paths={start:'start',stop:'stop',step:'step',scenario:'demo-scenario'};
@@ -293,10 +317,10 @@ function newestRuns(items){return [...items].sort((a,b)=>String(b.createdAt||'')
 function renderRunCard(run,{compact=false}={}){
  const card=node('article','runtime-run'),header=node('div','runtime-run-header'),title=node('strong','',state.tasks.find(t=>t.id===run.taskId)?.title||run.taskId||'Рабочий элемент'),kind=run.status==='running'?'running':run.status==='succeeded'?'completed':'blocked';
  append(header,title,node('span','queue-badge '+kind,runLabels[run.status]||run.status));card.append(header);
- const provider=runtimeState.snapshot?.providers.find(p=>p.id===run.runtimeId),meta=[compact?'':nameOf(run.agentId),run.runtimeId,run.runtimeId===claudeRuntimeId?'Claude Code · реальный запуск':run.runtimeId===codexRuntimeId?'OpenAI Codex · реальный запуск':provider?(provider.isSimulation?'ДЕМО':'Внешний адаптер'):'Тип адаптера неизвестен',Number.isInteger(run.attempt)?'Попытка '+run.attempt:'',Number.isInteger(run.fence)?'Ревизия '+run.fence:'',formatMoment(run.createdAt)].filter(Boolean);
+ const provider=runtimeState.snapshot?.providers.find(p=>p.id===run.runtimeId),meta=[compact?'':nameOf(run.agentId),run.runtimeId,liveProviderLabel(run.runtimeId)?liveProviderLabel(run.runtimeId)+' · реальный запуск':provider?(provider.isSimulation?'ДЕМО':'Внешний адаптер'):'Тип адаптера неизвестен',Number.isInteger(run.attempt)?'Попытка '+run.attempt:'',Number.isInteger(run.fence)?'Ревизия '+run.fence:'',formatMoment(run.createdAt)].filter(Boolean);
  card.append(node('p','runtime-run-meta',meta.join(' · ')));
  if(run.finishedAt)card.append(node('p','runtime-run-meta','Завершён: '+formatMoment(run.finishedAt)));
- if(run.sessionRef&&run.runtimeId!==claudeRuntimeId&&run.runtimeId!==codexRuntimeId)card.append(node('p','runtime-run-meta','Ссылка на сессию сохранена'));
+ if(run.sessionRef&&!liveSlotForRuntime(run.runtimeId))card.append(node('p','runtime-run-meta','Ссылка на сессию сохранена'));
  if(run.error)card.append(node('p','runtime-run-error',String(run.error)));
  if(run.output)card.append(node('p','runtime-run-result',typeof run.output==='string'?run.output:JSON.stringify(run.output)));
  return card;
@@ -469,115 +493,77 @@ function renderRuntime(){
  for(const kind of ['start','stop','step','scenario'])$('runtime-'+kind).disabled=!canRuntimeAction(kind);
  $('runtime-refresh').disabled=mode!=='live'||r.loading||r.saving;
  const providers=$('runtime-providers');providers.replaceChildren();
- if(s)for(const p of s.providers){const line=node('div','runtime-provider');append(line,node('strong','',p.provider||p.id),node('span','context-muted',(p.isSimulation?'ДЕМО-адаптер':'Внешний адаптер')+' · '+(p.available?'доступен':'недоступен')));providers.append(line);}
+ if(s)for(const p of s.providers){const line=node('div','runtime-provider');append(line,node('strong','',(p.provider||p.id)+(liveSlotForRuntime(p.id)?' · '+liveSlotForRuntime(p.id).name:'')),node('span','context-muted',(p.isSimulation?'ДЕМО-адаптер':'Внешний адаптер')+' · '+(p.available?'доступен':'недоступен')+(Number.isFinite(p.maxBudgetUsd)&&p.maxBudgetUsd>0?' · расчётный бюджет запуска: $'+p.maxBudgetUsd.toFixed(2):'')));providers.append(line);}
  const runs=newestRuns(s?.runs||[]),list=$('runtime-runs');$('runtime-run-count').textContent=String(runs.length)+(r.fresh?'':' · последнее состояние');list.replaceChildren();
  if(!runs.length)list.append(node('p','context-muted','Сохранённых запусков пока нет.'));
  for(const run of runs.slice(0,100))list.append(renderRunCard(run));if(runs.length>100)list.append(node('p','context-muted','Показаны последние 100 из '+runs.length));
  const history=$('runtime-handoffs');history.replaceChildren();const events=orderedEvents().filter(e=>e.type==='work.handed_off').reverse();
  if(!events.length)history.append(node('p','context-muted','Передач пока нет.'));
  for(const e of events.slice(0,100)){const card=node('article','runtime-run');append(card,node('strong','',nameOf(e.fromAgentId)+' → '+nameOf(e.toAgentId)),node('p','runtime-run-result',e.text||'Передача работы'),node('p','runtime-run-meta',formatMoment(e.createdAt)));history.append(card);}
- renderHandoff();renderClaude();renderCodex();
+ renderHandoff();for(const slot of liveSlots)renderLiveSlot(slot);
 }
-function claudeProvider(){return runtimeState.snapshot?.providers.find(p=>p.id===claudeRuntimeId&&!p.isSimulation);}
-function steveBound(){return getAgent('steve')?.runtimeId===claudeRuntimeId;}
-function steveDemoBinding(){const id=getAgent('steve')?.runtimeId;return Boolean(id&&runtimeState.snapshot?.providers.some(p=>p.id===id&&p.isSimulation));}
-function claudeEligibleItems(){return (queueState.items||[]).filter(w=>w.assigneeId==='steve'&&w.status==='pending'&&Number.isSafeInteger(w.fence)&&state.tasks.some(t=>t.id===w.taskId&&t.status!=='done'));}
-function claudeReady(){return runtimeApiReady()&&!ownerChatInFlight.size&&!ownerChatActive()&&!claudeState.busy&&!codexState.busy&&claudeProvider()?.available===true&&runtimeState.snapshot.enabled===false;}
-function canClaudeBind(){return Boolean(claudeReady()&&steveDemoBinding()&&!steveBound()&&!claudeState.boundObserved&&claudeState.bindConsent&&!queueState.error&&!queueState.loading&&!queueState.saving&&Array.isArray(queueState.items)&&!queueState.items.some(w=>w.assigneeId==='steve'&&w.status==='running'));}
-function canClaudeStep(){const w=claudeEligibleItems().find(w=>w.id===claudeState.workItemId);return Boolean(claudeReady()&&steveBound()&&!queueState.error&&!queueState.loading&&!queueState.saving&&w&&w.fence===claudeState.fence&&claudeState.stepConsent);}
-function claudeNotice(){
- const provider=claudeProvider(),c=claudeState;
- if(c.busy==='step')return 'Реальный запрос Claude Code выполняется. Не закрывайте вкладку и не повторяйте запрос до проверки журнала.';
- if(c.busy==='bind')return 'Сохраняется привязка Стива.';
+function slotProvider(slot){return runtimeState.snapshot?.providers.find(p=>p.id===slot?.runtimeId&&!p.isSimulation);}
+function slotBound(slot){return getAgent(slot.agentId)?.runtimeId===slot.runtimeId;}
+function slotDemoBinding(slot){const id=getAgent(slot.agentId)?.runtimeId;return Boolean(id&&runtimeState.snapshot?.providers.some(p=>p.id===id&&p.isSimulation));}
+function slotEligibleItems(slot){return (queueState.items||[]).filter(w=>w.assigneeId===slot.agentId&&w.status==='pending'&&Number.isSafeInteger(w.fence)&&state.tasks.some(t=>t.id===w.taskId&&t.status!=='done'&&!t.teamWorkId&&!t.projectId));}
+function slotReady(slot){return runtimeApiReady()&&!ownerChatInFlight.size&&!ownerChatActive()&&!liveRequestBusy()&&slotProvider(slot)?.available===true&&runtimeState.snapshot.enabled===false;}
+function canSlotBind(slot){const c=slot.state;return Boolean(slotReady(slot)&&slotDemoBinding(slot)&&!slotBound(slot)&&!c.boundObserved&&c.bindConsent&&!queueState.error&&!queueState.loading&&!queueState.saving&&Array.isArray(queueState.items)&&!queueState.items.some(w=>w.assigneeId===slot.agentId&&w.status==='running'));}
+function canSlotStep(slot){const c=slot.state,w=slotEligibleItems(slot).find(w=>w.id===c.workItemId);return Boolean(slotReady(slot)&&slotBound(slot)&&!queueState.error&&!queueState.loading&&!queueState.saving&&w&&w.fence===c.fence&&c.stepConsent);}
+function slotNotice(slot){
+ const {provider:name,state:c}=slot,provider=slotProvider(slot);
+ if(c.busy==='step')return 'Реальный запрос '+name+' выполняется. Не повторяйте запрос до проверки журнала.';
+ if(c.busy==='bind')return 'Сохраняется привязка '+slot.genitive+'.';
  if(mode!=='live')return 'Требуется связь с локальным сервером. Реальные запросы отключены.';
  if(!runtimeState.fresh||runtimeState.loading)return 'Ожидается подтверждение состояния сервера.';
- if(!provider)return 'Этот сервер не объявляет адаптер Claude Code.';
- if(!provider.available)return 'Claude Code недоступен в локальной конфигурации; реальные запросы отключены.';
- if(runtimeState.snapshot?.enabled)return 'Остановите ДЕМО-воркер перед подключением или ручным вызовом Claude Code.';
- if(steveBound())return queueState.error?'Стив привязан к Claude Code, но очередь недоступна.':queueState.items&&!claudeEligibleItems().length?'Стив привязан к Claude Code. Нет ожидающей работы Стива: назначьте ему задачу и поставьте её в очередь на доске.':'Стив привязан к Claude Code. Выберите поставленную в очередь работу и подтвердите отправку.';
- if(c.boundObserved)return 'Привязка сохранена. Ожидается обновление профиля Стива.';
- if(!steveDemoBinding())return 'Недопустимая текущая привязка Стива. Изменения отключены.';
- return 'Claude Code доступен. Подключение выполняется только после вашего подтверждения.';
+ if(!provider)return 'Этот сервер ещё не объявляет адаптер для '+slot.genitive+'.';
+ if(!provider.available)return name+' недоступен для '+slot.genitive+' в локальной конфигурации. Реальные запросы отключены.'+(slot.agentId==='victor'?' Однократная настройка: Setup-Victor-Codex.cmd.':'');
+ if(runtimeState.snapshot?.enabled)return 'Остановите ДЕМО-воркер перед подключением или ручным вызовом '+name+'.';
+ if(liveRequestBusy())return 'Оркестратор выполняет другой реальный запрос.';
+ if(slotBound(slot))return queueState.error?'Привязка сохранена, но очередь недоступна.':queueState.items&&!slotEligibleItems(slot).length?'Привязка сохранена. Нет ожидающей текстовой работы: можно назначить задачу и поставить её в очередь на доске.':'Привязка сохранена. Выберите поставленную в очередь текстовую работу и подтвердите отправку.';
+ if(c.boundObserved)return 'Привязка сохранена. Ожидается обновление профиля.';
+ if(!slotDemoBinding(slot))return 'Недопустимая текущая привязка. Изменения отключены.';
+ return name+' доступен. Подключение выполняется только после вашего подтверждения.';
 }
-function renderClaude(){
+function renderLiveSlot(slot){
  if(!$('runtime-dialog').open)return;
- const c=claudeState,provider=claudeProvider(),bound=steveBound(),advertised=mode==='live'&&runtimeState.fresh&&Boolean(provider),ready=claudeReady(),items=claudeEligibleItems(),selected=items.find(w=>w.id===c.workItemId);
+ const {key,state:c}=slot,provider=slotProvider(slot),bound=slotBound(slot),advertised=mode==='live'&&runtimeState.fresh&&Boolean(provider),ready=slotReady(slot),items=slotEligibleItems(slot),selected=items.find(w=>w.id===c.workItemId);
  if(c.workItemId&&(!selected||selected.fence!==c.fence)){c.workItemId='';c.fence=null;c.stepConsent=false;}
- const badge=$('claude-status');badge.textContent=c.busy==='step'?'Реальный запуск':c.busy?'Подключение…':!advertised?'Не подтверждён':!provider.available?'Недоступен':bound?'Стив подключён':'Доступен';badge.className='queue-badge '+(c.busy==='step'?'running':advertised&&provider.available&&bound?'completed':'');
- $('claude-notice').textContent=claudeNotice();
- const bindPanel=$('claude-bind-panel'),stepForm=$('claude-step-form');bindPanel.hidden=!(advertised&&provider.available&&steveDemoBinding()&&!bound&&!c.boundObserved);stepForm.hidden=!bound;
- const bindConsent=$('claude-bind-consent'),stepConsent=$('claude-step-consent'),work=$('claude-work');
+ const badge=$(key+'-status');badge.textContent=c.busy==='step'?'Реальный запуск':c.busy?'Подключение…':!advertised?'Не подтверждён':!provider.available?'Недоступен':bound?'Подключён':'Доступен';badge.className='queue-badge '+(c.busy==='step'?'running':advertised&&provider.available&&bound?'completed':'');
+ $(key+'-notice').textContent=slotNotice(slot);
+ const bindPanel=$(key+'-bind-panel'),stepForm=$(key+'-step-form');bindPanel.hidden=!(advertised&&provider.available&&slotDemoBinding(slot)&&!bound&&!c.boundObserved);stepForm.hidden=!bound;
+ const bindConsent=$(key+'-bind-consent'),stepConsent=$(key+'-step-consent'),work=$(key+'-work');
  bindConsent.checked=c.bindConsent;bindConsent.disabled=!ready||bindPanel.hidden;
- $('claude-bind').disabled=!canClaudeBind();
+ $(key+'-bind').disabled=!canSlotBind(slot);
  setOptions(work,[['','Выберите элемент очереди'],...items.map(w=>[w.id,(state.tasks.find(t=>t.id===w.taskId)?.title||w.taskId)+' · '+w.id])],c.workItemId);
  work.disabled=!ready||!bound||!!queueState.error||!queueState.items;
  stepConsent.checked=c.stepConsent;stepConsent.disabled=!ready||!bound||!c.workItemId;
- $('claude-step').disabled=!canClaudeStep();$('claude-result').textContent=c.result;
+ $(key+'-step').disabled=!canSlotStep(slot);$(key+'-result').textContent=c.result;
 }
-async function bindClaude(){
- if(!canClaudeBind())return false;const c=claudeState;c.busy='bind';c.bindConsent=false;c.result='';updateMode();renderRuntime();let confirmed=false;
- try{const response=await fetch('/api/runtime/claude/bind',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({agentId:'steve'}),signal:AbortSignal.timeout(10000)});if(!response.ok)throw new Error('HTTP '+response.status);const agent=await response.json();if(agent?.id!=='steve'||agent.runtimeId!==claudeRuntimeId)throw new Error('Некорректное подтверждение');confirmed=true;c.boundObserved=true;c.result='Привязка Стива сохранена. Запрос модели не выполнялся.';notify(c.result);}
+async function bindSlot(slot){
+ if(!canSlotBind(slot))return false;const c=slot.state;c.busy='bind';c.bindConsent=false;c.result='';updateMode();renderRuntime();let confirmed=false;
+ try{const response=await fetch('/api/runtime/'+slot.key+'/bind',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({agentId:slot.agentId}),signal:AbortSignal.timeout(10000)});if(!response.ok)throw new Error('HTTP '+response.status);const agent=await response.json();if(agent?.id!==slot.agentId||agent.runtimeId!==slot.runtimeId)throw new Error('Некорректное подтверждение');confirmed=true;c.boundObserved=true;c.result='Привязка '+slot.genitive+' сохранена. Запрос модели не выполнялся.';notify(c.result);}
  catch(e){c.result='Привязка не подтверждена: '+String(e.message||e).slice(0,100)+'. Проверьте профиль и состояние сервера перед повторной попыткой.';notify(c.result,true);}
  finally{c.busy='';runtimeState.fresh=false;if(mode==='live'){await poll();await refreshRuntime({force:true});await refreshQueue();}updateMode();renderRuntime();}
  return confirmed;
 }
-async function stepClaude(){
- if(!canClaudeStep())return false;const c=claudeState,workItemId=c.workItemId;c.busy='step';c.stepConsent=false;c.workItemId='';c.fence=null;c.result='';updateMode();renderRuntime();let confirmed=false;
- try{const response=await fetch('/api/runtime/claude/step',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({workItemId}),signal:AbortSignal.timeout(100000)});if(!response.ok)throw new Error('HTTP '+response.status);const result=await response.json(),run=result?.run;if(!run||run.workItemId!==workItemId||run.agentId!=='steve'||run.runtimeId!==claudeRuntimeId&&run.runtimeId!==codexRuntimeId)throw new Error('Некорректное подтверждение запуска');confirmed=true;c.result='Реальный запуск Claude Code: '+(runLabels[run.status]||run.status)+'. Подробности в журнале запусков. Статус карточки меняется отдельно.';notify(c.result,run.status!=='succeeded');}
+async function stepSlot(slot){
+ if(!canSlotStep(slot))return false;const c=slot.state,workItemId=c.workItemId;c.busy='step';c.stepConsent=false;c.workItemId='';c.fence=null;c.result='';updateMode();renderRuntime();let confirmed=false;
+ try{const response=await fetch('/api/runtime/'+slot.key+'/step',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({workItemId}),signal:AbortSignal.timeout(100000)});if(!response.ok)throw new Error('HTTP '+response.status);const result=await response.json(),run=result?.run;if(!run||run.workItemId!==workItemId||run.agentId!==slot.agentId||run.runtimeId!==slot.runtimeId)throw new Error('Некорректное подтверждение запуска');confirmed=true;c.result='Реальный запуск '+slot.provider+': '+(runLabels[run.status]||run.status)+'. Подробности в журнале запусков. Статус карточки меняется отдельно.';notify(c.result,run.status!=='succeeded');}
  catch(e){c.result='Исход запроса не подтверждён: '+String(e.message||e).slice(0,100)+'. Не повторяйте автоматически: вызов мог израсходовать квоту. Проверьте журнал и очередь.';notify(c.result,true);}
  finally{c.busy='';runtimeState.fresh=false;if(mode==='live'){await poll();await refreshRuntime({force:true});await refreshQueue();}updateMode();renderRuntime();}
  return confirmed;
 }
-function codexProvider(){return runtimeState.snapshot?.providers.find(p=>p.id===codexRuntimeId&&!p.isSimulation);}
-function annaBound(){return getAgent('anna')?.runtimeId===codexRuntimeId;}
-function annaDemoBinding(){const id=getAgent('anna')?.runtimeId;return Boolean(id&&runtimeState.snapshot?.providers.some(p=>p.id===id&&p.isSimulation));}
-function codexEligibleItems(){return (queueState.items||[]).filter(w=>w.assigneeId==='anna'&&w.status==='pending'&&Number.isSafeInteger(w.fence)&&state.tasks.some(t=>t.id===w.taskId&&t.status!=='done'));}
-function codexReady(){return runtimeApiReady()&&!ownerChatInFlight.size&&!ownerChatActive()&&!codexState.busy&&!claudeState.busy&&codexProvider()?.available===true&&runtimeState.snapshot.enabled===false;}
-function canCodexBind(){return Boolean(codexReady()&&annaDemoBinding()&&!annaBound()&&!codexState.boundObserved&&codexState.bindConsent&&!queueState.error&&!queueState.loading&&!queueState.saving&&Array.isArray(queueState.items)&&!queueState.items.some(w=>w.assigneeId==='anna'&&w.status==='running'));}
-function canCodexStep(){const w=codexEligibleItems().find(w=>w.id===codexState.workItemId);return Boolean(codexReady()&&annaBound()&&!queueState.error&&!queueState.loading&&!queueState.saving&&w&&w.fence===codexState.fence&&codexState.stepConsent);}
-function codexNotice(){
- const provider=codexProvider(),c=codexState;
- if(c.busy==='step')return 'Реальный запрос OpenAI Codex выполняется. Не закрывайте вкладку и не повторяйте запрос до проверки журнала.';
- if(c.busy==='bind')return 'Сохраняется привязка Анны.';
- if(mode!=='live')return 'Требуется связь с локальным сервером. Реальные запросы отключены.';
- if(!runtimeState.fresh||runtimeState.loading)return 'Ожидается подтверждение состояния сервера.';
- if(!provider)return 'Этот сервер не объявляет адаптер OpenAI Codex.';
- if(!provider.available)return 'OpenAI Codex недоступен в локальной конфигурации; реальные запросы отключены.';
- if(runtimeState.snapshot?.enabled)return 'Остановите ДЕМО-воркер перед подключением или ручным вызовом OpenAI Codex.';
- if(annaBound())return queueState.error?'Анна привязана к OpenAI Codex, но очередь недоступна.':queueState.items&&!codexEligibleItems().length?'Анна привязана к OpenAI Codex. Нет ожидающей работы Анны: назначьте ей задачу и поставьте её в очередь на доске.':'Анна привязана к OpenAI Codex. Выберите поставленную в очередь работу и подтвердите отправку.';
- if(c.boundObserved)return 'Привязка сохранена. Ожидается обновление профиля Анны.';
- if(!annaDemoBinding())return 'Недопустимая текущая привязка Анны. Изменения отключены.';
- return 'OpenAI Codex доступен. Подключение выполняется только после вашего подтверждения.';
-}
-function renderCodex(){
- if(!$('runtime-dialog').open)return;
- const c=codexState,provider=codexProvider(),bound=annaBound(),advertised=mode==='live'&&runtimeState.fresh&&Boolean(provider),ready=codexReady(),items=codexEligibleItems(),selected=items.find(w=>w.id===c.workItemId);
- if(c.workItemId&&(!selected||selected.fence!==c.fence)){c.workItemId='';c.fence=null;c.stepConsent=false;}
- const badge=$('codex-status');badge.textContent=c.busy==='step'?'Реальный запуск':c.busy?'Подключение…':!advertised?'Не подтверждён':!provider.available?'Недоступен':bound?'Анна подключена':'Доступен';badge.className='queue-badge '+(c.busy==='step'?'running':advertised&&provider.available&&bound?'completed':'');
- $('codex-notice').textContent=codexNotice();
- const bindPanel=$('codex-bind-panel'),stepForm=$('codex-step-form');bindPanel.hidden=!(advertised&&provider.available&&annaDemoBinding()&&!bound&&!c.boundObserved);stepForm.hidden=!bound;
- const bindConsent=$('codex-bind-consent'),stepConsent=$('codex-step-consent'),work=$('codex-work');
- bindConsent.checked=c.bindConsent;bindConsent.disabled=!ready||bindPanel.hidden;
- $('codex-bind').disabled=!canCodexBind();
- setOptions(work,[['','Выберите элемент очереди'],...items.map(w=>[w.id,(state.tasks.find(t=>t.id===w.taskId)?.title||w.taskId)+' · '+w.id])],c.workItemId);
- work.disabled=!ready||!bound||!!queueState.error||!queueState.items;
- stepConsent.checked=c.stepConsent;stepConsent.disabled=!ready||!bound||!c.workItemId;
- $('codex-step').disabled=!canCodexStep();$('codex-result').textContent=c.result;
-}
-async function bindCodex(){
- if(!canCodexBind())return false;const c=codexState;c.busy='bind';c.bindConsent=false;c.result='';updateMode();renderRuntime();let confirmed=false;
- try{const response=await fetch('/api/runtime/codex/bind',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({agentId:'anna'}),signal:AbortSignal.timeout(10000)});if(!response.ok)throw new Error('HTTP '+response.status);const agent=await response.json();if(agent?.id!=='anna'||agent.runtimeId!==codexRuntimeId)throw new Error('Некорректное подтверждение');confirmed=true;c.boundObserved=true;c.result='Привязка Анны сохранена. Запрос модели не выполнялся.';notify(c.result);}
- catch(e){c.result='Привязка не подтверждена: '+String(e.message||e).slice(0,100)+'. Проверьте профиль и состояние сервера перед повторной попыткой.';notify(c.result,true);}
- finally{c.busy='';runtimeState.fresh=false;if(mode==='live'){await poll();await refreshRuntime({force:true});await refreshQueue();}updateMode();renderRuntime();}
- return confirmed;
-}
-async function stepCodex(){
- if(!canCodexStep())return false;const c=codexState,workItemId=c.workItemId;c.busy='step';c.stepConsent=false;c.workItemId='';c.fence=null;c.result='';updateMode();renderRuntime();let confirmed=false;
- try{const response=await fetch('/api/runtime/codex/step',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({workItemId}),signal:AbortSignal.timeout(100000)});if(!response.ok)throw new Error('HTTP '+response.status);const result=await response.json(),run=result?.run;if(!run||run.workItemId!==workItemId||run.agentId!=='anna'||run.runtimeId!==codexRuntimeId)throw new Error('Некорректное подтверждение запуска');confirmed=true;c.result='Реальный запуск OpenAI Codex: '+(runLabels[run.status]||run.status)+'. Подробности в журнале запусков. Статус карточки меняется отдельно.';notify(c.result,run.status!=='succeeded');}
- catch(e){c.result='Исход запроса не подтверждён: '+String(e.message||e).slice(0,100)+'. Не повторяйте автоматически: вызов мог израсходовать квоту. Проверьте журнал и очередь.';notify(c.result,true);}
- finally{c.busy='';runtimeState.fresh=false;if(mode==='live'){await poll();await refreshRuntime({force:true});await refreshQueue();}updateMode();renderRuntime();}
- return confirmed;
-}
+function claudeReady(){return slotReady(liveSlots[0]);}
+function steveBound(){return slotBound(liveSlots[0]);}
+function annaBound(){return slotBound(liveSlots[1]);}
+function bindClaude(){return bindSlot(liveSlots[0]);}
+function stepClaude(){return stepSlot(liveSlots[0]);}
+function bindCodex(){return bindSlot(liveSlots[1]);}
+function stepCodex(){return stepSlot(liveSlots[1]);}
+function canClaudeBind(){return canSlotBind(liveSlots[0]);}
+function canClaudeStep(){return canSlotStep(liveSlots[0]);}
+function canCodexBind(){return canSlotBind(liveSlots[1]);}
+function canCodexStep(){return canSlotStep(liveSlots[1]);}
 function eligibleHandoffItems(){return (queueState.items||[]).filter(w=>['pending','blocked','completed'].includes(w.status)&&Number.isSafeInteger(w.fence)&&w.fence>=0&&state.tasks.some(t=>t.id===w.taskId&&t.status!=='done'));}
 function validateHandoff(){
  const d=runtimeState.handoff,current=eligibleHandoffItems().find(w=>w.id===d.workItemId);
@@ -605,13 +591,13 @@ async function submitHandoff(){
  finally{r.saving=false;r.fresh=false;await refreshQueue();await refreshRuntime({force:true});if(mode==='live')void poll();renderRuntime();}
  return success;
 }
-function showDialog(id){const d=$(id);if(!d.open)d.showModal();if(id==='board-dialog'){renderQueue();void refreshQueue();}if(id==='runtime-dialog'){renderRuntime();void refreshRuntime({force:true});void refreshQueue();}}
+function showDialog(id){const d=$(id);if(!d.open)d.showModal();if(id==='board-dialog'){renderQueue();void refreshQueue();if(typeof loadEngineeringTaskProjects==='function')void loadEngineeringTaskProjects(mode==='live');}if(id==='runtime-dialog'){renderRuntime();void refreshRuntime({force:true});void refreshQueue();}}
 $('open-board').addEventListener('click',()=>showDialog('board-dialog'));$('open-activity').addEventListener('click',()=>showDialog('activity-dialog'));$('close-person').addEventListener('click',()=>$('profile-dialog').close());
 $('profile-dialog').addEventListener('close',()=>{selection=null;delete $('profile').dataset.agent;renderTeam(state.agents);});
 $('profile-tabs').addEventListener('click',e=>{const tab=e.target.closest('[data-profile-tab]');if(tab)selectProfileTab(tab.dataset.profileTab);});
-$('profile-tabs').addEventListener('keydown',e=>{const index=profileTabNames.indexOf(e.target.dataset.profileTab);if(index<0)return;const next=e.key==='ArrowRight'?(index+1)%profileTabNames.length:e.key==='ArrowLeft'?(index+profileTabNames.length-1)%profileTabNames.length:e.key==='Home'?0:e.key==='End'?profileTabNames.length-1:-1;if(next>=0){e.preventDefault();selectProfileTab(profileTabNames[next],{focus:true});}});document.querySelectorAll('.nav-button').forEach(b=>b.addEventListener('click',()=>{if(b.dataset.view==='board')showDialog('board-dialog');else if(b.dataset.view==='activity')showDialog('activity-dialog');else window.scrollTo({top:0,behavior:'smooth'});}));document.querySelectorAll('.dialog-close').forEach(b=>b.addEventListener('click',()=>b.closest('dialog').close()));
-$('task-form').addEventListener('submit',async e=>{e.preventDefault();const form=e.currentTarget,fd=new FormData(form),data=Object.fromEntries(fd.entries());data.title=data.title.trim();if(!data.title)return;if(await action('/api/tasks',data,()=>{const id='DEMO-'+eventId().slice(0,8);state.tasks.push({...data,id,status:'backlog'});addEvent('task.assigned',null,data.assigneeId,'Назначена задача: '+data.title,id);})){form.elements.title.value='';form.elements.description.value='';notify('Задача создана');}});
-$('step').addEventListener('click',()=>{if(claudeState.busy||codexState.busy||(mode==='live'&&(steveBound()||annaBound())))return;if(mode==='demo')demoStep();else action('/api/demo/step',{},()=>{});});
+$('profile-tabs').addEventListener('keydown',e=>{const index=profileTabNames.indexOf(e.target.dataset.profileTab);if(index<0)return;const next=e.key==='ArrowRight'?(index+1)%profileTabNames.length:e.key==='ArrowLeft'?(index+profileTabNames.length-1)%profileTabNames.length:e.key==='Home'?0:e.key==='End'?profileTabNames.length-1:-1;if(next>=0){e.preventDefault();selectProfileTab(profileTabNames[next],{focus:true});}});document.querySelectorAll('.nav-button').forEach(b=>b.addEventListener('click',()=>{if(b.dataset.view==='board')showDialog('board-dialog');else if(b.dataset.view==='activity')showDialog('activity-dialog');else if(b.dataset.view==='engineering')showDialog('engineering-dialog');else if(b.dataset.view!=='usage')window.scrollTo({top:0,behavior:'smooth'});}));document.querySelectorAll('.dialog-close').forEach(b=>b.addEventListener('click',()=>b.closest('dialog').close()));
+$('task-form').addEventListener('submit',async e=>{e.preventDefault();const form=e.currentTarget,fd=new FormData(form),data=Object.fromEntries(fd.entries());data.title=data.title.trim();if(!data.title)return;const projectField=form.elements.projectId;if(projectField?.value&&(projectField.disabled||projectField.selectedOptions[0]?.disabled)){notify('Выбранный проект пока недоступен. Обновите доску или явно выберите «Без проекта».',true);return;}if(projectField?.value)data.projectId=projectField.value;if(!data.projectId)delete data.projectId;if(data.projectId&&mode!=='live'){notify('Инженерные задачи доступны только с backend.',true);return;}if(await action('/api/tasks',data,()=>{const id='DEMO-'+eventId().slice(0,8);state.tasks.push({...data,id,status:'backlog'});addEvent('task.assigned',null,data.assigneeId,'Назначена задача: '+data.title,id);})){form.elements.title.value='';form.elements.description.value='';notify('Задача создана');}});
+$('step').addEventListener('click',()=>{if(liveRequestBusy()||(mode==='live'&&anyLiveBound()))return;if(mode==='demo')demoStep();else action('/api/demo/step',{},()=>{});});
 $('open-runtime').addEventListener('click',()=>showDialog('runtime-dialog'));
 for(const kind of ['start','stop','step','scenario'])$('runtime-'+kind).addEventListener('click',()=>void performRuntimeAction(kind));
 $('runtime-refresh').addEventListener('click',()=>{void refreshRuntime({force:true});void refreshQueue();});
@@ -619,16 +605,14 @@ $('handoff-work').addEventListener('change',e=>{const d=runtimeState.handoff,w=e
 $('handoff-assignee').addEventListener('change',e=>{runtimeState.handoff.assigneeId=e.target.value;$('handoff-submit').disabled=!validateHandoff();});
 $('handoff-reason').addEventListener('input',e=>{runtimeState.handoff.reason=e.target.value;$('handoff-submit').disabled=!validateHandoff();});
 $('runtime-handoff-form').addEventListener('submit',e=>{e.preventDefault();void submitHandoff();});
-$('claude-bind-consent').addEventListener('change',e=>{claudeState.bindConsent=e.target.checked;$('claude-bind').disabled=!canClaudeBind();});
-$('claude-bind').addEventListener('click',()=>void bindClaude());
-$('claude-work').addEventListener('change',e=>{const w=claudeEligibleItems().find(x=>x.id===e.target.value);claudeState.workItemId=w?.id||'';claudeState.fence=w?.fence??null;claudeState.stepConsent=false;renderClaude();});
-$('claude-step-consent').addEventListener('change',e=>{claudeState.stepConsent=e.target.checked;$('claude-step').disabled=!canClaudeStep();});
-$('claude-step-form').addEventListener('submit',e=>{e.preventDefault();void stepClaude();});
-$('codex-bind-consent').addEventListener('change',e=>{codexState.bindConsent=e.target.checked;$('codex-bind').disabled=!canCodexBind();});
-$('codex-bind').addEventListener('click',()=>void bindCodex());
-$('codex-work').addEventListener('change',e=>{const w=codexEligibleItems().find(x=>x.id===e.target.value);codexState.workItemId=w?.id||'';codexState.fence=w?.fence??null;codexState.stepConsent=false;renderCodex();});
-$('codex-step-consent').addEventListener('change',e=>{codexState.stepConsent=e.target.checked;$('codex-step').disabled=!canCodexStep();});
-$('codex-step-form').addEventListener('submit',e=>{e.preventDefault();void stepCodex();});
+for(const slot of liveSlots){
+ const key=slot.key,c=slot.state;
+ $(key+'-bind-consent').addEventListener('change',e=>{c.bindConsent=e.target.checked;$(key+'-bind').disabled=!canSlotBind(slot);});
+ $(key+'-bind').addEventListener('click',()=>void bindSlot(slot));
+ $(key+'-work').addEventListener('change',e=>{const w=slotEligibleItems(slot).find(x=>x.id===e.target.value);c.workItemId=w?.id||'';c.fence=w?.fence??null;c.stepConsent=false;renderLiveSlot(slot);});
+ $(key+'-step-consent').addEventListener('change',e=>{c.stepConsent=e.target.checked;$(key+'-step').disabled=!canSlotStep(slot);});
+ $(key+'-step-form').addEventListener('submit',e=>{e.preventDefault();void stepSlot(slot);});
+}
 
 // Original low-resolution pixel-art assets. Scene is driven only by actual snapshots/events.
 function rect(c,x,y,w,h,color){c.fillStyle=color;c.fillRect(Math.round(x),Math.round(y),w,h);}

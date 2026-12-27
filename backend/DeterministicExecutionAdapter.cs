@@ -9,6 +9,8 @@ public sealed class DeterministicExecutionAdapter : IAgentExecutionAdapter
 
     public async Task<AgentExecutionResult> ExecuteAsync(AgentExecutionRequest request, CancellationToken cancellationToken)
     {
+        if (request.EngineeringDocumentContext is not null)
+            return new("failed", "Инженерная работа не может выполняться в DEMO.");
         // Delays/faults are deliberately part of the fixture; only first attempts fail so recovery is testable.
         var title = request.Task.Title;
         if (request.Attempt == 1 && title.StartsWith("[demo:timeout]", StringComparison.OrdinalIgnoreCase))
