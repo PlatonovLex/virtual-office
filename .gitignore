@@ -1,0 +1,97 @@
+# Virtual Office: local runtime state, credentials and deployment artifacts.
+# Source, documentation, test code, launchers and example configuration stay versioned.
+
+# Local office data and provider sessions (SQLite, backups, Claude/Codex homes).
+**/data/
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.db.lock
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+*.sqlite.lock
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite3-journal
+*.sqlite3.lock
+
+# Private environment/configuration/authentication files.
+.env
+.env.*
+!.env.example
+!.env.*.example
+auth.json
+credentials.json
+.credentials.json
+secrets.json
+appsettings.Local.json
+appsettings.*.local.json
+appsettings.*.Local.json
+settings.local.json
+*.key
+*.pem
+*.pfx
+*.p12
+/.claude/
+/.codex/
+/.aws/
+
+# Staged builds, supervisor state, logs, process state, disposable QA databases.
+**/artifacts/
+/qa/.runs/
+*.log
+*.log.*
+*.pid
+*.dmp
+*.tmp
+*.bak
+*.zip
+
+# .NET build products and project-local SDK/NuGet caches.
+**/bin/
+**/obj/
+/.dotnet-home/
+/.packages/
+**/TestResults/
+*.trx
+*.coverage
+*.coveragexml
+*.nupkg
+*.snupkg
+
+# Frontend dependencies, build/cache and test outputs.
+**/node_modules/
+**/.vite/
+**/.parcel-cache/
+**/dist/
+**/coverage/
+**/.nyc_output/
+**/playwright-report/
+**/test-results/
+
+# Python QA tooling caches and local environments.
+**/__pycache__/
+**/.pytest_cache/
+**/.mypy_cache/
+**/.venv/
+**/venv/
+*.py[cod]
+
+# Local IDE settings and OS/editor noise.
+**/.vs/
+**/.idea/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+*.code-workspace
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+desktop.ini

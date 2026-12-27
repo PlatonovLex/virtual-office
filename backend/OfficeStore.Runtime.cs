@@ -1,0 +1,355 @@
+using System.Globalization;
+using System.Text.Json;
+using Microsoft.Data.Sqlite;
+
+namespace VirtualOffice.Api;
+
+public sealed partial class OfficeStore
+{
+    private const string RunColumns = "id,work_item_id,task_id,agent_id,runtime_id,fence,attempt,status,created_at,finished_at,error,output,session_ref";
+    private static readonly string[] DemoStages = ["kitty", "sam", "victor", "foxy"];
+    private static readonly HashSet<string> ExecutionOutcomes = new(StringComparer.Ordinal)
+        { "succeeded", "failed", "quota", "timeout", "unavailable" };
+
+    public RuntimeRunView[] RuntimeRuns()
+    {
+        RecoverExpiredWork();
+        lock (_gate)
+        {
+            using var connection = Open();
+            using var tx = connection.BeginTransaction(deferred: true);
+            var runs = new List<RuntimeRunView>();
+            using (var cmd = Command(connection, tx, $"SELECT {RunColumns} FROM agent_runs ORDER BY rowid"))
+            using (var reader = cmd.ExecuteReader())
+                while (reader.Read()) runs.Add(RuntimeBindings.PublicRun(ReadRun(reader)));
+            tx.Commit();
+            return runs.ToArray();
+        }
+    }
+
+    /// <summary>One permanent demo-to-real employee activation, explicitly requested by the operator.</summary>
+    internal AgentView BindClaude(string? agentId) => BindLive(agentId, RuntimeBindings.Claude);
+    internal AgentView BindCodex(string? agentId) => BindLive(agentId, RuntimeBindings.Codex);
+    private AgentView BindLive(string? agentId, string runtimeId)
+    {
+        if (agentId is null || agentId != RuntimeBindings.Employee(runtimeId)) throw Bad("Этот runtime разрешён только закреплённому сотруднику.");
+        var provider = runtimeId == RuntimeBindings.Claude ? RuntimeBindings.ClaudeProvider : RuntimeBindings.CodexProvider;
+        RecoverExpiredWork();
+        return Write((connection, tx) =>
+        {
+            var employee = ReadExecutionAgent(connection, tx, agentId, null);
+            if (employee.RuntimeId != RuntimeBindings.Demo) throw Conflict("Сотрудник уже имеет закреплённый runtime. Повторная смена запрещена.");
+            if (Scalar(connection, tx, "SELECT id FROM work_items WHERE assignee_id=$agent AND status='running'", ("$agent", agentId)) is not null)
+                throw Conflict("Сначала завершите активную аренду сотрудника.");
+            using var cmd = Command(connection, tx, "UPDATE agents SET runtime_id=$runtime,provider=$provider WHERE id=$agent AND runtime_id=$demo",
+                ("$runtime", runtimeId), ("$provider", provider),
+                ("$agent", agentId), ("$demo", RuntimeBindings.Demo));
+            if (cmd.ExecuteNonQuery() != 1) throw Conflict("Привязка уже изменена.");
+            // Context ID and historical entries are preserved; demo and live session rows are distinct.
+            Event(connection, tx, "runtime.bound", null, agentId, null,
+                $"Владелец явно привязал {employee.Name} к {provider}. Предыдущая демонстрационная история сохранена отдельно по источнику.", "manual");
+            return employee with { RuntimeId = runtimeId, Provider = provider, Status = "idle" };
+        });
+    }
+
+    internal ClaimedRun? ClaimRun(string? workItemId, string expectedRuntime = RuntimeBindings.Demo, bool ownerChat = false)
+    {
+        var live = RuntimeBindings.IsLive(expectedRuntime);
+        if (expectedRuntime != RuntimeBindings.Demo && !live) throw Bad("Неизвестный runtime.");
+        if (live && string.IsNullOrWhiteSpace(workItemId)) throw Bad("Укажите конкретный workItemId для реального runtime.");
+        RecoverExpiredWork();
+        return Write<ClaimedRun?>((connection, tx) =>
+        {
+            WorkItemView? item;
+            if (workItemId is not null)
+            {
+                item = FindWorkItem(connection, tx, workItemId);
+                if (item.Status != "pending") throw Conflict("Элемент очереди не ожидает исполнения.");
+                if (FindTask(connection, tx, item.TaskId).Status == "done") throw Conflict("Задача уже завершена.");
+                if (Scalar(connection, tx, "SELECT id FROM work_items WHERE assignee_id=$agent AND status='running'",
+                    ("$agent", item.AssigneeId)) is not null)
+                    throw Conflict("У сотрудника уже есть активная аренда.");
+            }
+            else
+            {
+                var nextId = Scalar(connection, tx, """
+                    SELECT w.id FROM work_items w JOIN tasks t ON t.id=w.task_id JOIN agents a ON a.id=w.assignee_id
+                    WHERE w.status='pending' AND t.status <> 'done' AND a.runtime_id=$runtime AND NOT EXISTS(
+                      SELECT 1 FROM work_items r WHERE r.assignee_id=w.assignee_id AND r.status='running')
+                    ORDER BY w.rowid LIMIT 1
+                    """, ("$runtime", RuntimeBindings.Demo)) as string;
+                if (nextId is null) return null;
+                item = FindWorkItem(connection, tx, nextId);
+            }
+            var task = FindTask(connection, tx, item.TaskId);
+            var isOwnerChat = IsOwnerChatWork(connection, tx, item.Id);
+            if (isOwnerChat != ownerChat) throw Conflict("Личные сообщения исполняются только через отправку в чате.");
+            if (task.AssigneeId != item.AssigneeId) throw Conflict("Назначение на карточке и в очереди не совпадает.");
+            var agent = ReadExecutionAgent(connection, tx, item.AssigneeId, item.TaskId);
+            if (agent.RuntimeId != expectedRuntime || (live && agent.Id != RuntimeBindings.Employee(expectedRuntime)))
+                throw Conflict(live ? "Элемент должен быть назначен сотруднику с соответствующим закреплённым runtime." : "Этот сотрудник не закреплён за демо-runtime.");
+            var context = ReadContext(connection, tx, agent.Id);
+            var sessionRef = Scalar(connection, tx, """
+                SELECT session_ref FROM agent_runtime_sessions WHERE agent_id=$agent AND runtime_id=$runtime
+                """, ("$agent", agent.Id), ("$runtime", agent.RuntimeId)) as string;
+            var attempt = checked((int)(long)(Scalar(connection, tx,
+                "SELECT COALESCE(MAX(attempt),0) FROM agent_runs WHERE work_item_id=$item", ("$item", item.Id)) ?? 0L) + 1);
+            // Adapter deadline is shorter than lease; lease is the final fence against late output.
+            var origin = RuntimeBindings.Origin(expectedRuntime);
+            var label = RuntimeBindings.Label(expectedRuntime);
+            var expires = DateTimeOffset.UtcNow.AddSeconds(live ? 120 : 15).ToString("O", CultureInfo.InvariantCulture);
+            var leased = UpdateWorkItem(connection, tx, item, "running", checked(item.Fence + 1), expires, null,
+                "work.claimed", $"{label}: оркестратор получил аренду.", origin);
+            var run = new RuntimeRunView(Guid.NewGuid().ToString("N"), leased.Id, task.Id, agent.Id,
+                agent.RuntimeId, leased.Fence, attempt, "running", Now(), null, null, null, sessionRef);
+            Execute(connection, tx, """
+                INSERT INTO agent_runs(id,work_item_id,task_id,agent_id,runtime_id,fence,attempt,status,created_at,session_ref)
+                VALUES($id,$item,$task,$agent,$runtime,$fence,$attempt,'running',$now,$session)
+                """, ("$id", run.Id), ("$item", leased.Id), ("$task", task.Id), ("$agent", agent.Id),
+                ("$runtime", run.RuntimeId), ("$fence", run.Fence), ("$attempt", attempt),
+                ("$now", run.CreatedAt), ("$session", sessionRef));
+            Event(connection, tx, "runtime.started", agent.Id, null, task.Id,
+                $"{label}: запуск {run.Id}, попытка {attempt}.", origin);
+            return new ClaimedRun(run, new AgentExecutionRequest(run.Id, attempt, agent, task, context, sessionRef,
+                IsConsultationWork(connection, tx, item.Id), isOwnerChat));
+        });
+    }
+
+    internal RuntimeRunView CompleteRun(string runId, AgentExecutionResult result)
+    {
+        // An expired lease is recovered in a separate commit before checking its fence.
+        RecoverExpiredWork();
+        return Write((connection, tx) =>
+        {
+            var run = FindRun(connection, tx, runId);
+            if (run.Status != "running") return run;
+            var live = RuntimeBindings.IsLive(run.RuntimeId);
+            var origin = RuntimeBindings.Origin(run.RuntimeId);
+            var label = RuntimeBindings.Label(run.RuntimeId);
+            var item = FindWorkItem(connection, tx, run.WorkItemId);
+            var task = FindTask(connection, tx, run.TaskId);
+            var agent = ReadExecutionAgent(connection, tx, run.AgentId, task.Id);
+            var preservesLease = item.Status == "running" && item.Fence == run.Fence && item.AssigneeId == run.AgentId;
+            if (!preservesLease || item.LeaseExpiresAt is null ||
+                DateTimeOffset.Parse(item.LeaseExpiresAt, CultureInfo.InvariantCulture) <= DateTimeOffset.UtcNow ||
+                task.AssigneeId != run.AgentId || agent.RuntimeId != run.RuntimeId || task.Status == "done")
+            {
+                var interrupted = FinishRun(connection, tx, run, "interrupted", live
+                    ? "Аренда или назначение изменилось; результат не сохранён, исход внешнего запуска неизвестен."
+                    : "Аренда или назначение изменилось; результат отброшен.", null, run.SessionRef);
+                if (preservesLease)
+                    _ = UpdateWorkItem(connection, tx, item, "blocked", checked(item.Fence + 1), null,
+                        interrupted.Error, "work.blocked", interrupted.Error!, origin);
+                return interrupted;
+            }
+
+            var outcome = ExecutionOutcomes.Contains(result.Outcome) ? result.Outcome : "failed";
+            var output = result.Output?.Trim() ?? "";
+            var sessionRef = string.IsNullOrWhiteSpace(result.SessionRef) ? run.SessionRef : result.SessionRef.Trim();
+            var recipient = result.MessageToAgentId;
+            var message = result.MessageText?.Trim();
+            var proposal = result.Consultation;
+            if (live)
+            {
+                // An opaque real session handle is never returned in the public run or stored as checkpoint text.
+                output = RedactSession(output, run.SessionRef, sessionRef);
+                if (message is not null) message = RedactSession(message, run.SessionRef, sessionRef);
+                if (proposal is not null) proposal = proposal with { Question = RedactSession(proposal.Question, run.SessionRef, sessionRef) };
+            }
+            // Validate normalized text-only output before touching either the context or the queue.
+            if (outcome == "succeeded" && (output.Length is < 1 or > 4000 || sessionRef?.Length > 500 ||
+                (live && (!Guid.TryParse(sessionRef, out _) || (run.SessionRef is not null && !string.Equals(run.SessionRef, sessionRef, StringComparison.OrdinalIgnoreCase)) ||
+                    recipient is not null || message is not null)) ||
+                (recipient is null) != string.IsNullOrWhiteSpace(message) || message?.Length > 4000 ||
+                (recipient is not null && (recipient == run.AgentId || Scalar(connection, tx,
+                    "SELECT id FROM agents WHERE id=$id", ("$id", recipient)) is null))))
+            {
+                outcome = "failed";
+                output = "Адаптер вернул недопустимый текстовый результат.";
+            }
+            if (outcome != "succeeded")
+            {
+                var error = output.Length == 0 ? "Адаптер завершился без результата." : Bound(output, 4000);
+                var failed = FinishRun(connection, tx, run, outcome, error, null, run.SessionRef);
+                _ = UpdateWorkItem(connection, tx, item, "blocked", item.Fence, null, error,
+                    "work.blocked", $"{label}: исполнение остановлено; требуется явный повтор или передача.", origin);
+                return failed;
+            }
+
+            // The SQLite transaction is the sole commit point: run, context, message and work item are atomic.
+            var ownerChat = IsOwnerChatWork(connection, tx, item.Id);
+            AppendContextEntry(connection, tx, run.AgentId, "checkpoint", output, ownerChat ? null : task.Id, origin, null);
+            if (sessionRef is not null)
+                Execute(connection, tx, """
+                    INSERT INTO agent_runtime_sessions(agent_id,runtime_id,session_ref,updated_at)
+                    VALUES($agent,$runtime,$session,$now)
+                    ON CONFLICT(agent_id,runtime_id) DO UPDATE SET session_ref=excluded.session_ref,updated_at=excluded.updated_at
+                    """, ("$agent", run.AgentId), ("$runtime", run.RuntimeId), ("$session", sessionRef), ("$now", Now()));
+            if (recipient is not null)
+                InsertMessage(connection, tx, run.AgentId, recipient, message!, task.Id,
+                    run.AgentId == "victor" && recipient == "foxy" ? "review.requested" : "message.sent", origin);
+            var succeeded = FinishRun(connection, tx, run, "succeeded", null, output, sessionRef);
+            ProcessConsultationResult(connection, tx, succeeded, proposal, output);
+            if (ownerChat)
+                Event(connection, tx, "chat.answered", run.AgentId, null, task.Id, "Сотрудник ответил владельцу.", origin);
+            if (live || !AdvanceDemoWorkflow(connection, tx, item, run))
+                _ = UpdateWorkItem(connection, tx, item, "completed", item.Fence, null,
+                    live ? $"{label}: текстовый результат сохранён; статус карточки не изменён." : "ДЕМО: сценарный шаг сохранён; статус карточки не изменён.", "work.completed",
+                    $"{label}: исполнение завершено; не независимая приёмка.", origin);
+            return succeeded;
+        });
+    }
+
+    internal RuntimeRunView CancelRun(string runId)
+    {
+        RecoverExpiredWork();
+        return Write((connection, tx) =>
+        {
+            var run = FindRun(connection, tx, runId);
+            if (run.Status != "running") return run;
+            var live = RuntimeBindings.IsLive(run.RuntimeId);
+            var item = FindWorkItem(connection, tx, run.WorkItemId);
+            var interrupted = FinishRun(connection, tx, run, "interrupted", live
+                ? "Внешнее исполнение прервано; результат не сохранён, исход неизвестен. Повтор только явно."
+                : "Исполнение прервано; результат отброшен.", null, run.SessionRef);
+            if (item.Status == "running" && item.Fence == run.Fence)
+                _ = UpdateWorkItem(connection, tx, item, live ? "blocked" : "pending", checked(item.Fence + 1), null,
+                    interrupted.Error, live ? "work.blocked" : "work.recovered", interrupted.Error!, RuntimeBindings.Origin(run.RuntimeId));
+            return interrupted;
+        });
+    }
+
+    public WorkItemView HandoffWork(string id, HandoffWorkRequest request)
+    {
+        var expectedFence = RequiredFence(request.ExpectedFence, "expectedFence");
+        var assignee = Required(request.AssigneeId, "assigneeId", 100);
+        var reason = Required(request.Reason, "reason", 1000);
+        RecoverExpiredWork();
+        return Write((connection, tx) =>
+        {
+            var item = FindWorkItem(connection, tx, id);
+            CheckFence(item, expectedFence);
+            if (IsConsultationWork(connection, tx, item.Id)) throw Conflict("Адресная консультация не передаётся другому сотруднику.");
+            if (IsOwnerChatWork(connection, tx, item.Id)) throw Conflict("Личное сообщение нельзя передать другому сотруднику.");
+            if (item.Status == "running") throw Conflict("Сначала завершите или дождитесь истечения аренды.");
+            if (item.AssigneeId == assignee) throw Bad("Передача требует другого сотрудника.");
+            if (FindTask(connection, tx, item.TaskId).Status == "done") throw Conflict("Задача уже завершена.");
+            EnsureAgent(connection, tx, assignee);
+            // A manual decision supersedes the fictional automatic demo route.
+            Execute(connection, tx, "UPDATE runtime_workflows SET status='cancelled' WHERE work_item_id=$id AND status='active'", ("$id", id));
+            return ReassignWork(connection, tx, item, assignee, reason, "manual");
+        });
+    }
+
+    public WorkItemView CreateRuntimeDemoScenario() => Write((connection, tx) =>
+    {
+        var task = InsertTask(connection, tx, Guid.NewGuid().ToString("N"),
+            "ДЕМО: Китти → Сэм → Виктор → Фокси", "Проверка маршрута оркестратора; не реальная инженерная работа или независимое ревью.", "kitty", "medium");
+        var id = Guid.NewGuid().ToString("N");
+        var now = Now();
+        Execute(connection, tx, """
+            INSERT INTO work_items(id,task_id,assignee_id,status,fence,created_at,updated_at)
+            VALUES($id,$task,'kitty','pending',0,$now,$now)
+            """, ("$id", id), ("$task", task.Id), ("$now", now));
+        Execute(connection, tx, "INSERT INTO runtime_workflows(work_item_id,stage,status) VALUES($id,0,'active')", ("$id", id));
+        Event(connection, tx, "task.created", null, "kitty", task.Id, "ДЕМО: создан маршрут команды.", "scripted-demo");
+        Event(connection, tx, "work.queued", null, "kitty", task.Id, "ДЕМО: поставлен сценарий оркестратора.", "scripted-demo");
+        return FindWorkItem(connection, tx, id);
+    });
+
+    private static bool AdvanceDemoWorkflow(SqliteConnection connection, SqliteTransaction tx, WorkItemView item, RuntimeRunView run)
+    {
+        var stageValue = Scalar(connection, tx, "SELECT stage FROM runtime_workflows WHERE work_item_id=$id AND status='active'", ("$id", item.Id));
+        if (stageValue is not long stage || stage < 0 || stage >= DemoStages.Length || DemoStages[stage] != run.AgentId)
+            return false;
+        if (stage == DemoStages.Length - 1)
+        {
+            Execute(connection, tx, "UPDATE runtime_workflows SET status='completed' WHERE work_item_id=$id", ("$id", item.Id));
+            return false;
+        }
+        var next = DemoStages[stage + 1];
+        _ = ReassignWork(connection, tx, item, next, "ДЕМО: передача по учебному маршруту, без смены AI сотрудника.", "scripted-demo");
+        Execute(connection, tx, "UPDATE runtime_workflows SET stage=$stage WHERE work_item_id=$id", ("$stage", stage + 1), ("$id", item.Id));
+        return true;
+    }
+
+    private static WorkItemView ReassignWork(SqliteConnection connection, SqliteTransaction tx, WorkItemView item,
+        string assignee, string reason, string origin)
+    {
+        var now = Now();
+        var fence = checked(item.Fence + 1);
+        using var cmd = Command(connection, tx, """
+            UPDATE work_items SET assignee_id=$assignee,status='pending',fence=$newFence,lease_expires_at=NULL,note=$reason,updated_at=$now
+            WHERE id=$id AND fence=$fence AND assignee_id=$previous
+            """, ("$assignee", assignee), ("$newFence", fence), ("$reason", reason), ("$now", now),
+            ("$id", item.Id), ("$fence", item.Fence), ("$previous", item.AssigneeId));
+        if (cmd.ExecuteNonQuery() != 1) throw Conflict("Элемент очереди уже изменён.");
+        using var taskCmd = Command(connection, tx,
+            "UPDATE tasks SET assignee_id=$assignee,updated_at=$now WHERE id=$task AND assignee_id=$previous AND status<>'done'",
+            ("$assignee", assignee), ("$now", now), ("$task", item.TaskId), ("$previous", item.AssigneeId));
+        if (taskCmd.ExecuteNonQuery() != 1) throw Conflict("Назначение задачи уже изменилось.");
+        Event(connection, tx, "work.handed_off", item.AssigneeId, assignee, item.TaskId, reason, origin);
+        return item with { AssigneeId = assignee, Status = "pending", Fence = fence, LeaseExpiresAt = null, Note = reason, UpdatedAt = now };
+    }
+
+    private static AgentView ReadExecutionAgent(SqliteConnection connection, SqliteTransaction tx, string agentId, string? taskId)
+    {
+        using var cmd = Command(connection, tx,
+            "SELECT name,role,provider,skills_json,runtime_id,context_id,instructions FROM agents WHERE id=$id", ("$id", agentId));
+        using var reader = cmd.ExecuteReader();
+        if (!reader.Read()) throw new OfficeApiException(404, "Сотрудник не найден.");
+        return new AgentView(agentId, reader.GetString(0), reader.GetString(1), "working", reader.GetString(2),
+            JsonSerializer.Deserialize<string[]>(reader.GetString(3)) ?? [], taskId, reader.GetString(4), reader.GetString(5), reader.GetString(6));
+    }
+
+    private static RuntimeRunView FindRun(SqliteConnection connection, SqliteTransaction tx, string id)
+    {
+        using var cmd = Command(connection, tx, $"SELECT {RunColumns} FROM agent_runs WHERE id=$id", ("$id", id));
+        using var reader = cmd.ExecuteReader();
+        return reader.Read() ? ReadRun(reader) : throw new OfficeApiException(404, "Запуск не найден.");
+    }
+
+    private static RuntimeRunView ReadRun(SqliteDataReader reader) => new(reader.GetString(0), reader.GetString(1),
+        reader.GetString(2), reader.GetString(3), reader.GetString(4), reader.GetInt64(5), reader.GetInt32(6),
+        reader.GetString(7), reader.GetString(8), NullableString(reader, 9), NullableString(reader, 10),
+        NullableString(reader, 11), NullableString(reader, 12));
+
+    private static RuntimeRunView FinishRun(SqliteConnection connection, SqliteTransaction tx, RuntimeRunView run,
+        string status, string? error, string? output, string? sessionRef)
+    {
+        var now = Now();
+        using var cmd = Command(connection, tx, """
+            UPDATE agent_runs SET status=$status,finished_at=$now,error=$error,output=$output,session_ref=$session
+            WHERE id=$id AND status='running' AND fence=$fence
+            """, ("$status", status), ("$now", now), ("$error", error), ("$output", output), ("$session", sessionRef),
+            ("$id", run.Id), ("$fence", run.Fence));
+        if (cmd.ExecuteNonQuery() != 1) throw Conflict("Запуск уже изменён.");
+        var type = status == "succeeded" ? "runtime.succeeded" : status == "interrupted" ? "runtime.interrupted" : "runtime.failed";
+        Event(connection, tx, type, run.AgentId, null, run.TaskId, $"{RuntimeBindings.Label(run.RuntimeId)}: запуск {run.Id} — {status}.", RuntimeBindings.Origin(run.RuntimeId));
+        return run with { Status = status, FinishedAt = now, Error = error, Output = output, SessionRef = sessionRef };
+    }
+
+    private static string? InterruptRunForLease(SqliteConnection connection, SqliteTransaction tx, WorkItemView item, string reason)
+    {
+        var runId = Scalar(connection, tx, "SELECT id FROM agent_runs WHERE work_item_id=$id AND fence=$fence AND status='running'",
+            ("$id", item.Id), ("$fence", item.Fence)) as string;
+        if (runId is not null)
+        {
+            var run = FindRun(connection, tx, runId);
+            _ = FinishRun(connection, tx, run, "interrupted", reason + (RuntimeBindings.IsLive(run.RuntimeId)
+                ? ": результат не сохранён, исход внешнего запуска неизвестен." : ": результат не сохранён."), null, run.SessionRef);
+            return RuntimeBindings.Origin(run.RuntimeId);
+        }
+        return null;
+    }
+
+    private static string RedactSession(string value, params string?[] refs)
+    {
+        foreach (var reference in refs)
+            if (Guid.TryParse(reference, out _))
+                value = value.Replace(reference!, "[session redacted]", StringComparison.OrdinalIgnoreCase);
+        return value;
+    }
+
+    private static string Bound(string value, int max) => value.Length <= max ? value : value[..max];
+}

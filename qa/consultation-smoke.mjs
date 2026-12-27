@@ -1,0 +1,64 @@
+// Local API + fake Claude fixture. Never run against the user office.
+import assert from 'node:assert/strict';
+const base=new URL(process.argv[2]);
+assert.equal(base.hostname,'127.0.0.1');
+assert(base.port&&base.port!=='5187','Disposable port only');
+const verifyOnly=process.argv[3]==='verify';
+async function req(path,body,status=200){
+ const r=await fetch(new URL(path,base),{method:body===undefined?'GET':'POST',headers:{Origin:base.origin,'Sec-Fetch-Site':'same-origin',...(body===undefined?{}:{'Content-Type':'application/json'})},...(body===undefined?{}:{body:JSON.stringify(body)}),signal:AbortSignal.timeout(35000)});
+ const data=await r.json();assert.equal(r.status,status,JSON.stringify(data));return data;
+}
+const office=()=>req('/api/office');
+const queue=()=>req('/api/work-items');
+let snapshot=await office();
+if(verifyOnly){
+ const c=snapshot.consultations.find(c=>c.question==='Как проверить ограничение доступа в изолированном QA?');
+ assert(c&&c.status==='answered'&&c.replyRunId&&c.replyOrigin==='scripted-demo');
+ assert.equal(snapshot.messages.filter(m=>m.taskId===c.sourceTaskId&&m.fromAgentId==='steve'&&m.toAgentId==='anna').length,1);
+ assert.equal(snapshot.messages.filter(m=>m.taskId===c.sourceTaskId&&m.fromAgentId==='anna'&&m.toAgentId==='steve').length,1);
+ console.log('PASS consultation, request/reply and provenance survive backend restart');process.exit(0);
+}
+assert.equal(snapshot.agents.find(a=>a.id==='steve').runtimeId,'claude-code-sonnet-v1');
+const before=await office();
+const task=await req('/api/tasks',{title:'[qa-consultation] technical consultation test',description:'Disposable synthetic QA.',assigneeId:'steve',priority:'medium'},201);
+const item=await req('/api/work-items',{taskId:task.id});
+const {run}=await req('/api/runtime/claude/step',{workItemId:item.id});
+assert.equal(run.status,'succeeded');assert(!run.output.includes('OFFICE_CONSULTATION'));
+snapshot=await office();
+const c=snapshot.consultations.find(c=>c.sourceRunId===run.id);
+assert(c&&c.origin==='claude-code'&&c.status==='proposed'&&c.toAgentId==='anna'&&c.replyTaskId===null);
+assert.equal(snapshot.messages.filter(m=>m.taskId===task.id).length,0);
+console.log('PASS structured suggestion persisted without dispatch or fabricated dialogue');
+const approved=await req('/api/consultations/'+c.id+'/approve',{});
+assert.equal(approved.status,'awaiting_reply');assert.equal(approved.replyWorkStatus,'pending');
+assert.equal((await req('/api/consultations/'+c.id+'/approve',{})).replyWorkItemId,approved.replyWorkItemId);
+await req('/api/consultations/'+c.id+'/decline',{},409);
+const q=(await queue()).find(w=>w.id===approved.replyWorkItemId);assert.equal(q.assigneeId,'anna');
+snapshot=await office();assert.equal(snapshot.messages.filter(m=>m.taskId===task.id&&m.fromAgentId==='steve'&&m.toAgentId==='anna').length,1);
+assert(snapshot.events.some(e=>e.type==='consultation.requested'&&e.fromAgentId==='steve'&&e.toAgentId==='anna'));
+await req('/api/runtime/claude/step',{workItemId:q.id},409);
+await req('/api/work-items/'+q.id+'/handoff',{expectedFence:q.fence,assigneeId:'luis',reason:'Should reject changed consultation recipient'},409);
+console.log('PASS approval idempotent, exact fixed recipient, one movement event, no external auto-dispatch');
+const {run:reply}=await req('/api/runtime/step',{workItemId:q.id});
+assert.equal(reply.status,'succeeded');assert.equal(reply.agentId,'anna');
+snapshot=await office();
+const answer=snapshot.consultations.find(x=>x.id===c.id);
+assert.equal(answer.status,'answered');assert.equal(answer.replyRunId,reply.id);assert.equal(answer.replyOrigin,'scripted-demo');
+assert.equal(answer.replyText,reply.output);
+assert.deepEqual(snapshot.messages.filter(m=>m.taskId===task.id).map(m=>[m.fromAgentId,m.toAgentId,m.origin]),[['steve','anna','claude-code'],['anna','steve','scripted-demo']]);
+assert(snapshot.events.some(e=>e.type==='consultation.answered'&&e.fromAgentId==='anna'&&e.toAgentId==='steve'));
+const context=await req('/api/agents/steve/context');
+assert(context.entries.some(e=>e.origin==='scripted-demo'&&e.taskId===task.id&&e.text.includes(reply.output)));
+await req('/api/consultations',{sourceRunId:reply.id,toAgentId:'steve',question:'Nested consultation'},409);
+assert.equal(snapshot.tasks.find(t=>t.id===task.id).status,'backlog','Original task must not auto-close');
+assert.deepEqual(snapshot.agents.map(a=>[a.id,a.runtimeId,a.contextId]),before.agents.map(a=>[a.id,a.runtimeId,a.contextId]));
+console.log('PASS actual demo reply recorded once, sent to original requester and context; no recursive consultation or runtime reassignment');
+const other=before.consultations.length;
+const previousRun=(await req('/api/runtime')).runs.find(r=>r.agentId==='steve'&&r.status==='succeeded'&&r.id!==run.id);
+assert(previousRun);
+const manual=await req('/api/consultations',{sourceRunId:previousRun.id,toAgentId:'sam',question:'Manual QA question'});
+assert.equal(manual.origin,'manual');
+const declined=await req('/api/consultations/'+manual.id+'/decline',{});assert.equal(declined.status,'declined');assert.equal(declined.replyTaskId,null);
+await req('/api/consultations/'+manual.id+'/approve',{},409);
+assert.equal((await office()).consultations.length,other+2);
+console.log('PASS manual proposal explicitly attributed, decline never creates a task or sends a question');

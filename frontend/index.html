@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Virtual Office</title>
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="brand-icon" aria-hidden="true">▦</span><div><strong>Virtual Office</strong><small>Рабочее пространство</small></div></div>
+    <nav aria-label="Разделы"><button class="nav-button active" data-view="office">Офис</button><button class="nav-button" data-view="board">Задачи</button><button class="nav-button" data-view="activity">События</button></nav>
+    <div class="top-actions"><span class="mode" id="connection" title="Состояние подключения">Подключаемся…</span><span class="avatar" title="Founder" aria-label="Founder">А</span></div>
+  </header>
+  <main class="workspace">
+    <section class="main-column">
+      <div class="page-heading"><div><h1>Команда в офисе</h1><p class="subheading">Работа, встречи и задачи в одном пространстве.</p></div><div class="office-actions"><button id="open-runtime" class="button secondary">Исполнение</button><button id="step" class="button primary" disabled>Следующее событие <span aria-hidden="true">→</span></button></div></div>
+      <div class="metrics"><div class="metric"><span class="metric-icon people">✦</span><div><small>Команда</small><strong id="team-count">—</strong></div></div><div class="metric"><span class="metric-icon working">▸</span><div><small>Работают</small><strong id="working-count">—</strong></div></div><div class="metric"><span class="metric-icon resting">z</span><div><small>Свободны</small><strong id="idle-count">—</strong></div></div><div class="metric"><span class="metric-icon tasks">▤</span><div><small>Открытые задачи</small><strong id="task-count">—</strong></div></div></div>
+      <section class="office-card">
+        <div class="section-heading"><div><h2>План офиса</h2><p>Выберите сотрудника или доску задач.</p></div><button class="button secondary" id="open-board">▤ Доска задач</button></div>
+        <div class="scene"><canvas id="office" width="800" height="460" role="img" aria-label="Светлый пиксельный офис. Сотрудников можно также выбрать в списке команды."></canvas></div>
+        <div class="legend"><span><i class="dot idle"></i> Свободен / zzz</span><span><i class="dot working"></i> Работает</span><span><i class="dot talking"></i> Общается</span><span><i class="dot blocked"></i> Заблокирован</span></div>
+      </section>
+      <section class="activity-card"><div class="section-heading"><div><h2>Недавние события</h2><p>Журнал взаимодействий</p></div><button class="button text-button" id="open-activity">Все события →</button></div><div id="activity-preview" class="activity-list"></div></section>
+    </section>
+    <aside class="side-column"><section class="panel team-panel"><div class="panel-heading"><h2>Команда <span id="team-small" class="small-count"></span></h2></div><div id="team-list" class="team-list"></div></section></aside>
+  </main>
+  <dialog id="profile-dialog" class="dialog employee-dialog" aria-labelledby="profile-title">
+    <div id="profile" class="employee-profile">
+      <header class="employee-header"><div id="profile-identity" class="employee-identity"><h2 id="profile-title">Профиль сотрудника</h2></div><button class="button icon employee-close" id="close-person" type="button" aria-label="Закрыть профиль" title="Закрыть профиль">×</button></header>
+      <nav id="profile-tabs" class="employee-tabs" role="tablist" aria-label="Разделы профиля">
+        <button type="button" id="profile-tab-chat" role="tab" aria-controls="profile-chat" aria-selected="true" data-profile-tab="chat">Чат</button>
+        <button type="button" id="profile-tab-work" role="tab" aria-controls="profile-work" aria-selected="false" data-profile-tab="work" tabindex="-1">Работа</button>
+        <button type="button" id="profile-tab-context" role="tab" aria-controls="profile-context" aria-selected="false" data-profile-tab="context" tabindex="-1">Контекст</button>
+        <button type="button" id="profile-tab-dialogues" role="tab" aria-controls="profile-dialogues" aria-selected="false" data-profile-tab="dialogues" tabindex="-1">Диалоги</button>
+        <button type="button" id="profile-tab-info" role="tab" aria-controls="profile-info" aria-selected="false" data-profile-tab="info" tabindex="-1">Об агенте</button>
+      </nav>
+      <section id="profile-chat" class="employee-pane owner-chat-pane" role="tabpanel" aria-labelledby="profile-tab-chat"><div id="owner-chat-history" aria-live="polite"></div><div id="owner-chat-consultations"></div><div id="owner-chat-composer"></div></section>
+      <section id="profile-work" class="employee-pane" role="tabpanel" aria-labelledby="profile-tab-work" hidden><div id="profile-current"></div><button type="button" id="profile-consultation-link" class="button secondary consultation-link" hidden>Консультации</button><div id="profile-runs" class="runtime-profile"></div></section>
+      <section id="profile-context" class="employee-pane" role="tabpanel" aria-labelledby="profile-tab-context" hidden><div id="profile-context-host" class="profile-section context-panel"></div></section>
+      <section id="profile-dialogues" class="employee-pane" role="tabpanel" aria-labelledby="profile-tab-dialogues" hidden><div id="profile-consultations" hidden></div><div id="profile-messages"></div><div id="profile-composer"></div></section>
+      <section id="profile-info" class="employee-pane" role="tabpanel" aria-labelledby="profile-tab-info" hidden><div id="profile-details"></div></section>
+    </div>
+  </dialog>
+  <dialog id="board-dialog" class="dialog board-dialog"><div class="dialog-header"><div><h2>Доска задач</h2><p>Текущий бэклог и статусы выполнения</p></div><button class="button icon dialog-close" aria-label="Закрыть">×</button></div><form id="task-form" class="task-form"><label>Название задачи<input name="title" required maxlength="150" placeholder="Например, проверить API"></label><label>Исполнитель<select name="assigneeId"></select></label><label>Приоритет<select name="priority"><option value="medium">Обычный</option><option value="high">Высокий</option><option value="low">Низкий</option></select></label><label class="task-description">Описание<input name="description" placeholder="Что нужно сделать?"></label><button class="button primary" type="submit">+ Создать задачу</button></form><div id="board-columns" class="board-columns"></div><section id="work-queue" class="work-queue" aria-label="Очередь исполнения"></section></dialog>
+  <dialog id="activity-dialog" class="dialog"><div class="dialog-header"><div><h2>Журнал событий</h2><p>Последние взаимодействия команды</p></div><button class="button icon dialog-close" aria-label="Закрыть">×</button></div><div id="activity-full" class="activity-list"></div></dialog>
+  <dialog id="runtime-dialog" class="dialog runtime-dialog" aria-labelledby="runtime-title">
+    <div class="dialog-header"><div><h2 id="runtime-title">Исполнение задач</h2><p>Оркестратор и сохранённые запуски сотрудников</p></div><button class="button icon dialog-close" aria-label="Закрыть">×</button></div>
+    <div class="runtime-body">
+      <section class="runtime-block" aria-label="Управление демо-воркером">
+        <div class="runtime-heading"><h3>ДЕМО-воркер</h3><span id="runtime-status" class="queue-badge" role="status">Подключение…</span></div>
+        <p class="context-muted">Демо использует имитацию выполнения и не обращается к внешним AI-моделям. Результаты не означают завершение задачи или прохождение ревью.</p>
+        <div id="runtime-notice"></div>
+        <div class="runtime-actions"><button id="runtime-start" type="button" class="button primary" disabled>Запустить ДЕМО</button><button id="runtime-stop" type="button" class="button secondary" disabled>Остановить ДЕМО</button><button id="runtime-step" type="button" class="button secondary" disabled>Выполнить один запуск (ДЕМО)</button><button id="runtime-refresh" type="button" class="button secondary" disabled>Обновить</button></div>
+        <div class="runtime-provider-list" id="runtime-providers"></div>
+      </section>
+      <section class="runtime-block">
+        <div class="runtime-heading"><h3>Демонстрационный сценарий</h3><button id="runtime-scenario" type="button" class="button secondary" disabled>Создать демо-сценарий</button></div>
+        <p class="context-muted">Китти → Сэм → Виктор → Фокси. Создаётся демонстрационная задача; дальнейшие запуски обрабатываются воркером или вручную. Статусы карточек меняются отдельно.</p>
+      </section>
+      <section class="runtime-block claude-block" aria-label="Claude Code — Стив">
+        <div class="runtime-heading"><h3>Claude Code · Стив</h3><span id="claude-status" class="queue-badge" role="status">Подключение…</span></div>
+        <p id="claude-notice" class="context-muted" role="status"></p>
+        <div id="claude-bind-panel" hidden>
+          <p class="context-muted">Однократная привязка Стива к Claude Code меняет его демо-адаптер, но сохраняет личный контекст. Привязка сама по себе не отправляет задачу модели.</p>
+          <label class="runtime-consent"><input id="claude-bind-consent" type="checkbox" disabled>Подтверждаю постоянную привязку Стива к Claude Code.</label>
+          <button id="claude-bind" type="button" class="button secondary" disabled>Подключить Стива</button>
+        </div>
+        <form id="claude-step-form" hidden>
+          <label class="claude-work-label">Работа Стива<select id="claude-work" required disabled><option value="">Выберите элемент очереди</option></select></label>
+          <label class="runtime-consent"><input id="claude-step-consent" type="checkbox" disabled>Подтверждаю отправку выбранной задачи и ограниченного личного контекста Стива в Claude Code. Запуск может расходовать лимит подписки или квоту.</label>
+          <button id="claude-step" type="submit" class="button primary" disabled>Выполнить через Claude Code</button>
+        </form>
+        <p id="claude-result" class="context-muted" role="status"></p>
+        <p class="context-muted">Реальное исполнение — только вручную, один выбранный рабочий элемент. ДЕМО-воркер не вызывает Claude Code. Текстовый результат не означает прохождение ревью или закрытие задачи.</p>
+      </section>
+      <section class="runtime-block claude-block" aria-label="OpenAI Codex — Анна">
+        <div class="runtime-heading"><h3>OpenAI Codex · Анна</h3><span id="codex-status" class="queue-badge" role="status">Подключение…</span></div>
+        <p id="codex-notice" class="context-muted" role="status"></p>
+        <div id="codex-bind-panel" hidden>
+          <p class="context-muted">Однократная привязка Анны к OpenAI Codex меняет её демо-адаптер, но сохраняет личный контекст. Привязка сама по себе не отправляет задачу модели.</p>
+          <label class="runtime-consent"><input id="codex-bind-consent" type="checkbox" disabled>Подтверждаю постоянную привязку Анны к OpenAI Codex.</label>
+          <button id="codex-bind" type="button" class="button secondary" disabled>Подключить Анну</button>
+        </div>
+        <form id="codex-step-form" hidden>
+          <label class="claude-work-label">Работа Анны<select id="codex-work" required disabled><option value="">Выберите элемент очереди</option></select></label>
+          <label class="runtime-consent"><input id="codex-step-consent" type="checkbox" disabled>Подтверждаю отправку выбранной задачи и ограниченного личного контекста Анны в OpenAI Codex. Запуск может расходовать лимит подписки или квоту.</label>
+          <button id="codex-step" type="submit" class="button primary" disabled>Выполнить через OpenAI Codex</button>
+        </form>
+        <p id="codex-result" class="context-muted" role="status"></p>
+        <p class="context-muted">Реальное исполнение — только вручную, один выбранный рабочий элемент. ДЕМО-воркер не вызывает OpenAI Codex. Текстовый результат не означает прохождение ревью или закрытие задачи.</p>
+      </section>
+      <section class="runtime-block">
+        <div class="runtime-heading"><h3>Журнал запусков</h3><span id="runtime-run-count" class="context-muted"></span></div>
+        <div id="runtime-runs" class="runtime-run-list"></div>
+      </section>
+      <section class="runtime-block">
+        <h3>Передать работу другому сотруднику</h3>
+        <p class="context-muted">Передача не меняет контекст или AI-привязку предыдущего сотрудника. Нельзя передавать активную работу.</p>
+        <form id="runtime-handoff-form" class="runtime-handoff-form">
+          <label>Рабочий элемент<select id="handoff-work" required disabled><option value="">Выберите элемент</option></select></label>
+          <label>Новый исполнитель<select id="handoff-assignee" required disabled><option value="">Выберите сотрудника</option></select></label>
+          <label class="runtime-handoff-reason">Причина<textarea id="handoff-reason" placeholder="Например, провайдер недоступен" maxlength="1000" rows="2" required disabled></textarea></label>
+          <button id="handoff-submit" class="button secondary" type="submit" disabled>Подтвердить передачу</button>
+        </form>
+        <p id="runtime-handoff-notice" class="context-muted" role="status"></p>
+        <h4 class="runtime-handoff-title">История передач</h4><div id="runtime-handoffs" class="runtime-run-list"></div>
+      </section>
+    </div>
+  </dialog>
+  <div id="toast" role="status" class="toast" hidden></div>
+  <script src="app.js" defer></script>
+</body>
+</html>
