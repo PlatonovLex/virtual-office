@@ -22,8 +22,10 @@ builder.Services.AddSingleton(sp => new CodexRuntimeCapability(CodexCliRuntimeAd
 builder.Services.AddSingleton(sp => new KittyCodexRuntimeCapability(CodexCliRuntimeAdapter.TryCreate(sp.GetRequiredService<IConfiguration>(), kitty: true)));
 builder.Services.AddSingleton(sp => new VictorCodexRuntimeCapability(CodexCliRuntimeAdapter.TryCreate(sp.GetRequiredService<IConfiguration>(), victor: true)));
 builder.Services.AddSingleton(sp => new SamClaudeRuntimeCapability(ClaudeCodeRuntimeAdapter.TryCreate(sp.GetRequiredService<IConfiguration>(), sam: true)));
+builder.Services.AddSingleton(sp => new FoxyClaudeRuntimeCapability(ClaudeCodeRuntimeAdapter.TryCreate(sp.GetRequiredService<IConfiguration>(), foxy: true)));
 builder.Services.AddSingleton(sp => new EngineeringSettings(sp.GetRequiredService<IConfiguration>(), backendPath));
 builder.Services.AddSingleton(sp => new EngineeringProjectRegistry(sp.GetRequiredService<EngineeringSettings>().RequireConfiguration()));
+builder.Services.AddSingleton(sp => new GitHubPullRequestGateway(sp.GetRequiredService<EngineeringSettings>().RequireConfiguration()));
 builder.Services.AddSingleton(sp => new GitRepositoryGateway(sp.GetRequiredService<EngineeringSettings>().RequireConfiguration()));
 builder.Services.AddSingleton(sp =>
 {
@@ -39,8 +41,18 @@ builder.Services.AddSingleton(sp =>
     return new EngineeringDocumentGateway(sp.GetRequiredService<EngineeringSettings>().RequireConfiguration(),
         sp.GetRequiredService<GitRepositoryGateway>(), Path.GetDirectoryName(dbPath)!);
 });
+builder.Services.AddSingleton(sp =>
+{
+    var settings = sp.GetRequiredService<IConfiguration>();
+    var dbPath = Path.GetFullPath(settings["VirtualOffice:DbPath"] ?? Path.Combine(backendPath, "data", "virtual-office.db"));
+    return new EngineeringCodeGateway(sp.GetRequiredService<EngineeringSettings>().RequireConfiguration(),
+        sp.GetRequiredService<GitRepositoryGateway>(), Path.GetDirectoryName(dbPath)!);
+});
 builder.Services.AddSingleton<RuntimeOrchestrator>();
 builder.Services.AddHostedService<RuntimeOrchestrator>(sp => sp.GetRequiredService<RuntimeOrchestrator>());
+builder.Services.AddHostedService<EngineeringReviewWorker>();
+builder.Services.AddHostedService<EngineeringPublicationWorker>();
+builder.Services.AddHostedService<EngineeringPrReviewWorker>();
 var managedInstance = builder.Configuration["VirtualOffice:ManagedHost:Instance"];
 var shutdownRequest = builder.Configuration["VirtualOffice:ManagedHost:ShutdownFile"];
 if (!string.IsNullOrWhiteSpace(managedInstance) && !string.IsNullOrWhiteSpace(shutdownRequest) && Path.IsPathFullyQualified(shutdownRequest))
@@ -82,7 +94,7 @@ app.Use(async (context, next) =>
     }
     else if (context.Request.Path.StartsWithSegments("/api/runtime/claude") || context.Request.Path.StartsWithSegments("/api/runtime/codex") ||
         context.Request.Path.StartsWithSegments("/api/runtime/kitty-codex") || context.Request.Path.StartsWithSegments("/api/runtime/sam-claude") ||
-        context.Request.Path.StartsWithSegments("/api/runtime/victor-codex") ||
+        context.Request.Path.StartsWithSegments("/api/runtime/victor-codex") || context.Request.Path.StartsWithSegments("/api/runtime/foxy-claude") ||
         context.Request.Path.StartsWithSegments("/api/chat") ||
         (HttpMethods.IsPost(context.Request.Method) && context.Request.Path.StartsWithSegments("/api/consultations")))
         RequireLocalLiveRequest(context);
@@ -104,7 +116,7 @@ else
     app.MapGet("/", () => Results.Ok(new { name = "Virtual Office", mode = "demo", office = "/api/office" }));
 }
 
-app.MapGet("/api/health", () => Results.Ok(new { status = "ok", mode = "demo", build = "V8.9", managedInstance, pid = Environment.ProcessId }));
+app.MapGet("/api/health", () => Results.Ok(new { status = "ok", mode = "demo", build = "V8.19", managedInstance, pid = Environment.ProcessId }));
 app.MapGet("/api/office", () => store.Snapshot());
 app.MapGet("/api/usage", (string? period) => store.ReportUsage(period));
 // The bounded discussion is launched only by an explicit local JSON POST.
@@ -153,20 +165,145 @@ app.MapGet("/api/engineering/projects", (EngineeringProjectRegistry projects) =>
 app.MapPost("/api/engineering/projects/{id}/preflight", async (string id, EngineeringProjectRegistry projects,
     GitRepositoryGateway git, CancellationToken cancellationToken) =>
     Results.Ok(await git.PreflightAsync(projects.Get(id), cancellationToken)));
-app.MapGet("/api/engineering/capabilities", (EngineeringWorkspaceProvisioner workspaces, EngineeringDocumentGateway documents) =>
+app.MapGet("/api/engineering/capabilities", (EngineeringWorkspaceProvisioner workspaces, EngineeringDocumentGateway documents, EngineeringCodeGateway code, GitHubPullRequestGateway github) =>
     Results.Ok(new { workspaceCreationEnabled = workspaces.Enabled, backlogBindingEnabled = true,
-        documentEngineering = runtime.EngineeringDocumentCapability(documents) }));
+        codeEngineering = runtime.EngineeringCodeCapability(code),
+        documentEngineering = runtime.EngineeringDocumentCapability(documents),
+        documentReview = runtime.EngineeringReviewCapability(documents),
+        documentPublication = runtime.EngineeringPublicationCapability(documents, github),
+        documentPrReview = runtime.EngineeringPrReviewCapability(documents, github),
+        documentRevision = runtime.EngineeringRevisionCapability(documents, github) }));
 app.MapGet("/api/engineering/tasks/{id}", (string id) => Results.Ok(store.GetEngineeringTask(id)));
+app.MapGet("/api/engineering/tasks/{id}/code", (string id) => Results.Ok(new { code = store.GetEngineeringCode(id) }));
+app.MapPost("/api/engineering/tasks/{id}/code/propose", async (string id, JsonElement request,
+    EngineeringProjectRegistry projects, EngineeringCodeGateway code, CancellationToken ct) =>
+{
+    var names = new HashSet<string>(StringComparer.Ordinal) { "clientId", "expectedWorkspaceId", "paths" };
+    if (!IsEngineeringHex(id, 32) || request.ValueKind != JsonValueKind.Object ||
+        request.EnumerateObject().Any(field => !names.Remove(field.Name)) || names.Count != 0 ||
+        request.GetProperty("clientId").ValueKind != JsonValueKind.String ||
+        !Guid.TryParseExact(request.GetProperty("clientId").GetString(), "D", out var client) || client == Guid.Empty ||
+        request.GetProperty("expectedWorkspaceId").ValueKind != JsonValueKind.String ||
+        !IsEngineeringHex(request.GetProperty("expectedWorkspaceId").GetString()!, 32) ||
+        request.GetProperty("paths").ValueKind != JsonValueKind.Array ||
+        request.GetProperty("paths").GetArrayLength() is < 1 or > 4 ||
+        request.GetProperty("paths").EnumerateArray().Any(p => p.ValueKind != JsonValueKind.String))
+        throw new OfficeApiException(400, "Укажите clientId, рабочую копию и от одного до четырёх путей исходного кода.");
+    var paths = request.GetProperty("paths").EnumerateArray().Select(p => p.GetString()!).ToArray();
+    if (!EngineeringCodeGateway.ValidPaths(paths)) throw new OfficeApiException(400, "Недопустимые или повторяющиеся пути исходного кода.");
+    var task = store.GetEngineeringTask(id);
+    return Results.Ok(await runtime.ProposeEngineeringCodeAsync(id, client.ToString("D"),
+        request.GetProperty("expectedWorkspaceId").GetString()!, paths, projects.Get(task.ProjectId), code, ct));
+});
+app.MapPost("/api/engineering/tasks/{id}/code/apply", async (string id, JsonElement request,
+    EngineeringProjectRegistry projects, EngineeringCodeGateway code, CancellationToken ct) =>
+{
+    var fields = ReadEngineeringFields(request, "expectedWorkspaceId", "runId", "expectedProposalSha256");
+    if (!IsEngineeringHex(id, 32) || !IsEngineeringHex(fields["expectedWorkspaceId"], 32) ||
+        !IsEngineeringHex(fields["runId"], 32) || !IsEngineeringHex(fields["expectedProposalSha256"], 64))
+        throw new OfficeApiException(400, "Требуются точные идентификаторы рабочей копии, запуска и SHA-256 предложения.");
+    var task = store.GetEngineeringTask(id);
+    return Results.Ok(await runtime.ApplyEngineeringCodeAsync(id, fields["expectedWorkspaceId"], fields["runId"],
+        fields["expectedProposalSha256"], projects.Get(task.ProjectId), code, ct));
+});
 app.MapGet("/api/engineering/tasks/{id}/document", (string id) => Results.Ok(new { document = store.GetEngineeringDocument(id) }));
+app.MapGet("/api/engineering/tasks/{id}/document/review", (string id) => Results.Ok(new { review = store.GetEngineeringDocumentReview(id) }));
+app.MapGet("/api/engineering/tasks/{id}/document/publication", (string id) => Results.Ok(new { publication = store.GetEngineeringDocumentPublication(id) }));
+app.MapGet("/api/engineering/tasks/{id}/document/pr-review", (string id) => Results.Ok(new { review = store.GetEngineeringPrReview(id) }));
+app.MapGet("/api/engineering/tasks/{id}/document/revision", (string id) => Results.Ok(store.GetEngineeringRevisionSnapshot(id)));
+app.MapPost("/api/engineering/tasks/{id}/document/revision", async (string id, JsonElement request,
+    EngineeringProjectRegistry projects, EngineeringDocumentGateway documents, GitHubPullRequestGateway github, CancellationToken cancellationToken) =>
+{
+    var fields = new HashSet<string>(StringComparer.Ordinal) { "expectedCommit", "expectedReviewId", "maxRounds" };
+    if (!IsEngineeringHex(id, 32) || request.ValueKind != JsonValueKind.Object ||
+        request.EnumerateObject().Any(field => !fields.Remove(field.Name)) ||
+        fields.Contains("expectedCommit") || fields.Contains("expectedReviewId") ||
+        !request.TryGetProperty("expectedCommit", out var commit) || commit.ValueKind != JsonValueKind.String || !IsEngineeringHex(commit.GetString()!, 40) ||
+        !request.TryGetProperty("expectedReviewId", out var review) || review.ValueKind != JsonValueKind.Number ||
+        !review.TryGetInt64(out var reviewId) || reviewId is <= 0 or > 9007199254740991L)
+        throw new OfficeApiException(400, "Expected exact prior commit SHA and review ID.");
+    var maxRounds = 1;
+    if (request.TryGetProperty("maxRounds", out var budget) &&
+        (budget.ValueKind != JsonValueKind.Number || !budget.TryGetInt32(out maxRounds) || maxRounds is < 1 or > 3))
+        throw new OfficeApiException(400, "Expected maxRounds between 1 and 3.");
+    return Results.Ok(new { revision = await runtime.StartEngineeringRevisionAsync(id, commit.GetString()!, reviewId,
+        maxRounds, projects, documents, github, cancellationToken) });
+});
+app.MapPost("/api/engineering/tasks/{id}/document/revision/retry-author", async (string id, JsonElement request,
+    EngineeringProjectRegistry projects, EngineeringDocumentGateway documents, GitHubPullRequestGateway github, CancellationToken cancellationToken) =>
+{
+    var fields = new HashSet<string>(StringComparer.Ordinal) { "expectedRound", "expectedRunId", "expectedCommit", "expectedReviewId" };
+    if (!IsEngineeringHex(id, 32) || request.ValueKind != JsonValueKind.Object ||
+        request.EnumerateObject().Any(field => !fields.Remove(field.Name)) || fields.Count != 0 ||
+        !request.TryGetProperty("expectedRound", out var roundValue) || roundValue.ValueKind != JsonValueKind.Number ||
+        !roundValue.TryGetInt32(out var round) || round is < 1 or > 6 ||
+        !request.TryGetProperty("expectedRunId", out var run) || run.ValueKind != JsonValueKind.String || !IsEngineeringHex(run.GetString()!, 32) ||
+        !request.TryGetProperty("expectedCommit", out var commit) || commit.ValueKind != JsonValueKind.String || !IsEngineeringHex(commit.GetString()!, 40) ||
+        !request.TryGetProperty("expectedReviewId", out var review) || review.ValueKind != JsonValueKind.Number ||
+        !review.TryGetInt64(out var reviewId) || reviewId is <= 0 or > 9007199254740991L)
+        throw new OfficeApiException(400, "Expected exact blocked round, author run, prior commit and review ID.");
+    return Results.Ok(new { revision = await runtime.RetryEngineeringRevisionAuthorAsync(id, round, run.GetString()!,
+        commit.GetString()!, reviewId, projects, documents, github, cancellationToken) });
+});
+app.MapPost("/api/engineering/tasks/{id}/document/pr-review/retry", async (string id, JsonElement request,
+    EngineeringProjectRegistry projects, EngineeringDocumentGateway documents, GitHubPullRequestGateway github, CancellationToken cancellationToken) =>
+{
+    var names = new HashSet<string>(StringComparer.Ordinal) { "expectedRunId", "expectedCommit", "prNumber" };
+    if (!IsEngineeringHex(id, 32) || request.ValueKind != JsonValueKind.Object ||
+        request.EnumerateObject().Any(field => !names.Remove(field.Name)) || names.Count != 0 ||
+        !request.TryGetProperty("expectedRunId", out var oldRun) || oldRun.ValueKind != JsonValueKind.String ||
+        !IsEngineeringHex(oldRun.GetString()!, 32) ||
+        !request.TryGetProperty("expectedCommit", out var commit) || commit.ValueKind != JsonValueKind.String ||
+        !IsEngineeringHex(commit.GetString()!, 40) ||
+        !request.TryGetProperty("prNumber", out var pr) || pr.ValueKind != JsonValueKind.Number || !pr.TryGetInt32(out var number) || number <= 0)
+        throw new OfficeApiException(400, "Ожидаются ID первого запуска, точная SHA ревизии и номер PR.");
+    return Results.Ok(new { review = await runtime.RetryEngineeringPrReviewAsync(id, oldRun.GetString()!,
+        commit.GetString()!, number, projects, documents, github, cancellationToken) });
+});
+app.MapPost("/api/engineering/pr-review-automation", async (JsonElement request, EngineeringProjectRegistry projects,
+    EngineeringDocumentGateway documents, GitHubPullRequestGateway github, CancellationToken cancellationToken) =>
+{
+    if (request.ValueKind != JsonValueKind.Object || request.EnumerateObject().Count() != 1 ||
+        !request.TryGetProperty("enabled", out var enabled) || enabled.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+        throw new OfficeApiException(400, "Ожидается только enabled (boolean).");
+    return Results.Ok(await runtime.SetEngineeringPrReviewAutomationAsync(projects, documents, github, enabled.GetBoolean(), cancellationToken));
+});
+app.MapPost("/api/engineering/publication-automation", async (JsonElement request, EngineeringProjectRegistry projects,
+    EngineeringDocumentGateway documents, GitHubPullRequestGateway github, CancellationToken cancellationToken) =>
+{
+    if (request.ValueKind != JsonValueKind.Object || request.EnumerateObject().Count() != 1 ||
+        !request.TryGetProperty("enabled", out var enabled) || enabled.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+        throw new OfficeApiException(400, "Ожидается только enabled (boolean).");
+    return Results.Ok(await runtime.SetEngineeringPublicationAutomationAsync(projects, documents, github, enabled.GetBoolean(), cancellationToken));
+});
+app.MapPost("/api/engineering/review-automation", (JsonElement request, EngineeringDocumentGateway documents) =>
+{
+    if (request.ValueKind != JsonValueKind.Object || request.EnumerateObject().Count() != 1 ||
+        !request.TryGetProperty("enabled", out var enabled) || enabled.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+        throw new OfficeApiException(400, "Ожидается только enabled (boolean).");
+    return Results.Ok(runtime.SetEngineeringReviewAutomation(documents, enabled.GetBoolean()));
+});
 app.MapPost("/api/engineering/tasks/{id}/document/propose", async (string id, JsonElement request,
     EngineeringProjectRegistry projects, EngineeringDocumentGateway documents, CancellationToken cancellationToken) =>
 {
+    var peerReview = false;
+    if (request.ValueKind == JsonValueKind.Object && request.TryGetProperty("peerReview", out var mode))
+    {
+        if (mode.ValueKind is not (JsonValueKind.True or JsonValueKind.False) ||
+            request.EnumerateObject().Count(p => p.Name == "peerReview") != 1)
+            throw new OfficeApiException(400, "Invalid peerReview flag.");
+        peerReview = mode.GetBoolean();
+        var rest = request.EnumerateObject().Where(p => p.Name != "peerReview").ToArray();
+        if (rest.Length != 2 || rest.Select(p => p.Name).Distinct(StringComparer.Ordinal).Count() != 2)
+            throw new OfficeApiException(400, "Invalid proposal fields.");
+        request = JsonSerializer.SerializeToElement(rest.ToDictionary(p => p.Name, p => p.Value, StringComparer.Ordinal));
+    }
     var fields = ReadEngineeringFields(request, "clientId", "expectedWorkspaceId");
     if (!Guid.TryParseExact(fields["clientId"], "D", out var clientId) || clientId == Guid.Empty || !IsEngineeringHex(fields["expectedWorkspaceId"], 32))
         throw new OfficeApiException(400, "Нужны clientId (UUID) и ID текущей рабочей копии.");
     var task = store.GetEngineeringTask(id);
     return Results.Ok(await runtime.ProposeEngineeringDocumentAsync(id, fields["clientId"], fields["expectedWorkspaceId"],
-        projects.Get(task.ProjectId), documents, cancellationToken));
+        projects.Get(task.ProjectId), documents, cancellationToken, peerReview));
 });
 app.MapPost("/api/engineering/tasks/{id}/document/apply", async (string id, JsonElement request,
     EngineeringProjectRegistry projects, EngineeringDocumentGateway documents, CancellationToken cancellationToken) =>
@@ -346,6 +483,14 @@ app.MapPost("/api/runtime/sam-claude/bind", async (ClaudeBindRequest request, IH
 });
 app.MapPost("/api/runtime/sam-claude/step", async (RuntimeStepRequest request, CancellationToken cancellationToken) =>
     Results.Ok(new RuntimeStepResponse(await runtime.ProductEmployeeStepAsync(request.WorkItemId, RuntimeBindings.SamClaude, cancellationToken))));
+app.MapPost("/api/runtime/foxy-claude/bind", async (ClaudeBindRequest request, IHubContext<OfficeHub> hub) =>
+{
+    var agent = runtime.BindProductEmployee(request.AgentId, RuntimeBindings.FoxyClaude);
+    await Notify(hub, app.Logger);
+    return Results.Ok(agent);
+});
+app.MapPost("/api/runtime/foxy-claude/step", async (RuntimeStepRequest request, CancellationToken cancellationToken) =>
+    Results.Ok(new RuntimeStepResponse(await runtime.ProductEmployeeStepAsync(request.WorkItemId, RuntimeBindings.FoxyClaude, cancellationToken))));
 app.MapPost("/api/runtime/demo-scenario", async (IHubContext<OfficeHub> hub) =>
 {
     var item = store.CreateRuntimeDemoScenario();

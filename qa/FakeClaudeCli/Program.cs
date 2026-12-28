@@ -4,6 +4,54 @@ Console.InputEncoding = System.Text.Encoding.UTF8;
 Console.OutputEncoding = System.Text.Encoding.UTF8;
 
 var prompt = await Console.In.ReadToEndAsync();
+if (prompt.StartsWith("ENGINEERING_SCOPED_CODE_PROPOSAL_V1\n", StringComparison.Ordinal))
+{
+    // Dedicated scoped-code fixture: verify exact selected data and isolated CLI flags, never execute source.
+    bool codex = args.FirstOrDefault() == "exec";
+    string? Arg(string flag) { var i = Array.IndexOf(args, flag); return i >= 0 && i + 1 < args.Length ? args[i + 1] : null; }
+    var codeSession = Arg("--resume") ?? Arg("--session-id") ?? Arg("resume") ?? Guid.NewGuid().ToString("D");
+    var author = codex ? "victor" : "foxy";
+    var safe = Guid.TryParse(codeSession, out _) && Path.GetFileName(Environment.CurrentDirectory) == author + "-cwd" &&
+        (codex ? Path.GetFileName(Environment.GetEnvironmentVariable("CODEX_HOME")) == "victor-home" &&
+            args.Contains("--json") && args.Contains("read-only") && args.Contains("approval_policy=\"never\"") &&
+            args.Contains("features.shell_tool=false") && args.Contains("mcp_servers={}") && args.Contains("web_search=\"disabled\"")
+          : Path.GetFileName(Environment.GetEnvironmentVariable("CLAUDE_CONFIG_DIR")) == "foxy-config" &&
+            args.Contains("--print") && Arg("--tools") == "" && Arg("--setting-sources") == "" &&
+            args.Contains("--strict-mcp-config") && Arg("--max-turns") == "1" && Arg("--permission-mode") == "dontAsk" &&
+            (Arg("--system-prompt") ?? "").Contains("No tool calls"));
+    bool verified = false;
+    string codeFixture = "unknown";
+    try
+    {
+        using var json = JsonDocument.Parse(prompt.Split('\n', StringSplitOptions.RemoveEmptyEntries)[^1]);
+        var files = json.RootElement.GetProperty("files").EnumerateArray().ToArray();
+        var title = json.RootElement.GetProperty("task").GetProperty("title").GetString()!;
+        codeFixture = title.Contains("[wrong-path]", StringComparison.Ordinal) ? "wrong-path" : title.Contains("[tamper]", StringComparison.Ordinal) ? "tamper" : "success";
+        var original = "export const original = 1;\n";
+        var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(original))).ToLowerInvariant();
+        verified = files.Length == 2 && files[0].GetProperty("path").GetString() == "frontend/example.js" &&
+            files[0].GetProperty("content").GetString() == original && files[0].GetProperty("beforeSha256").GetString() == hash &&
+            files[1].GetProperty("path").GetString() == "frontend/tests/new.mjs" && files[1].GetProperty("content").ValueKind == JsonValueKind.Null &&
+            files[1].GetProperty("beforeSha256").ValueKind == JsonValueKind.Null && !prompt.Contains("PRIVATE-SCOPE-FIXTURE");
+    }
+    catch (Exception e) when (e is JsonException or KeyNotFoundException or InvalidOperationException) { }
+    await File.AppendAllTextAsync(Path.Combine(AppContext.BaseDirectory, "code-fixture.ndjson"), JsonSerializer.Serialize(new { author, safe, verified, fixture = codeFixture, session = codeSession }) + Environment.NewLine);
+    if (!safe || !verified) { Console.Error.WriteLine("Scoped fixture rejected identity or source evidence"); return 4; }
+    var output = JsonSerializer.Serialize(new { changes = new[] {
+        new { path = codeFixture == "wrong-path" ? "frontend/not-allowed.js" : "frontend/example.js", content = "export const original = 2;\n" },
+        new { path = "frontend/tests/new.mjs", content = "export const fixture = true;\n" }
+    } });
+    if (codex)
+    {
+        Console.WriteLine(JsonSerializer.Serialize(new { type = "thread.started", thread_id = codeSession }));
+        Console.WriteLine(JsonSerializer.Serialize(new { type = "turn.started" }));
+        Console.WriteLine(JsonSerializer.Serialize(new { type = "item.completed", item = new { type = "agent_message", text = output } }));
+        Console.WriteLine(JsonSerializer.Serialize(new { type = "turn.completed", usage = new { input_tokens = 12, output_tokens = 7, cached_input_tokens = 2 } }));
+    }
+    else Console.WriteLine(JsonSerializer.Serialize(new { type = "result", subtype = "success", is_error = false, result = output, session_id = codeSession, num_turns = 1,
+        usage = new { input_tokens = 12, output_tokens = 7, cache_creation_input_tokens = 0, cache_read_input_tokens = 0 } }));
+    return 0;
+}
 if (args.FirstOrDefault() == "exec")
 {
     // Mock Codex JSONL protocol, shares only this disposable executable.
@@ -107,6 +155,32 @@ var taskMarkers = new[] { "[qa-consultation]", "[qa-claude-success]", "[qa-claud
 var teamAssignment = prompt.Split("Контекст только Стива (история из демонстрации исключена):", 2, StringSplitOptions.None)[0];
 var teamMarker = new[] { "[qa-team-success]", "[qa-team-quota]", "[qa-team-crash]" }.FirstOrDefault(teamAssignment.Contains);
 var sam = Path.GetFileName(Environment.GetEnvironmentVariable("CLAUDE_CONFIG_DIR")) == "sam-config";
+var foxy = Path.GetFileName(Environment.GetEnvironmentVariable("CLAUDE_CONFIG_DIR")) == "foxy-config";
+var foxyOwn = prompt.Contains("FOXY-QA-OWN-829");
+var foxyOther = prompt.Contains("SAM-QA-PRIVATE-FOXY-TEST") || prompt.Contains("STEVE-QA-PRIVATE-FOXY-TEST") || prompt.Contains("FOXY-DEMO-EXCLUDED");
+var foxyPrompt = prompt.Contains("Контекст только Фокси") && (Value("--system-prompt") ?? "").Contains("Ты Фокси, разработчик");
+var engineeringReview = !sam && !foxy && prompt.Contains("ENGINEERING_DOCUMENT_REVIEW_V1");
+var reviewFixture = engineeringReview ? new[] { "[qa-review-changes]", "[qa-review-malformed]", "[qa-review-oversize]",
+    "[qa-review-slow]", "[qa-review-quota]", "[qa-review-bad-fields]" }.FirstOrDefault(teamAssignment.Contains) ?? "[qa-review-approve]" : null;
+var reviewShaValid = false;
+var reviewDocLength = 0;
+var reviewExactTail = false;
+if (engineeringReview)
+{
+    try
+    {
+        var lines = prompt.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
+        var markerIndex = Array.IndexOf(lines, "ENGINEERING_DOCUMENT_REVIEW_V1");
+        using var data = JsonDocument.Parse(lines[markerIndex + 1]);
+        var doc = data.RootElement.GetProperty("content").GetString()!;
+        var sha = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(doc))).ToLowerInvariant();
+        reviewShaValid = markerIndex >= 0 && reviewDocLength == 0 && data.RootElement.GetProperty("path").GetString() == "docs/github-publishing-policy.md" &&
+            data.RootElement.GetProperty("sha256").GetString() == sha;
+        reviewDocLength = doc.Length;
+        reviewExactTail = doc.EndsWith("\n\nEXACT-DOC-TAIL\n", StringComparison.Ordinal);
+    }
+    catch (Exception error) when (error is JsonException or IndexOutOfRangeException or InvalidOperationException or KeyNotFoundException or ArgumentNullException) { }
+}
 var pmStage = prompt.Contains("PRODUCT_WORKFLOW_PM_STAGE");
 var revisionStage = prompt.Contains("PRODUCT_WORKFLOW_REVISION_STAGE");
 var revisionReviewStage = prompt.Contains("PRODUCT_WORKFLOW_REVISION_ROUND");
@@ -120,7 +194,7 @@ bool RoundMarker(int round) => teamAssignment.Contains($"PRODUCT_WORKFLOW_REVISI
 var productFixture = new[] { "[qa-product-approve]", "[qa-product-revise]", "[qa-product-invalid-po]", "[qa-product-invalid-pm]", "[qa-product-crash]" }.FirstOrDefault(prompt.Contains);
 var samOwn = prompt.Contains("QA-SAM-OWN-PRIVATE-829");
 var samOther = prompt.Contains("QA-KITTY-OWN-PRIVATE-829") || prompt.Contains("STEVE-QA-PRIVATE") || prompt.Contains("ANNA-QA-PRIVATE");
-var fixture = sam ? (pmStage ? productFixture ?? "unknown" : "[qa-sam-chat]") : teamMarker ?? taskMarkers.FirstOrDefault(prompt.Contains) ?? "unknown";
+var fixture = foxy ? "[qa-foxy-chat]" : engineeringReview ? reviewFixture! : sam ? (pmStage ? productFixture ?? "unknown" : "[qa-sam-chat]") : teamMarker ?? taskMarkers.FirstOrDefault(prompt.Contains) ?? "unknown";
 var budgetArgument = Value("--max-budget-usd");
 var budgetSafe = decimal.TryParse(budgetArgument, System.Globalization.NumberStyles.AllowDecimalPoint,
     System.Globalization.CultureInfo.InvariantCulture, out var budgetAmount) && budgetAmount is >= 0.01m and <= 10.00m &&
@@ -144,8 +218,9 @@ var observation = new
     teamReview = teamAssignment.Contains("ANNA-TEAM-QA-REVIEW"),
     userBrief = teamAssignment.Contains("TEAM-QA-USER-BRIEF"),
     teamOther = prompt.Contains("ANNA-QA-PRIVATE"),
-    sam, pmStage, productFixture, samOwn, samOther,
+    sam, pmStage, productFixture, samOwn, samOther, foxy, foxyOwn, foxyOther, foxyPrompt,
     revisionStage, revisionReviewStage, revisionFixture, revisionFeedback, revisionNextFeedback, revisionPlan, structuredFixture,
+    engineeringReview, reviewFixture, reviewShaValid, reviewDocLength, reviewExactTail,
     poApproved = teamAssignment.Contains("Synthetic product acceptance"),
     promptLength = prompt.Length,
     // No prompt text, credentials or external process info are retained.
@@ -154,7 +229,9 @@ var observation = new
     cwd = Environment.CurrentDirectory
 };
 await File.AppendAllTextAsync(Path.Combine(AppContext.BaseDirectory, "fixture-log.ndjson"), JsonSerializer.Serialize(observation) + Environment.NewLine);
-if (!safeFlags || fixture == "unknown" || observation.otherMarker || (teamMarker is not null && observation.teamOther))
+if (!safeFlags || fixture == "unknown" || observation.otherMarker || (teamMarker is not null && observation.teamOther) ||
+    (engineeringReview && (!reviewShaValid || reviewDocLength == 0 || reviewDocLength > 10000 ||
+        !(Value("--system-prompt") ?? "").Contains("инженерное ревью"))))
 {
     Console.WriteLine(JsonSerializer.Serialize(new { type = "result", subtype = "error_during_execution", is_error = true, result = "Fixture rejected unexpected CLI request", session_id = session, num_turns = 1 }));
     return 4;
@@ -164,14 +241,21 @@ if ((pmStage && (!sam || productFixture is null || !observation.poApproved)) || 
     Console.WriteLine(JsonSerializer.Serialize(new { type = "result", subtype = "error_during_execution", is_error = true, result = "Fixture rejected product identity or private context", session_id = session, num_turns = 1 }));
     return 4;
 }
+if (foxy && (!foxyOwn || foxyOther || !foxyPrompt || pmStage ||
+    Path.GetFileName(Environment.CurrentDirectory) != "foxy-cwd"))
+{
+    Console.Error.WriteLine("Fixture rejected Foxy context or identity");
+    return 4;
+}
 if (sam && pmStage && productFixture == "[qa-product-crash]") await Task.Delay(TimeSpan.FromSeconds(8));
 if (sam && pmStage && revisionReviewStage && revisionFixture == "[qa-revision-crash]") await Task.Delay(TimeSpan.FromSeconds(8));
 if (revisionStage && !sam) await Task.Delay(TimeSpan.FromMilliseconds(600));
 if (fixture == "[qa-claude-slow]")
     await Task.Delay(TimeSpan.FromSeconds(8)); // bounded lifetime if the disposable API is killed abruptly
+if (fixture == "[qa-review-slow]") await Task.Delay(TimeSpan.FromSeconds(8));
 if (teamMarker == "[qa-team-success]" && !observation.teamReview)
     await Task.Delay(TimeSpan.FromMilliseconds(1800)); // expose running state for duplicate/guard assertions
-if (fixture == "[qa-claude-quota]" ||
+if (fixture is "[qa-claude-quota]" or "[qa-review-quota]" ||
     (revisionStage && !sam && revisionFixture == "[qa-revision-quota]" && RoundMarker(1)))
 {
     Console.WriteLine(JsonSerializer.Serialize(new { type = "result", subtype = "error_during_execution", is_error = true, result = "You've reached your usage limit. Try again later.", session_id = session, num_turns = 1,
@@ -244,6 +328,15 @@ if (sam && pmStage && structuredFixture is not null)
         await File.WriteAllTextAsync(Path.Combine(directory, session + ".jsonl"), JsonSerializer.Serialize(record) + "\n");
     }
 }
+if (foxy) result = "FOXY-QA-ANSWER: synthetic peer developer discussion; no source edits or actual model.";
+if (engineeringReview)
+    result = reviewFixture switch {
+        "[qa-review-changes]" => JsonSerializer.Serialize(new { decision = "changes_requested", summary = "Synthetic Steve review: changes required.", findings = new[] { "Describe actual GitHub settings as unverified.", "Clarify direct push restrictions." } }),
+        "[qa-review-malformed]" => "{\"decision\":\"approve\",\"summary\":\"Incomplete",
+        "[qa-review-oversize]" => new string('X', 3501),
+        "[qa-review-bad-fields]" => "{\"decision\":\"approve\",\"summary\":\"Synthetic review\",\"findings\":[],\"action\":\"push\"}",
+        _ => JsonSerializer.Serialize(new { decision = "approve", summary = "Synthetic Steve review: approved local document; GitHub settings and publication not verified.", findings = Array.Empty<string>() })
+    };
 Console.WriteLine(JsonSerializer.Serialize(new { type = "result", subtype = "success", is_error = false, result, session_id = session, num_turns = 1,
     usage = new { input_tokens = 5, cache_read_input_tokens = 7, cache_creation_input_tokens = 3, output_tokens = 2 } }));
 return 0;

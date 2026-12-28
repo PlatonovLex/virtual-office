@@ -101,6 +101,21 @@ internal static class VictorNativeSlotContract
                 !documentPrompt.Contains("VICTOR-OWN-MARKER") && !documentPrompt.Contains("DEMO-EXCLUDED-MARKER") &&
                 !documentPrompt.Contains("OFFICE_CONSULTATION"),
                 "trusted engineering document prompt sends only selected gateway data and task; no tools, consultations or full private notes");
+            var revision = document with { IsEngineeringRevision = true, EngineeringDocumentContext = "VERIFIED-PREVIOUS-DOC\nVERIFIED-FINDINGS\n" + new string('x', 26000) };
+            var revisionPrompt = (string)typeof(CodexCliRuntimeAdapter).GetMethod("BuildPrompt", BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null, [revision])!;
+            Check(revisionPrompt.Contains("VICTOR_ENGINEERING_DOCUMENT_REVISION_V1") && revisionPrompt.Contains("VERIFIED-PREVIOUS-DOC") &&
+                revisionPrompt.Contains("VERIFIED-FINDINGS") && revisionPrompt.Contains("20000") && revisionPrompt.Contains("40000") &&
+                revisionPrompt.Contains("vo/task-") && !revisionPrompt.Contains("developer planning") &&
+                !revisionPrompt.Contains("VICTOR-OWN-MARKER") && !revisionPrompt.Contains("OFFICE_CONSULTATION"),
+                "revision prompt contains only verified prior document/findings, exact path and no private task or office notes");
+            Check(await Fails(revision with { EngineeringDocumentContext = null }) &&
+                await Fails(revision with { EngineeringDocumentContext = new string('x', 28001) }) && await Fails(revision with { IsOwnerChat = true }),
+                "revision accepts no unbounded context or owner chat fallback");
+            var claimedType = typeof(AgentExecutionRequest).Assembly.GetType("VirtualOffice.Api.ClaimedRun")!;
+            var deadline = typeof(RuntimeOrchestrator).GetMethod("ExecutionDeadlineSeconds", BindingFlags.Static | BindingFlags.NonPublic)!;
+            int Outer(AgentExecutionRequest r) => (int)deadline.Invoke(null, [Activator.CreateInstance(claimedType,
+                new RuntimeRunView("run","work","task","victor",adapter.Id,1,1,"running","",null,null,null,null),r),adapter])!;
+            Check(Outer(revision)==245 && Outer(document)==90 && Outer(request)==90, "bounded 240s plus grace for revision only");
             Check(await Fails(document with { IsOwnerChat = true }) &&
                 await Fails(document with { IsConsultation = true }) &&
                 await Fails(document with { IsProductPlanning = true }) &&
@@ -124,6 +139,8 @@ internal static class VictorNativeSlotContract
                 Check((await peer.Adapter.ExecuteAsync(wrongDoc, default)).Outcome == "failed",
                     "document mode cannot be executed by a separately bound non-Victor slot");
             }
+            Check((await adapter.ExecuteAsync(request with { EngineeringReviewContext = "# Review doc", IsConsultation = true }, default)).Outcome == "failed",
+                "Victor cannot impersonate independent Steve review");
             File.Delete(auth);
             Check((await adapter.ExecuteAsync(request, default)).Outcome == "unavailable" && PriorAvailable(),
                 "removed credential marker fails before invocation, no fallback");

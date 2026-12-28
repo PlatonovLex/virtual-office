@@ -344,3 +344,421 @@ CREATE TABLE IF NOT EXISTS engineering_document_runs (
     CHECK((status='blocked') = (error IS NOT NULL)),
     CHECK((status='applied') = (applied_at IS NOT NULL))
 );
+
+-- V23: New explicitly selected peer workflows pin two distinct employees and
+-- their fixed native runtimes. No row denotes the legacy Victor/Steve lineage.
+CREATE TABLE IF NOT EXISTS engineering_peer_assignments (
+    task_id TEXT PRIMARY KEY REFERENCES engineering_tasks(task_id),
+    author_id TEXT NOT NULL REFERENCES agents(id),
+    author_runtime_id TEXT NOT NULL,
+    reviewer_id TEXT NOT NULL REFERENCES agents(id),
+    reviewer_runtime_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    CHECK((author_id='victor' AND author_runtime_id='codex-cli-victor-v1'
+      AND reviewer_id='foxy' AND reviewer_runtime_id='claude-code-foxy-sonnet-v1') OR
+      (author_id='foxy' AND author_runtime_id='claude-code-foxy-sonnet-v1'
+      AND reviewer_id='victor' AND reviewer_runtime_id='codex-cli-victor-v1'))
+);
+CREATE TRIGGER IF NOT EXISTS engineering_peer_assignments_insert
+    BEFORE INSERT ON engineering_peer_assignments WHEN EXISTS (
+      SELECT 1 FROM engineering_document_runs WHERE task_id=NEW.task_id
+    ) OR NOT EXISTS (
+      SELECT 1 FROM engineering_tasks e JOIN tasks t ON t.id=e.task_id
+      JOIN agents a ON a.id=NEW.author_id JOIN agents r ON r.id=NEW.reviewer_id
+      WHERE e.task_id=NEW.task_id AND e.project_id='virtual-office'
+        AND t.assignee_id=NEW.author_id AND e.workspace_assignee_id=NEW.author_id
+        AND e.state='ready' AND t.status IN ('backlog','in_progress')
+        AND a.role='Developer' AND r.role='Developer'
+        AND a.runtime_id=NEW.author_runtime_id AND r.runtime_id=NEW.reviewer_runtime_id
+    ) BEGIN SELECT RAISE(ABORT, 'Peer pair cannot be reserved'); END;
+CREATE TRIGGER IF NOT EXISTS engineering_peer_assignments_immutable
+    BEFORE UPDATE ON engineering_peer_assignments BEGIN SELECT RAISE(ABORT, 'Immutable peer pair'); END;
+CREATE TRIGGER IF NOT EXISTS engineering_peer_assignments_no_delete
+    BEFORE DELETE ON engineering_peer_assignments BEGIN SELECT RAISE(ABORT, 'Immutable peer pair'); END;
+
+-- V24: Scoped source proposals remain separate from the document/PR lineage. An
+-- applied row only confirms writes in an independent task workspace, never QA or review.
+CREATE TABLE IF NOT EXISTS engineering_code_runs (
+    task_id TEXT PRIMARY KEY REFERENCES engineering_peer_assignments(task_id),
+    client_id TEXT NOT NULL UNIQUE CHECK(length(client_id)=32 AND client_id NOT GLOB '*[^0-9a-f]*'),
+    workspace_id TEXT NOT NULL UNIQUE REFERENCES engineering_tasks(workspace_id),
+    project_fingerprint TEXT NOT NULL CHECK(length(project_fingerprint)=64 AND project_fingerprint NOT GLOB '*[^0-9a-f]*'),
+    branch TEXT NOT NULL CHECK(branch=('vo/task-' || task_id)),
+    base_commit TEXT NOT NULL CHECK(length(base_commit) IN (40,64) AND base_commit NOT GLOB '*[^0-9a-f]*'),
+    work_item_id TEXT NOT NULL UNIQUE REFERENCES work_items(id),
+    run_id TEXT NOT NULL UNIQUE REFERENCES agent_runs(id),
+    status TEXT NOT NULL CHECK(status IN ('proposing','proposal_ready','applying','applied','blocked')),
+    baselines_json TEXT NOT NULL CHECK(length(baselines_json) BETWEEN 1 AND 80000),
+    changes_json TEXT CHECK(changes_json IS NULL OR length(changes_json) BETWEEN 1 AND 80000),
+    proposal_sha256 TEXT CHECK(proposal_sha256 IS NULL OR (length(proposal_sha256)=64 AND proposal_sha256 NOT GLOB '*[^0-9a-f]*')),
+    error TEXT CHECK(error IS NULL OR length(error) BETWEEN 1 AND 500),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    applied_at TEXT,
+    CHECK((changes_json IS NULL) = (proposal_sha256 IS NULL)),
+    CHECK(status<>'proposing' OR changes_json IS NULL),
+    CHECK(status NOT IN ('proposal_ready','applying','applied') OR changes_json IS NOT NULL),
+    CHECK((status='blocked') = (error IS NOT NULL)),
+    CHECK((status='applied') = (applied_at IS NOT NULL))
+);
+CREATE TRIGGER IF NOT EXISTS engineering_code_runs_insert
+    BEFORE INSERT ON engineering_code_runs WHEN NEW.status<>'proposing' OR EXISTS (
+      SELECT 1 FROM engineering_document_runs d WHERE d.task_id=NEW.task_id OR d.client_id=NEW.client_id
+    ) OR NOT EXISTS (
+      SELECT 1 FROM engineering_tasks e JOIN tasks t ON e.task_id=t.id
+      JOIN engineering_peer_assignments p ON p.task_id=t.id
+      JOIN work_items w ON w.id=NEW.work_item_id
+      JOIN agent_runs r ON r.id=NEW.run_id
+      WHERE e.task_id=NEW.task_id AND e.project_id='virtual-office' AND e.state='ready'
+        AND e.workspace_id=NEW.workspace_id AND e.project_fingerprint=NEW.project_fingerprint
+        AND e.branch=NEW.branch AND e.base_commit=NEW.base_commit
+        AND t.status='in_progress' AND t.assignee_id=p.author_id AND e.workspace_assignee_id=p.author_id
+        AND w.task_id=t.id AND w.assignee_id=p.author_id AND w.status='running' AND w.fence=1
+        AND r.task_id=t.id AND r.work_item_id=w.id AND r.agent_id=p.author_id AND r.runtime_id=p.author_runtime_id
+        AND r.status='running' AND r.fence=1 AND r.attempt=1
+    ) BEGIN SELECT RAISE(ABORT, 'Scoped code run cannot be reserved'); END;
+CREATE TRIGGER IF NOT EXISTS engineering_document_runs_exclusive_code
+    BEFORE INSERT ON engineering_document_runs WHEN EXISTS (
+      SELECT 1 FROM engineering_code_runs c WHERE c.task_id=NEW.task_id OR c.client_id=NEW.client_id
+    ) BEGIN SELECT RAISE(ABORT, 'Task or client reserved for scoped code'); END;
+CREATE TRIGGER IF NOT EXISTS engineering_code_runs_immutable
+    BEFORE UPDATE ON engineering_code_runs WHEN
+        NEW.task_id IS NOT OLD.task_id OR NEW.client_id IS NOT OLD.client_id OR NEW.workspace_id IS NOT OLD.workspace_id
+        OR NEW.project_fingerprint IS NOT OLD.project_fingerprint OR NEW.branch IS NOT OLD.branch OR NEW.base_commit IS NOT OLD.base_commit
+        OR NEW.work_item_id IS NOT OLD.work_item_id OR NEW.run_id IS NOT OLD.run_id OR NEW.baselines_json IS NOT OLD.baselines_json
+        OR NEW.created_at IS NOT OLD.created_at
+        OR (OLD.changes_json IS NOT NULL AND (NEW.changes_json IS NOT OLD.changes_json OR NEW.proposal_sha256 IS NOT OLD.proposal_sha256))
+        OR NOT ((OLD.status='proposing' AND NEW.status IN ('proposal_ready','blocked')) OR
+            (OLD.status='proposal_ready' AND NEW.status='applying') OR
+            (OLD.status='applying' AND NEW.status IN ('applied','blocked')))
+    BEGIN SELECT RAISE(ABORT, 'Immutable scoped code lineage'); END;
+CREATE TRIGGER IF NOT EXISTS engineering_code_runs_no_delete
+    BEFORE DELETE ON engineering_code_runs BEGIN SELECT RAISE(ABORT, 'Immutable scoped code run'); END;
+
+-- V16: one independent Steve review of the exact, already applied V15 document.
+-- A preflight block has no provider run. Once claimed, the hidden task, work
+-- item and run are all referenced; never reuse a review for another hash.
+CREATE TABLE IF NOT EXISTS engineering_document_reviews (
+    task_id TEXT PRIMARY KEY REFERENCES engineering_document_runs(task_id),
+    workspace_id TEXT NOT NULL UNIQUE REFERENCES engineering_tasks(workspace_id),
+    document_run_id TEXT NOT NULL UNIQUE REFERENCES engineering_document_runs(run_id),
+    document_sha256 TEXT NOT NULL CHECK(length(document_sha256)=64 AND document_sha256 NOT GLOB '*[^0-9a-f]*'),
+    review_task_id TEXT UNIQUE REFERENCES tasks(id),
+    work_item_id TEXT UNIQUE REFERENCES work_items(id),
+    run_id TEXT UNIQUE REFERENCES agent_runs(id),
+    status TEXT NOT NULL CHECK(status IN ('running','approved','changes_requested','blocked')),
+    decision TEXT CHECK(decision IS NULL OR decision IN ('approve','changes_requested')),
+    summary TEXT CHECK(summary IS NULL OR length(trim(summary)) BETWEEN 1 AND 1200),
+    findings_json TEXT CHECK(findings_json IS NULL OR length(findings_json) BETWEEN 2 AND 3500),
+    error TEXT CHECK(error IS NULL OR length(error) BETWEEN 1 AND 500),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    CHECK((review_task_id IS NULL)=(work_item_id IS NULL) AND (work_item_id IS NULL)=(run_id IS NULL)),
+    CHECK(status='blocked' OR run_id IS NOT NULL),
+    CHECK((status='blocked')=(error IS NOT NULL)),
+    CHECK((decision IS NULL)=(summary IS NULL) AND (summary IS NULL)=(findings_json IS NULL)),
+    CHECK((status IN ('approved','changes_requested'))=(decision IS NOT NULL)),
+    CHECK(status<>'approved' OR decision='approve'),
+    CHECK(status<>'changes_requested' OR decision='changes_requested'),
+    CHECK(findings_json IS NULL OR CASE WHEN json_valid(findings_json) THEN
+        json_type(findings_json)='array' AND json_array_length(findings_json) BETWEEN 0 AND 8 AND
+        ((decision='approve')=(json_array_length(findings_json)=0)) ELSE 0 END)
+);
+
+-- V17: publication has its own reservation and confirmed Git/PR milestones.
+-- A blocked attempt retains whichever milestones were confirmed before the error.
+-- Interrupted external writes are never retried implicitly.
+CREATE TABLE IF NOT EXISTS engineering_document_publications (
+    task_id TEXT PRIMARY KEY REFERENCES engineering_document_runs(task_id),
+    workspace_id TEXT NOT NULL UNIQUE REFERENCES engineering_tasks(workspace_id),
+    document_run_id TEXT NOT NULL UNIQUE REFERENCES engineering_document_runs(run_id),
+    document_sha256 TEXT NOT NULL CHECK(length(document_sha256)=64 AND document_sha256 NOT GLOB '*[^0-9a-f]*'),
+    status TEXT NOT NULL CHECK(status IN ('committing','committed','pushing','pushed','creating_pr','pr_created','blocked')),
+    commit_sha TEXT CHECK(commit_sha IS NULL OR (length(commit_sha) IN (40,64) AND commit_sha NOT GLOB '*[^0-9a-f]*')),
+    pr_number INTEGER UNIQUE CHECK(pr_number IS NULL OR (typeof(pr_number)='integer' AND pr_number BETWEEN 1 AND 2147483647)),
+    pr_url TEXT UNIQUE,
+    error TEXT CHECK(error IS NULL OR length(trim(error)) BETWEEN 1 AND 500),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    committed_at TEXT,
+    pushed_at TEXT,
+    CHECK((status='blocked')=(error IS NOT NULL)),
+    CHECK((commit_sha IS NULL)=(committed_at IS NULL)),
+    CHECK(status<>'committing' OR commit_sha IS NULL),
+    CHECK(status NOT IN ('committed','pushing','pushed','creating_pr','pr_created') OR commit_sha IS NOT NULL),
+    CHECK(pushed_at IS NULL OR commit_sha IS NOT NULL),
+    CHECK(status NOT IN ('committing','committed','pushing') OR pushed_at IS NULL),
+    CHECK(status NOT IN ('pushed','creating_pr','pr_created') OR pushed_at IS NOT NULL),
+    CHECK((pr_number IS NULL)=(pr_url IS NULL)),
+    CHECK((status='pr_created')=(pr_number IS NOT NULL)),
+    CHECK(pr_url IS NULL OR pr_url=('https://github.com/PlatonovLex/virtual-office/pull/' || pr_number))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_engineering_document_publication_active
+    ON engineering_document_publications((1)) WHERE status NOT IN ('pr_created','blocked');
+
+-- V18: one immutable review per published task/head in this bounded document route.
+-- The independent internal verdict does not count as a remote approval. The
+-- GitHub COMMENT review has its own durable reservation and confirmed evidence.
+CREATE TABLE IF NOT EXISTS engineering_pr_reviews (
+    task_id TEXT PRIMARY KEY REFERENCES engineering_document_publications(task_id),
+    workspace_id TEXT NOT NULL UNIQUE REFERENCES engineering_tasks(workspace_id),
+    document_run_id TEXT NOT NULL UNIQUE REFERENCES engineering_document_runs(run_id),
+    document_sha256 TEXT NOT NULL CHECK(length(document_sha256)=64 AND document_sha256 NOT GLOB '*[^0-9a-f]*'),
+    commit_sha TEXT NOT NULL CHECK(length(commit_sha)=40 AND commit_sha NOT GLOB '*[^0-9a-f]*'),
+    pr_number INTEGER NOT NULL UNIQUE CHECK(typeof(pr_number)='integer' AND pr_number BETWEEN 1 AND 2147483647),
+    pr_url TEXT NOT NULL UNIQUE CHECK(pr_url=('https://github.com/PlatonovLex/virtual-office/pull/' || pr_number)),
+    review_task_id TEXT UNIQUE REFERENCES tasks(id),
+    work_item_id TEXT UNIQUE REFERENCES work_items(id),
+    run_id TEXT UNIQUE REFERENCES agent_runs(id),
+    status TEXT NOT NULL CHECK(status IN ('running','verdict_ready','posting','commented','blocked')),
+    decision TEXT CHECK(decision IS NULL OR decision IN ('approve','changes_requested')),
+    summary TEXT CHECK(summary IS NULL OR length(trim(summary)) BETWEEN 1 AND 1200),
+    findings_json TEXT CHECK(findings_json IS NULL OR length(findings_json) BETWEEN 2 AND 3500),
+    error TEXT CHECK(error IS NULL OR length(trim(error)) BETWEEN 1 AND 500),
+    review_id INTEGER UNIQUE CHECK(review_id IS NULL OR (typeof(review_id)='integer' AND review_id BETWEEN 1 AND 9007199254740991)),
+    review_url TEXT UNIQUE,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    CHECK((review_task_id IS NULL)=(work_item_id IS NULL) AND (work_item_id IS NULL)=(run_id IS NULL)),
+    CHECK(status='blocked' OR run_id IS NOT NULL),
+    CHECK((status='blocked')=(error IS NOT NULL)),
+    CHECK((decision IS NULL)=(summary IS NULL) AND (summary IS NULL)=(findings_json IS NULL)),
+    CHECK(decision IS NULL OR run_id IS NOT NULL),
+    CHECK(status<>'running' OR decision IS NULL),
+    CHECK(status NOT IN ('verdict_ready','posting','commented') OR decision IS NOT NULL),
+    CHECK(findings_json IS NULL OR CASE WHEN json_valid(findings_json) THEN
+        json_type(findings_json)='array' AND json_array_length(findings_json) BETWEEN 0 AND 8 AND
+        ((decision='approve')=(json_array_length(findings_json)=0)) ELSE 0 END),
+    CHECK((review_id IS NULL)=(review_url IS NULL)),
+    CHECK((status='commented')=(review_id IS NOT NULL)),
+    CHECK(review_url IS NULL OR review_url=(pr_url || '#pullrequestreview-' || review_id))
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS ux_engineering_pr_review_active
+    ON engineering_pr_reviews((1)) WHERE status IN ('running','posting');
+
+-- V19: one explicit, immutable retry lineage for a timed-out PR review.
+-- Original run, hidden work item and task remain intact; the current review
+-- advances to newly reserved identities, never reuses the old lease/fence.
+CREATE TABLE IF NOT EXISTS engineering_pr_review_retries (
+    task_id TEXT PRIMARY KEY REFERENCES engineering_pr_reviews(task_id),
+    workspace_id TEXT NOT NULL REFERENCES engineering_tasks(workspace_id),
+    document_run_id TEXT NOT NULL REFERENCES engineering_document_runs(run_id),
+    document_sha256 TEXT NOT NULL CHECK(length(document_sha256)=64 AND document_sha256 NOT GLOB '*[^0-9a-f]*'),
+    commit_sha TEXT NOT NULL CHECK(length(commit_sha)=40 AND commit_sha NOT GLOB '*[^0-9a-f]*'),
+    pr_number INTEGER NOT NULL CHECK(typeof(pr_number)='integer' AND pr_number BETWEEN 1 AND 2147483647),
+    prior_run_id TEXT NOT NULL UNIQUE REFERENCES agent_runs(id),
+    prior_work_item_id TEXT NOT NULL UNIQUE REFERENCES work_items(id),
+    prior_review_task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id),
+    prior_status TEXT NOT NULL CHECK(prior_status='blocked'),
+    prior_error TEXT NOT NULL CHECK(length(trim(prior_error)) BETWEEN 1 AND 500),
+    prior_created_at TEXT NOT NULL,
+    prior_updated_at TEXT NOT NULL,
+    new_run_id TEXT NOT NULL UNIQUE REFERENCES agent_runs(id),
+    new_work_item_id TEXT NOT NULL UNIQUE REFERENCES work_items(id),
+    new_review_task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id),
+    created_at TEXT NOT NULL,
+    CHECK(prior_run_id<>new_run_id AND prior_work_item_id<>new_work_item_id AND prior_review_task_id<>new_review_task_id)
+);
+CREATE TRIGGER IF NOT EXISTS engineering_pr_review_retries_no_update
+    BEFORE UPDATE ON engineering_pr_review_retries BEGIN SELECT RAISE(ABORT, 'Immutable review retry history'); END;
+CREATE TRIGGER IF NOT EXISTS engineering_pr_review_retries_no_delete
+    BEFORE DELETE ON engineering_pr_review_retries BEGIN SELECT RAISE(ABORT, 'Immutable review retry history'); END;
+
+-- V21: immutable chronological PR correction rounds and bounded campaigns.
+-- Legacy V20 rows retain round 1, with no retrospective campaign authorization.
+CREATE TABLE IF NOT EXISTS engineering_revision_campaigns (
+    id TEXT PRIMARY KEY CHECK(length(id)=32 AND id NOT GLOB '*[^0-9a-f]*'),
+    task_id TEXT NOT NULL REFERENCES engineering_pr_reviews(task_id),
+    first_round INTEGER NOT NULL CHECK(typeof(first_round)='integer' AND first_round BETWEEN 1 AND 6),
+    last_round INTEGER NOT NULL CHECK(typeof(last_round)='integer' AND last_round BETWEEN first_round AND 6 AND last_round-first_round<3),
+    status TEXT NOT NULL CHECK(status IN ('running','approved','budget_exhausted','blocked','interrupted')),
+    error TEXT CHECK(error IS NULL OR length(trim(error)) BETWEEN 1 AND 500),
+    UNIQUE(task_id, first_round),
+    UNIQUE(id,task_id),
+    CHECK((status IN ('blocked','interrupted'))=(error IS NOT NULL))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_engineering_revision_campaign_active
+    ON engineering_revision_campaigns((1)) WHERE status='running';
+CREATE TRIGGER IF NOT EXISTS engineering_revision_campaigns_no_delete
+    BEFORE DELETE ON engineering_revision_campaigns BEGIN SELECT RAISE(ABORT,'Immutable revision campaign'); END;
+CREATE TRIGGER IF NOT EXISTS engineering_revision_campaigns_identity
+    BEFORE UPDATE ON engineering_revision_campaigns WHEN NEW.id IS NOT OLD.id OR NEW.task_id IS NOT OLD.task_id OR
+    NEW.first_round IS NOT OLD.first_round OR NEW.last_round IS NOT OLD.last_round OR
+    (OLD.status<>'running' AND NOT (OLD.status='blocked' AND NEW.status='running' AND NEW.error IS NULL AND EXISTS (
+        SELECT 1 FROM engineering_revision_author_retries a JOIN engineering_document_revisions r
+        ON r.task_id=a.task_id AND r.round_number=a.round_number
+        WHERE a.campaign_id=OLD.id AND a.task_id=OLD.task_id AND a.previous_campaign_error=OLD.error
+           AND r.campaign_id=OLD.id AND r.status='revising' AND r.victor_run_id=a.new_victor_run_id
+           AND NOT EXISTS(SELECT 1 FROM engineering_document_revisions newer
+                WHERE newer.task_id=r.task_id AND newer.round_number>r.round_number))))
+    BEGIN SELECT RAISE(ABORT,'Immutable revision campaign'); END;
+
+CREATE TABLE IF NOT EXISTS engineering_document_revisions (
+    task_id TEXT NOT NULL REFERENCES engineering_pr_reviews(task_id),
+    workspace_id TEXT NOT NULL REFERENCES engineering_tasks(workspace_id),
+    pr_number INTEGER NOT NULL CHECK(typeof(pr_number)='integer' AND pr_number BETWEEN 1 AND 2147483647),
+    pr_url TEXT NOT NULL CHECK(pr_url=('https://github.com/PlatonovLex/virtual-office/pull/' || pr_number)),
+    previous_commit TEXT NOT NULL CHECK(length(previous_commit)=40 AND previous_commit NOT GLOB '*[^0-9a-f]*'),
+    previous_review_id INTEGER NOT NULL UNIQUE CHECK(typeof(previous_review_id)='integer' AND previous_review_id BETWEEN 1 AND 9007199254740991),
+    previous_review_run_id TEXT NOT NULL UNIQUE REFERENCES agent_runs(id),
+    previous_document_sha256 TEXT NOT NULL CHECK(length(previous_document_sha256)=64 AND previous_document_sha256 NOT GLOB '*[^0-9a-f]*'),
+    status TEXT NOT NULL CHECK(status IN ('revising','proposal_ready','committing','committed','pushing','pushed','reviewing','verdict_ready','posting','commented','blocked')),
+    victor_task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id),
+    victor_work_item_id TEXT NOT NULL UNIQUE REFERENCES work_items(id),
+    victor_run_id TEXT NOT NULL UNIQUE REFERENCES agent_runs(id),
+    content TEXT CHECK(content IS NULL OR length(content) BETWEEN 1 AND 20000),
+    document_sha256 TEXT CHECK(document_sha256 IS NULL OR (length(document_sha256)=64 AND document_sha256 NOT GLOB '*[^0-9a-f]*' AND document_sha256<>previous_document_sha256)),
+    commit_sha TEXT UNIQUE CHECK(commit_sha IS NULL OR (length(commit_sha)=40 AND commit_sha NOT GLOB '*[^0-9a-f]*' AND commit_sha<>previous_commit)),
+    steve_task_id TEXT UNIQUE REFERENCES tasks(id),
+    steve_work_item_id TEXT UNIQUE REFERENCES work_items(id),
+    steve_run_id TEXT UNIQUE REFERENCES agent_runs(id),
+    decision TEXT CHECK(decision IS NULL OR decision IN ('approve','changes_requested')),
+    summary TEXT CHECK(summary IS NULL OR length(trim(summary)) BETWEEN 1 AND 1200),
+    findings_json TEXT CHECK(findings_json IS NULL OR length(findings_json) BETWEEN 2 AND 3500),
+    review_id INTEGER UNIQUE CHECK(review_id IS NULL OR (typeof(review_id)='integer' AND review_id BETWEEN 1 AND 9007199254740991 AND review_id<>previous_review_id)),
+    review_url TEXT UNIQUE,
+    error TEXT CHECK(error IS NULL OR length(trim(error)) BETWEEN 1 AND 500),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    round_number INTEGER NOT NULL DEFAULT 1 CHECK(typeof(round_number)='integer' AND round_number BETWEEN 1 AND 6),
+    campaign_id TEXT,
+    PRIMARY KEY(task_id,round_number),
+    FOREIGN KEY(campaign_id,task_id) REFERENCES engineering_revision_campaigns(id,task_id),
+    CHECK(campaign_id IS NOT NULL OR round_number=1),
+    CHECK((status='blocked')=(error IS NOT NULL)),
+    CHECK((content IS NULL)=(document_sha256 IS NULL)),
+    CHECK(status<>'revising' OR content IS NULL),
+    CHECK(status IN ('revising','blocked') OR content IS NOT NULL),
+    CHECK(commit_sha IS NULL OR content IS NOT NULL),
+    CHECK(status NOT IN ('revising','proposal_ready','committing') OR commit_sha IS NULL),
+    CHECK(status NOT IN ('committed','pushing','pushed','reviewing','verdict_ready','posting','commented') OR commit_sha IS NOT NULL),
+    CHECK((steve_task_id IS NULL)=(steve_work_item_id IS NULL) AND (steve_work_item_id IS NULL)=(steve_run_id IS NULL)),
+    CHECK(steve_run_id IS NULL OR (commit_sha IS NOT NULL AND steve_task_id<>victor_task_id AND steve_work_item_id<>victor_work_item_id AND steve_run_id<>victor_run_id AND steve_run_id<>previous_review_run_id)),
+    CHECK(status NOT IN ('revising','proposal_ready','committing','committed','pushing','pushed') OR steve_run_id IS NULL),
+    CHECK(status NOT IN ('reviewing','verdict_ready','posting','commented') OR steve_run_id IS NOT NULL),
+    CHECK((decision IS NULL)=(summary IS NULL) AND (summary IS NULL)=(findings_json IS NULL)),
+    CHECK(decision IS NULL OR steve_run_id IS NOT NULL),
+    CHECK(status<>'reviewing' OR decision IS NULL),
+    CHECK(status NOT IN ('verdict_ready','posting','commented') OR decision IS NOT NULL),
+    CHECK(findings_json IS NULL OR CASE WHEN json_valid(findings_json) THEN
+       json_type(findings_json)='array' AND json_array_length(findings_json) BETWEEN 0 AND 8 AND
+       ((decision='approve')=(json_array_length(findings_json)=0)) ELSE 0 END),
+    CHECK((review_id IS NULL)=(review_url IS NULL)),
+    CHECK((status='commented')=(review_id IS NOT NULL)),
+    CHECK(review_url IS NULL OR review_url=(pr_url || '#pullrequestreview-' || review_id))
+);
+-- One explicit, read-only author recovery per pre-mutation failed round. The old
+-- work/run/task and campaign errors remain evidence even after the round continues.
+CREATE TABLE IF NOT EXISTS engineering_revision_author_retries (
+    task_id TEXT NOT NULL,
+    round_number INTEGER NOT NULL,
+    campaign_id TEXT NOT NULL,
+    previous_victor_task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id),
+    previous_victor_work_item_id TEXT NOT NULL UNIQUE REFERENCES work_items(id),
+    previous_victor_run_id TEXT NOT NULL UNIQUE REFERENCES agent_runs(id),
+    previous_error TEXT NOT NULL CHECK(length(trim(previous_error)) BETWEEN 1 AND 500),
+    previous_campaign_error TEXT NOT NULL CHECK(length(trim(previous_campaign_error)) BETWEEN 1 AND 500),
+    previous_updated_at TEXT NOT NULL,
+    new_victor_task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id),
+    new_victor_work_item_id TEXT NOT NULL UNIQUE REFERENCES work_items(id),
+    new_victor_run_id TEXT NOT NULL UNIQUE REFERENCES agent_runs(id),
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(task_id,round_number),
+    FOREIGN KEY(task_id,round_number) REFERENCES engineering_document_revisions(task_id,round_number),
+    FOREIGN KEY(campaign_id,task_id) REFERENCES engineering_revision_campaigns(id,task_id),
+    CHECK(previous_victor_task_id<>new_victor_task_id AND previous_victor_work_item_id<>new_victor_work_item_id
+          AND previous_victor_run_id<>new_victor_run_id)
+);
+DROP TRIGGER IF EXISTS engineering_revision_author_retries_insert;
+CREATE TRIGGER engineering_revision_author_retries_insert
+    BEFORE INSERT ON engineering_revision_author_retries WHEN NOT EXISTS (
+        SELECT 1 FROM engineering_document_revisions r
+        JOIN engineering_revision_campaigns c ON c.id=r.campaign_id AND c.task_id=r.task_id
+        JOIN agent_runs oldrun ON oldrun.id=r.victor_run_id
+        JOIN work_items oldwork ON oldwork.id=r.victor_work_item_id
+        JOIN tasks oldtask ON oldtask.id=r.victor_task_id
+        JOIN agent_runs newrun ON newrun.id=NEW.new_victor_run_id
+        JOIN work_items newwork ON newwork.id=NEW.new_victor_work_item_id
+        JOIN tasks newtask ON newtask.id=NEW.new_victor_task_id
+        WHERE r.task_id=NEW.task_id AND r.round_number=NEW.round_number
+          AND r.campaign_id=NEW.campaign_id AND r.status='blocked' AND r.error=NEW.previous_error
+          AND r.updated_at=NEW.previous_updated_at AND c.status='blocked' AND c.error=NEW.previous_campaign_error
+          AND r.content IS NULL AND r.document_sha256 IS NULL AND r.commit_sha IS NULL
+          AND r.steve_run_id IS NULL AND r.decision IS NULL AND r.review_id IS NULL
+          AND r.victor_task_id=NEW.previous_victor_task_id AND r.victor_work_item_id=NEW.previous_victor_work_item_id
+          AND r.victor_run_id=NEW.previous_victor_run_id
+          AND oldrun.status='failed' AND oldrun.agent_id=COALESCE((SELECT author_id FROM engineering_peer_assignments WHERE task_id=NEW.task_id),'victor')
+          AND oldrun.runtime_id=COALESCE((SELECT author_runtime_id FROM engineering_peer_assignments WHERE task_id=NEW.task_id),'codex-cli-victor-v1')
+          AND oldrun.task_id=oldtask.id AND oldrun.work_item_id=oldwork.id AND oldrun.attempt=1
+          AND oldrun.fence=1 AND oldrun.error=r.error AND oldrun.output IS NULL AND oldrun.finished_at IS NOT NULL
+          AND oldwork.task_id=oldtask.id AND oldwork.assignee_id=oldrun.agent_id AND oldwork.status='blocked'
+          AND oldwork.fence=oldrun.fence AND oldwork.lease_expires_at IS NULL
+          AND oldtask.assignee_id=oldrun.agent_id AND oldtask.status='in_progress'
+          AND newrun.status='running' AND newrun.agent_id=oldrun.agent_id AND newrun.runtime_id=oldrun.runtime_id
+          AND newrun.task_id=newtask.id AND newrun.work_item_id=newwork.id AND newrun.attempt=1
+          AND newrun.fence=1 AND newrun.session_ref=oldrun.session_ref AND newrun.created_at=NEW.created_at
+          AND newwork.task_id=newtask.id AND newwork.assignee_id=newrun.agent_id AND newwork.status='running'
+          AND newwork.fence=newrun.fence AND newtask.assignee_id=newrun.agent_id AND newtask.status='in_progress'
+          AND NOT EXISTS(SELECT 1 FROM engineering_document_revisions newer
+                          WHERE newer.task_id=r.task_id AND newer.round_number>r.round_number))
+    BEGIN SELECT RAISE(ABORT,'Invalid correction author retry evidence'); END;
+CREATE TRIGGER IF NOT EXISTS engineering_revision_author_retries_no_update
+    BEFORE UPDATE ON engineering_revision_author_retries BEGIN SELECT RAISE(ABORT,'Immutable author retry audit'); END;
+CREATE TRIGGER IF NOT EXISTS engineering_revision_author_retries_no_delete
+    BEFORE DELETE ON engineering_revision_author_retries BEGIN SELECT RAISE(ABORT,'Immutable author retry audit'); END;
+CREATE UNIQUE INDEX IF NOT EXISTS ux_engineering_document_revision_active
+    ON engineering_document_revisions((1)) WHERE status NOT IN ('commented','blocked');
+CREATE TRIGGER IF NOT EXISTS engineering_document_revisions_no_delete
+    BEFORE DELETE ON engineering_document_revisions BEGIN SELECT RAISE(ABORT, 'Immutable revision lineage'); END;
+CREATE TRIGGER IF NOT EXISTS engineering_document_revisions_identity
+    BEFORE UPDATE ON engineering_document_revisions WHEN NEW.task_id IS NOT OLD.task_id OR NEW.round_number IS NOT OLD.round_number OR
+    NEW.campaign_id IS NOT OLD.campaign_id OR NEW.workspace_id IS NOT OLD.workspace_id OR
+    NEW.pr_number IS NOT OLD.pr_number OR NEW.pr_url IS NOT OLD.pr_url OR NEW.previous_commit IS NOT OLD.previous_commit OR
+    NEW.previous_review_id IS NOT OLD.previous_review_id OR NEW.previous_review_run_id IS NOT OLD.previous_review_run_id OR
+    NEW.previous_document_sha256 IS NOT OLD.previous_document_sha256 OR NEW.created_at IS NOT OLD.created_at OR
+    (OLD.content IS NOT NULL AND (NEW.content IS NOT OLD.content OR NEW.document_sha256 IS NOT OLD.document_sha256)) OR
+    (OLD.commit_sha IS NOT NULL AND NEW.commit_sha IS NOT OLD.commit_sha) OR
+    (OLD.steve_run_id IS NOT NULL AND (NEW.steve_run_id IS NOT OLD.steve_run_id OR NEW.steve_task_id IS NOT OLD.steve_task_id OR NEW.steve_work_item_id IS NOT OLD.steve_work_item_id)) OR
+    (OLD.decision IS NOT NULL AND (NEW.decision IS NOT OLD.decision OR NEW.summary IS NOT OLD.summary OR NEW.findings_json IS NOT OLD.findings_json)) OR
+    OLD.status='commented' OR
+    ((OLD.status='blocked' OR NEW.victor_task_id IS NOT OLD.victor_task_id OR NEW.victor_work_item_id IS NOT OLD.victor_work_item_id OR
+      NEW.victor_run_id IS NOT OLD.victor_run_id) AND NOT (
+        OLD.status='blocked' AND NEW.status='revising' AND NEW.error IS NULL
+        AND OLD.content IS NULL AND NEW.content IS NULL AND OLD.commit_sha IS NULL AND NEW.commit_sha IS NULL
+        AND OLD.steve_run_id IS NULL AND NEW.steve_run_id IS NULL AND OLD.decision IS NULL AND NEW.decision IS NULL
+        AND EXISTS(SELECT 1 FROM engineering_revision_author_retries a
+            JOIN engineering_revision_campaigns c ON c.id=a.campaign_id AND c.task_id=a.task_id
+            WHERE a.task_id=OLD.task_id AND a.round_number=OLD.round_number AND a.campaign_id=OLD.campaign_id
+             AND c.status='blocked' AND c.error=a.previous_campaign_error
+             AND a.previous_error=OLD.error AND a.previous_updated_at=OLD.updated_at AND a.created_at=NEW.updated_at
+             AND a.previous_victor_task_id=OLD.victor_task_id AND a.previous_victor_work_item_id=OLD.victor_work_item_id
+             AND a.previous_victor_run_id=OLD.victor_run_id AND a.new_victor_task_id=NEW.victor_task_id
+             AND a.new_victor_work_item_id=NEW.victor_work_item_id AND a.new_victor_run_id=NEW.victor_run_id)))
+    BEGIN SELECT RAISE(ABORT, 'Immutable revision lineage'); END;
+
+-- Enforce contiguous, exact lineage even when a new round is reserved outside the store.
+CREATE TRIGGER IF NOT EXISTS engineering_document_revisions_exact_lineage
+    BEFORE INSERT ON engineering_document_revisions WHEN
+       (NEW.campaign_id IS NOT NULL AND NOT EXISTS (
+           SELECT 1 FROM engineering_revision_campaigns c
+           WHERE c.id=NEW.campaign_id AND c.task_id=NEW.task_id AND c.status='running'
+             AND NEW.round_number BETWEEN c.first_round AND c.last_round
+             AND (NEW.round_number=c.first_round OR EXISTS (
+                 SELECT 1 FROM engineering_document_revisions prev
+                 WHERE prev.task_id=NEW.task_id AND prev.round_number=NEW.round_number-1 AND prev.campaign_id=c.id))))
+       OR NOT EXISTS (SELECT 1 FROM engineering_pr_reviews initial
+            WHERE initial.task_id=NEW.task_id AND initial.workspace_id=NEW.workspace_id
+              AND initial.pr_number=NEW.pr_number AND initial.pr_url=NEW.pr_url)
+       OR (NEW.round_number=1 AND NOT EXISTS (
+            SELECT 1 FROM engineering_pr_reviews initial WHERE initial.task_id=NEW.task_id
+              AND initial.status='commented' AND initial.decision='changes_requested'
+              AND initial.commit_sha=NEW.previous_commit AND initial.review_id=NEW.previous_review_id
+              AND initial.run_id=NEW.previous_review_run_id AND initial.document_sha256=NEW.previous_document_sha256))
+       OR (NEW.round_number>1 AND NOT EXISTS (
+            SELECT 1 FROM engineering_document_revisions prev
+            WHERE prev.task_id=NEW.task_id AND prev.round_number=NEW.round_number-1
+              AND prev.status='commented' AND prev.decision='changes_requested'
+              AND prev.commit_sha=NEW.previous_commit AND prev.review_id=NEW.previous_review_id
+              AND prev.steve_run_id=NEW.previous_review_run_id AND prev.document_sha256=NEW.previous_document_sha256))
+    BEGIN SELECT RAISE(ABORT,'Invalid correction predecessor or campaign'); END;

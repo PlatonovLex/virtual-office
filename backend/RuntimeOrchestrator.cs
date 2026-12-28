@@ -2,10 +2,10 @@ using Microsoft.AspNetCore.SignalR;
 
 namespace VirtualOffice.Api;
 
-public sealed record TeamWorkCapability(bool Available, string? Reason, bool Busy);
+public sealed record TeamWorkCapability(bool Available, string? Reason, bool Busy, bool PeerAvailable = false);
 
 /// <summary>Opt-in demo dispatcher, single live invocations and an explicit bounded team conversation. Results are text, never commands.</summary>
-public sealed class RuntimeOrchestrator : BackgroundService
+public sealed partial class RuntimeOrchestrator : BackgroundService
 {
     private readonly OfficeStore _store;
     private readonly IHubContext<OfficeHub> _hub;
@@ -17,13 +17,14 @@ public sealed class RuntimeOrchestrator : BackgroundService
     private readonly IAgentExecutionAdapter? _kittyCodexAdapter;
     private readonly IAgentExecutionAdapter? _victorCodexAdapter;
     private readonly IAgentExecutionAdapter? _samClaudeAdapter;
+    private readonly IAgentExecutionAdapter? _foxyClaudeAdapter;
     private readonly SemaphoreSlim _dispatch = new(1, 1);
     private readonly object _control = new();
     private volatile bool _enabled;
     private bool _draining;
 
     public RuntimeOrchestrator(OfficeStore store, IEnumerable<IAgentExecutionAdapter> adapters, ClaudeRuntimeCapability claude, CodexRuntimeCapability codex,
-        KittyCodexRuntimeCapability kittyCodex, SamClaudeRuntimeCapability samClaude, VictorCodexRuntimeCapability victorCodex,
+        KittyCodexRuntimeCapability kittyCodex, SamClaudeRuntimeCapability samClaude, VictorCodexRuntimeCapability victorCodex, FoxyClaudeRuntimeCapability foxyClaude,
         IHubContext<OfficeHub> hub, ILogger<RuntimeOrchestrator> logger, IHostApplicationLifetime lifetime)
     {
         _store = store;
@@ -37,6 +38,7 @@ public sealed class RuntimeOrchestrator : BackgroundService
         _kittyCodexAdapter = kittyCodex.Adapter is { IsSimulation: false, Id: RuntimeBindings.KittyCodex } ? kittyCodex.Adapter : null;
         _victorCodexAdapter = victorCodex.Adapter is { IsSimulation: false, Id: RuntimeBindings.VictorCodex } ? victorCodex.Adapter : null;
         _samClaudeAdapter = samClaude.Adapter is { IsSimulation: false, Id: RuntimeBindings.SamClaude } ? samClaude.Adapter : null;
+        _foxyClaudeAdapter = foxyClaude.Adapter is { IsSimulation: false, Id: RuntimeBindings.FoxyClaude } ? foxyClaude.Adapter : null;
     }
 
     private IAgentExecutionAdapter? LiveAdapter(string runtimeId) => runtimeId switch
@@ -46,6 +48,7 @@ public sealed class RuntimeOrchestrator : BackgroundService
         RuntimeBindings.KittyCodex => _kittyCodexAdapter,
         RuntimeBindings.VictorCodex => _victorCodexAdapter,
         RuntimeBindings.SamClaude => _samClaudeAdapter,
+        RuntimeBindings.FoxyClaude => _foxyClaudeAdapter,
         _ => null
     };
 
@@ -58,6 +61,8 @@ public sealed class RuntimeOrchestrator : BackgroundService
          new RuntimeProviderView(RuntimeBindings.VictorCodex, RuntimeBindings.Provider(RuntimeBindings.VictorCodex), false, _victorCodexAdapter is not null),
          new RuntimeProviderView(RuntimeBindings.SamClaude, RuntimeBindings.Provider(RuntimeBindings.SamClaude), false, _samClaudeAdapter is not null,
             (_samClaudeAdapter as ClaudeCodeRuntimeAdapter)?.MaxBudgetUsd),
+         new RuntimeProviderView(RuntimeBindings.FoxyClaude, RuntimeBindings.Provider(RuntimeBindings.FoxyClaude), false, _foxyClaudeAdapter is not null,
+            (_foxyClaudeAdapter as ClaudeCodeRuntimeAdapter)?.MaxBudgetUsd),
          new RuntimeProviderView("openai-compatible-v1", "OpenAI-compatible", false, false)]);
 
     public RuntimeView SetEnabled(bool enabled)
@@ -111,7 +116,7 @@ public sealed class RuntimeOrchestrator : BackgroundService
 
     public AgentView BindProductEmployee(string? agentId, string runtimeId)
     {
-        if (runtimeId is not (RuntimeBindings.KittyCodex or RuntimeBindings.SamClaude or RuntimeBindings.VictorCodex) || LiveAdapter(runtimeId) is null)
+        if (runtimeId is not (RuntimeBindings.KittyCodex or RuntimeBindings.SamClaude or RuntimeBindings.VictorCodex or RuntimeBindings.FoxyClaude) || LiveAdapter(runtimeId) is null)
             throw new OfficeApiException(409, "Отдельный AI сотрудника ещё не настроен или не авторизован.");
         return _store.BindLive(agentId, runtimeId);
     }
@@ -126,32 +131,44 @@ public sealed class RuntimeOrchestrator : BackgroundService
             if (!gateway.Enabled) return new(false, "Документационный инженерный режим не разрешён конфигурацией.", busy);
             if (_victorCodexAdapter is not CodexCliRuntimeAdapter)
                 return new(false, "Отдельный Codex Виктора недоступен.", busy);
-            return new(true, null, busy);
+            return new(true, null, busy, gateway.PublicationEnabled && EngineeringPeerRuntimeReady());
         }
     }
 
+    private bool EngineeringPeerRuntimeReady() => _victorCodexAdapter is CodexCliRuntimeAdapter &&
+        _foxyClaudeAdapter is ClaudeCodeRuntimeAdapter && _store.EngineeringPeerBindingsReady();
+
+    private bool EngineeringPairRuntimeReady(EngineeringParticipants pair) => pair.IsPeer
+        ? EngineeringPeerRuntimeReady()
+        : _victorCodexAdapter is CodexCliRuntimeAdapter && _claudeAdapter is ClaudeCodeRuntimeAdapter &&
+            _store.EngineeringReviewBindingsReady();
+
     internal async Task<EngineeringDocumentView> ProposeEngineeringDocumentAsync(string taskId, string clientId,
-        string expectedWorkspaceId, EngineeringProject project, EngineeringDocumentGateway gateway, CancellationToken cancellationToken)
+        string expectedWorkspaceId, EngineeringProject project, EngineeringDocumentGateway gateway, CancellationToken cancellationToken,
+        bool peerReview = false)
     {
         // A replay reads only the already accepted attempt; it never consumes a second call.
-        var existing = _store.ExistingEngineeringDocument(taskId, clientId, expectedWorkspaceId);
+        var existing = _store.ExistingEngineeringDocument(taskId, clientId, expectedWorkspaceId, peerReview);
         if (existing is not null) return existing;
         if (!await _dispatch.WaitAsync(0, cancellationToken))
         {
-            existing = _store.ExistingEngineeringDocument(taskId, clientId, expectedWorkspaceId);
+            existing = _store.ExistingEngineeringDocument(taskId, clientId, expectedWorkspaceId, peerReview);
             if (existing is not null) return existing;
             throw new OfficeApiException(409, "Оркестратор уже выполняет работу.");
         }
         try
         {
-            existing = _store.ExistingEngineeringDocument(taskId, clientId, expectedWorkspaceId);
+            existing = _store.ExistingEngineeringDocument(taskId, clientId, expectedWorkspaceId, peerReview);
             if (existing is not null) return existing;
             var capability = EngineeringDocumentCapability(gateway);
             if (!capability.Available) throw new OfficeApiException(409, capability.Reason!);
+            if (peerReview && !capability.PeerAvailable)
+                throw new OfficeApiException(409, "Взаимное ревью требует два закреплённых AI и разрешённый GitHub workflow.");
             var task = _store.GetEngineeringTask(taskId);
             if (task.WorkspaceId != expectedWorkspaceId || task.ProjectId != project.Id ||
-                task.WorkspaceState != "ready" || task.AssigneeId != RuntimeBindings.VictorEmployee)
-                throw new OfficeApiException(409, "Нужна подтверждённая текущая рабочая копия Виктора.");
+                task.WorkspaceState != "ready" || task.AssigneeId != task.WorkspaceAssigneeId ||
+                !(task.AssigneeId == RuntimeBindings.VictorEmployee || peerReview && task.AssigneeId == RuntimeBindings.FoxyEmployee))
+                throw new OfficeApiException(409, "Нужна подтверждённая текущая рабочая копия закреплённого разработчика.");
             var check = await gateway.CheckDocumentAsync(project, task, cancellationToken);
             if (!check.Success || check.Context is null)
                 throw new OfficeApiException(409, "Инженерная копия или актуальная базовая ветка не прошли проверку. AI не вызывался.");
@@ -161,7 +178,7 @@ public sealed class RuntimeOrchestrator : BackgroundService
             {
                 if (_draining || _lifetime.ApplicationStopping.IsCancellationRequested)
                     throw new OfficeApiException(409, "Офис останавливается.");
-                start = _store.StartEngineeringDocument(taskId, clientId, expectedWorkspaceId, project, check.Context);
+                start = _store.StartEngineeringDocument(taskId, clientId, expectedWorkspaceId, project, check.Context, peerReview);
             }
             if (start.Claim is null) return start.View;
             // Accepted explicit AI request survives a browser disconnect, with the existing deadline,
@@ -218,7 +235,7 @@ public sealed class RuntimeOrchestrator : BackgroundService
     public Task<RuntimeRunView?> ProductEmployeeStepAsync(string? workItemId, string runtimeId, CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(workItemId)) throw new OfficeApiException(400, "Укажите конкретный workItemId.");
-        if (runtimeId is not (RuntimeBindings.KittyCodex or RuntimeBindings.SamClaude or RuntimeBindings.VictorCodex) || LiveAdapter(runtimeId) is null)
+        if (runtimeId is not (RuntimeBindings.KittyCodex or RuntimeBindings.SamClaude or RuntimeBindings.VictorCodex or RuntimeBindings.FoxyClaude) || LiveAdapter(runtimeId) is null)
             throw new OfficeApiException(409, "Закреплённый runtime сотрудника недоступен.");
         return RunOneAsync(workItemId, false, cancellationToken, runtimeId);
     }
@@ -600,18 +617,33 @@ public sealed class RuntimeOrchestrator : BackgroundService
 
     // A caller has already acquired the dispatch gate, committed the lease, and
     // checked the fixed runtime. Both individual and team runs use this exact path.
-    private async Task<RuntimeRunView> ExecuteClaimedAsync(ClaimedRun claim, CancellationToken cancellationToken)
+    internal static int ExecutionDeadlineSeconds(ClaimedRun claim, IAgentExecutionAdapter? adapter)
+    {
+        if (!RuntimeBindings.IsLive(claim.Run.RuntimeId)) return 5;
+        if (claim.Run.RuntimeId == RuntimeBindings.VictorCodex && claim.Run.AgentId == RuntimeBindings.VictorEmployee &&
+            adapter is CodexCliRuntimeAdapter codex && adapter.Id == RuntimeBindings.VictorCodex)
+            return codex.ExecutionTimeoutSeconds(claim.Request) + EngineeringPrReviewTiming.OuterGraceSeconds;
+        if ((claim.Run.RuntimeId == RuntimeBindings.Claude && claim.Run.AgentId == RuntimeBindings.ClaudeEmployee ||
+             claim.Run.RuntimeId == RuntimeBindings.FoxyClaude && claim.Run.AgentId == RuntimeBindings.FoxyEmployee) &&
+            adapter is ClaudeCodeRuntimeAdapter claude && claude.Id == claim.Run.RuntimeId)
+            return claude.ExecutionTimeoutSeconds(claim.Request) + EngineeringPrReviewTiming.OuterGraceSeconds;
+        return EngineeringPrReviewTiming.LegacyModelSeconds + EngineeringPrReviewTiming.OuterGraceSeconds;
+    }
+
+    private async Task<RuntimeRunView> ExecuteClaimedAsync(ClaimedRun claim, CancellationToken cancellationToken,
+        Func<CancellationToken, Task<bool>>? verifyBeforeCompletion = null)
     {
         var expectedRuntime = claim.Run.RuntimeId;
         var live = RuntimeBindings.IsLive(expectedRuntime);
         await NotifyAsync();
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetime.ApplicationStopping);
-        cancellation.CancelAfter(TimeSpan.FromSeconds(live ? 90 : 5));
+        var adapter = live ? LiveAdapter(expectedRuntime) : _demoAdapters.GetValueOrDefault(claim.Run.RuntimeId);
+        var outerSeconds = ExecutionDeadlineSeconds(claim, adapter);
+        cancellation.CancelAfter(TimeSpan.FromSeconds(outerSeconds));
         AgentExecutionResult result;
         try
         {
             cancellation.Token.ThrowIfCancellationRequested();
-            var adapter = live ? LiveAdapter(expectedRuntime) : _demoAdapters.GetValueOrDefault(claim.Run.RuntimeId);
             if (adapter is null)
                 result = new("unavailable", "Для закреплённого исполнителя нет доступного адаптера. Требуется явная передача или повтор.");
             // Live adapters are cancellation-aware and complete child cleanup before releasing this gate.
@@ -631,7 +663,7 @@ public sealed class RuntimeOrchestrator : BackgroundService
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
         {
-            result = new("timeout", live ? $"{RuntimeBindings.Label(expectedRuntime)} превысил лимит исполнения: 90 секунд. Исход внешнего запуска неизвестен."
+            result = new("timeout", live ? $"{RuntimeBindings.Label(expectedRuntime)} превысил лимит исполнения: {outerSeconds} секунд. Исход внешнего запуска неизвестен."
                 : "Демо-адаптер превысил лимит исполнения: пять секунд.");
         }
         catch (Exception)
@@ -639,6 +671,21 @@ public sealed class RuntimeOrchestrator : BackgroundService
             // Provider exception details may contain sensitive request data; never persist them in public logs.
             result = new("failed", live ? $"{RuntimeBindings.Label(expectedRuntime)} не смог вернуть корректный результат. Повтор только явно."
                 : "Демо-адаптер не смог вернуть корректный результат.");
+        }
+        if (result.Outcome == "succeeded" && verifyBeforeCompletion is not null)
+        {
+            // A verified proposal can become stale while the reviewer is answering. Preserve
+            // provider-reported usage, but never accept a positive verdict on changed bytes.
+            var verified = false;
+            try
+            {
+                using var fence = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetime.ApplicationStopping);
+                fence.CancelAfter(TimeSpan.FromSeconds(EngineeringPrReviewTiming.VerificationSeconds));
+                verified = await verifyBeforeCompletion(fence.Token);
+            }
+            catch { /* No approval on an uncertain final filesystem observation. */ }
+            if (!verified) result = new("failed", "Проверяемый файл изменился или финальная проверка не пройдена. Автоматического повтора нет.",
+                result.SessionRef, Usage: result.Usage);
         }
         var finished = _store.CompleteRun(claim.Run.Id, result);
         await NotifyAsync();

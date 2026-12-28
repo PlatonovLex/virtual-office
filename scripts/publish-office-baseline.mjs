@@ -123,7 +123,7 @@ try {
         const staged = run(['diff', '--cached', '--name-only', '-z']).split('\0').filter(Boolean).sort();
         if (!sameList(staged, files)) fail('Unexpected staged paths. No commit; review the index manually.');
         console.log(run(['diff', '--cached', '--stat']));
-        run(['commit', '-m', 'feat: integrate Virtual Office product workflow and GitHub engineering bootstrap'], { inherit: true });
+        run(['commit', '-m', 'feat: add reciprocal engineering workflow and scoped source-code pilot'], { inherit: true });
         const committed = head();
         if (committed === initial || run(['rev-parse', 'HEAD^']).trim() !== initial) fail('Commit ancestry changed; no push attempted.');
         if (run(['status', '--porcelain=v1', '-z', '--untracked-files=all'])) fail('New local changes detected; no push attempted.');

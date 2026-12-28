@@ -60,7 +60,7 @@ public sealed class OpenAiCompatibleRuntimeAdapter : IAgentExecutionAdapter
 
     public async Task<AgentExecutionResult> ExecuteAsync(AgentExecutionRequest request, CancellationToken cancellationToken)
     {
-        if (request.EngineeringDocumentContext is not null || request.Agent.RuntimeId != Id || request.Context.AgentId != request.Agent.Id ||
+        if (request.EngineeringCodeContext is not null || request.IsEngineeringRevision || request.EngineeringPrReview is not null || request.EngineeringDocumentContext is not null || request.EngineeringReviewContext is not null || request.Agent.RuntimeId != Id || request.Context.AgentId != request.Agent.Id ||
             request.Context.ContextId != request.Agent.ContextId || request.Task.AssigneeId != request.Agent.Id)
             return Failure("failed", "Несовместимая привязка runtime, сотрудника, задачи или контекста.");
         if (!string.IsNullOrWhiteSpace(request.SessionRef))

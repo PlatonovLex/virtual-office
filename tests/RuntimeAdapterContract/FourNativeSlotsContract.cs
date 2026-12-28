@@ -63,6 +63,10 @@ internal static class FourNativeSlotsContract
                   !sam.IsSimulation && !kitty.IsSimulation, "four unique native runtime ids; fixture auth marker contents not parsed");
             Check(sam.MaxBudgetUsd == 1.00m && ClaudeCodeRuntimeAdapter.TryCreate(config)?.MaxBudgetUsd == 1.00m,
                 "both Claude slots default independently to liberal $1 per-run estimate");
+            config["VirtualOffice:Claude:PrReviewTimeoutSeconds"] = "invalid";
+            Check(ClaudeCodeRuntimeAdapter.TryCreate(config) is null && ClaudeCodeRuntimeAdapter.TryCreate(config, sam: true) is not null,
+                "invalid Steve PR review timeout never disables Sam's independent slot");
+            config["VirtualOffice:Claude:PrReviewTimeoutSeconds"] = "240";
             config["VirtualOffice:Claude:MaxBudgetUsd"] = "2.50";
             config["VirtualOffice:SamClaude:MaxBudgetUsd"] = "1.25";
             Check(ClaudeCodeRuntimeAdapter.TryCreate(config)?.MaxBudgetUsd == 2.50m &&
@@ -114,6 +118,13 @@ internal static class FourNativeSlotsContract
             Check((await sam.ExecuteAsync(samRequest with { SessionRef = "invalid" }, default)).Outcome == "failed" &&
                 (await kitty.ExecuteAsync(kittyRequest with { SessionRef = "invalid" }, default)).Outcome == "failed",
                 "invalid resume never replaced by a fresh native session");
+            foreach (var (employee, native) in new (string, IAgentExecutionAdapter)[] { ("sam",sam), ("kitty",kitty), ("anna",CodexCliRuntimeAdapter.TryCreate(config)!) })
+            {
+                var r = Request(employee,native);
+                Check((await native.ExecuteAsync(r with { Agent = r.Agent with { Role = "Tech Lead" }, Task = r.Task with { ProjectId = "virtual-office", Status = "review" },
+                        EngineeringReviewContext = "# Review doc", IsConsultation = true }, default)).Outcome == "failed",
+                    "engineering document review rejected by non-Steve native adapter before invocation");
+            }
             string Prompt(Type type, AgentExecutionRequest r) => (string)type.GetMethod("BuildPrompt", BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null, [r])!;
             var samPrompt = Prompt(typeof(ClaudeCodeRuntimeAdapter), samRequest);
             var kittyPrompt = Prompt(typeof(CodexCliRuntimeAdapter), kittyRequest);

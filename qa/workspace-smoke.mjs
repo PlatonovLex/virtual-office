@@ -226,7 +226,7 @@ if (offline) {
   const db = new DatabaseSync(dbPath);
   try {
     const targetVersion = db.prepare("SELECT value FROM settings WHERE key='schema_version'").get().value;
-    assert(['8','9','10','11','12','13','14','15'].includes(targetVersion),'Expected an additive V8 through V15 engineering-compatible schema');
+    assert(['8','9','10','11','12','13','14','15','16','17','18','19','20','21','22','23','24'].includes(targetVersion),'Expected an additive V8 through V24 engineering-compatible schema');
     if (mode === 'bind-hidden-fixture') {
       const { hidden, hiddenWork } = readState();
       assert.equal(db.prepare('SELECT status FROM tasks WHERE id=?').get(hidden.id).status, 'backlog');
@@ -246,6 +246,28 @@ if (offline) {
       writeState({ ...state, interruptedId, residual: treeWitness(residual) });
       console.log('PASS injected preparing state and partial directory in stopped disposable DB only');
     } else {
+      if (Number(targetVersion) >= 20) {
+        assert.equal(db.prepare('SELECT COUNT(*) AS n FROM engineering_document_revisions').get().n,0);
+        if(Number(targetVersion)>=22) db.exec('DROP TABLE engineering_revision_author_retries');
+        db.exec('DROP TABLE engineering_document_revisions');
+        if(Number(targetVersion)>=21) db.exec('DROP TABLE engineering_revision_campaigns');
+      }
+      if (Number(targetVersion) >= 19) {
+        assert.equal(db.prepare('SELECT COUNT(*) AS n FROM engineering_pr_review_retries').get().n,0);
+        db.exec('DROP TABLE engineering_pr_review_retries');
+      }
+      if (Number(targetVersion) >= 18) {
+        assert.equal(db.prepare('SELECT COUNT(*) AS n FROM engineering_pr_reviews').get().n,0);
+        db.exec('DROP TABLE engineering_pr_reviews');
+      }
+      if (Number(targetVersion) >= 17) {
+        assert.equal(db.prepare('SELECT COUNT(*) AS n FROM engineering_document_publications').get().n,0);
+        db.exec('DROP TABLE engineering_document_publications');
+      }
+      if (Number(targetVersion) >= 16) {
+        assert.equal(db.prepare('SELECT COUNT(*) AS n FROM engineering_document_reviews').get().n,0);
+        db.exec('DROP TABLE engineering_document_reviews');
+      }
       if (Number(targetVersion) >= 15) {
         assert.equal(db.prepare('SELECT COUNT(*) AS n FROM engineering_document_runs').get().n,0);
         db.exec('DROP TABLE engineering_document_runs');
@@ -290,7 +312,7 @@ if (offline) {
 
 function snapshotTables(db) {
   const snapshot = {};
-  for (const { name } of db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT IN ('engineering_document_runs','engineering_tasks','team_workflows','team_workflow_steps','agent_run_usage','agent_run_failure_kinds','agent_run_product_outputs','product_workflows','product_workflow_steps','product_workflow_tasks','product_revision_rounds','product_revision_steps','product_revision_tasks') ORDER BY name").all()) {
+  for (const { name } of db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT IN ('engineering_revision_author_retries','engineering_revision_campaigns','engineering_document_revisions','engineering_pr_review_retries','engineering_pr_reviews','engineering_document_publications','engineering_document_reviews','engineering_document_runs','engineering_tasks','team_workflows','team_workflow_steps','agent_run_usage','agent_run_failure_kinds','agent_run_product_outputs','product_workflows','product_workflow_steps','product_workflow_tasks','product_revision_rounds','product_revision_steps','product_revision_tasks') ORDER BY name").all()) {
     assert.match(name, /^[a-z_]+$/);
     const rows = db.prepare(`SELECT * FROM ${name}`).all();
     snapshot[name] = rows.filter(row => !(name === 'settings' && row.key === 'schema_version')).map(row => JSON.stringify(row)).sort();
@@ -326,7 +348,7 @@ if (mode === 'disabled') {
   assertEmptyWorkspace(await get(`${engineering}/${task.id}`));
   assert(!fs.existsSync(workspaceRoot));
   console.log('PASS default opt-out, ordinary task compatibility, project allowlist, legacy execution/done guards, origin/JSON gates');
-  assert.equal(health.build, 'V8.9', 'Engineering binding regression requires V8.9');
+  assert.equal(health.build, 'V8.19', 'Engineering binding regression requires V8.19');
   await bindExistingTests();
 } else if (mode === 'bind-hidden-guard') {
   const { hidden, attached } = readState();
@@ -456,6 +478,11 @@ if (mode === 'disabled') {
   const db = new DatabaseSync(dbPath, { readOnly: true }), state = readState();
   try {
     assert.equal(db.prepare("SELECT value FROM settings WHERE key='schema_version'").get().value, state.targetVersion);
+    if (Number(state.targetVersion) >= 22) assert.equal(db.prepare('SELECT COUNT(*) AS n FROM engineering_revision_author_retries').get().n,0);
+    if (Number(state.targetVersion) >= 21) assert.equal(db.prepare('SELECT COUNT(*) AS n FROM engineering_revision_campaigns').get().n,0);
+    if (Number(state.targetVersion) >= 20) assert.equal(db.prepare('SELECT COUNT(*) AS n FROM engineering_document_revisions').get().n,0);
+    if (Number(state.targetVersion) >= 19) assert.equal(db.prepare('SELECT COUNT(*) AS n FROM engineering_pr_review_retries').get().n,0);
+    if (Number(state.targetVersion) >= 18) assert.equal(db.prepare('SELECT COUNT(*) AS n FROM engineering_pr_reviews').get().n,0);
     assert.equal(db.prepare('SELECT COUNT(*) AS n FROM engineering_tasks').get().n, 0);
     if (Number(state.targetVersion) >= 10) assert.equal(db.prepare('SELECT COUNT(*) AS n FROM agent_run_usage').get().n,0);
     if (Number(state.targetVersion) >= 9) {

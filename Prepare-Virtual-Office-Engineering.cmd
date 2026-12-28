@@ -16,7 +16,7 @@ if "%ERRORLEVEL%"=="1" (
 set "QA=%ERRORLEVEL%"
 if not "%QA%"=="0" goto NotReady
 echo.
-echo [3/3] Activate managed V8.9 with isolated workspaces and documentation-only engineering.
+echo [3/3] Activate managed V8.11 with isolated workspaces and documentation-only engineering.
 powershell.exe -NoProfile -File "%~dp0scripts\Enable-Office-Documentation.ps1"
 set "ENABLE=%ERRORLEVEL%"
 echo Enable engineering exit code: %ENABLE%.

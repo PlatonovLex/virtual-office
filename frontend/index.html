@@ -20,7 +20,7 @@
         <div class="section-heading"><div><h2>План офиса</h2><p>Выберите сотрудника или доску задач.</p></div><button class="button secondary" id="open-board">▤ Доска задач</button></div>
         <div id="team-work-summary" class="team-work-summary" hidden><div class="team-work-summary-heading"><div><strong id="team-work-summary-title"></strong><p id="team-work-summary-status" role="status"></p></div><button id="team-work-open-results" class="button secondary" type="button">Ход работы</button></div><div id="team-work-route" class="team-work-route"></div></div>
         <div class="scene"><canvas id="office" width="800" height="460" role="img" aria-label="Светлый пиксельный офис. Сотрудников можно также выбрать в списке команды."></canvas></div>
-        <div class="legend"><span><i class="dot idle"></i> Свободен / zzz</span><span><i class="dot working"></i> Работает</span><span><i class="dot talking"></i> Общается</span><span><i class="dot blocked"></i> Заблокирован</span></div>
+        <div class="legend"><span><i class="dot idle"></i> Свободен / zzz</span><span><i class="dot working"></i> Работает</span><span><i class="dot talking"></i> Общается</span><span><i class="dot blocked"></i> Заблокирован / !</span></div>
       </section>
       <section class="activity-card"><div class="section-heading"><div><h2>Недавние события</h2><p>Журнал взаимодействий</p></div><button class="button text-button" id="open-activity">Все события →</button></div><div id="activity-preview" class="activity-list"></div></section>
     </section>
@@ -144,6 +144,22 @@
         </form>
         <p id="victor-codex-result" class="context-muted" role="status"></p>
         <p class="context-muted">Ручное текстовое исполнение и чат. Изменение файлов, запуск проектных тестов и Git-публикация пока не подключены.</p>
+      </section>
+      <section class="runtime-block claude-block" aria-label="Claude Code — Фокси">
+        <div class="runtime-heading"><h3>Claude Code · Фокси</h3><span id="foxy-claude-status" class="queue-badge" role="status">Подключение…</span></div>
+        <p id="foxy-claude-notice" class="context-muted" role="status"></p>
+        <div id="foxy-claude-bind-panel" hidden>
+          <p class="context-muted">У Фокси собственные Claude Code runtime, авторизация и сессия, независимые от Стива и Сэма. При привязке сохраняется личный контекст. Привязка сама по себе не отправляет задачу модели.</p>
+          <label class="runtime-consent"><input id="foxy-claude-bind-consent" type="checkbox" disabled>Подтверждаю постоянную привязку Фокси к Claude Code.</label>
+          <button id="foxy-claude-bind" type="button" class="button secondary" disabled>Подключить Фокси</button>
+        </div>
+        <form id="foxy-claude-step-form" hidden>
+          <label class="claude-work-label">Работа Фокси<select id="foxy-claude-work" required disabled><option value="">Выберите элемент очереди</option></select></label>
+          <label class="runtime-consent"><input id="foxy-claude-step-consent" type="checkbox" disabled>Подтверждаю отправку выбранной задачи и ограниченного личного контекста Фокси в Claude Code. Запуск может расходовать лимит подписки или квоту.</label>
+          <button id="foxy-claude-step" type="submit" class="button primary" disabled>Выполнить через Claude Code</button>
+        </form>
+        <p id="foxy-claude-result" class="context-muted" role="status"></p>
+        <p class="context-muted">Пока доступен текстовый чат, консультации и задачи. Автоматическое взаимное GitHub-ревью подключается отдельно.</p>
       </section>
       <section class="runtime-block">
         <div class="runtime-heading"><h3>Журнал запусков</h3><span id="runtime-run-count" class="context-muted"></span></div>

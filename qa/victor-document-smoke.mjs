@@ -7,7 +7,8 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 
-const [baseArg, phase, runArg, log, gitExe, pid, fixtureMode] = process.argv.slice(2);
+const [baseArg, phase, runArg, log, gitExe, pid, fixtureMode, reviewMode] = process.argv.slice(2);
+const reviewEnabled=reviewMode==='review';
 const base = new URL(baseArg);
 assert.equal(base.protocol, 'http:'); assert.equal(base.hostname,'127.0.0.1'); assert(base.port && base.port !== '5187');
 const runsRoot = fs.realpathSync(path.join(path.dirname(fileURLToPath(import.meta.url)),'.runs'));
@@ -20,6 +21,9 @@ const statePath=disposable(path.join(run,'state.json')), workspaceRoot=disposabl
 const docPath='docs/github-publishing-policy.md', victor='codex-cli-victor-v1', remote='git@github.com:PlatonovLex/virtual-office.git';
 const hex=id=>{ assert.match(id,/^[a-f0-9]{32}$/); return id; }, uuid=()=>randomUUID(), digest=b=>createHash('sha256').update(b).digest('hex');
 const observations=()=>fs.existsSync(log)?fs.readFileSync(log,'utf8').trim().split('\n').filter(Boolean).map(JSON.parse):[];
+const reviewLog=disposable(path.join(path.dirname(log),'fixture-log.ndjson'));
+const reviewObservations=()=>fs.existsSync(reviewLog)?fs.readFileSync(reviewLog,'utf8').trim().split('\n').filter(Boolean).map(JSON.parse):[];
+const reviewTasks=['[qa-review-changes]','[qa-review-malformed]','review-tamper','[qa-review-slow]'];
 const load=()=>JSON.parse(fs.readFileSync(statePath,'utf8')), save=s=>fs.writeFileSync(statePath,JSON.stringify(s,null,2));
 function git(dir,...args) {
   disposable(dir);
@@ -93,11 +97,56 @@ if(phase==='source') {
   }finally{db.close();}
   console.log('FIXTURE: independently committed native Git copies + offline reserved ready rows; provisioning not exercised.');
 } else {
-  const health=await get('/api/health');assert.equal(health.build,'V8.9');assert.equal(health.pid,Number(pid));
+  const health=await get('/api/health');assert.equal(health.build,'V8.19');assert.equal(health.pid,Number(pid));
   const s=load();
   if(phase==='disabled') {
     assert.equal((await get('/api/engineering/capabilities')).documentEngineering.available,false);
+    assert.equal((await get('/api/engineering/capabilities')).documentReview.available,false);
+    assert.equal((await get('/api/engineering/capabilities')).documentPublication.available,false);
+    assert.equal((await get('/api/engineering/capabilities')).documentPublication.automatic,false);
+    assert.equal((await get('/api/engineering/capabilities')).documentPrReview.available,false);
+    assert.equal((await get('/api/engineering/capabilities')).documentPrReview.automatic,false);
+    assert.equal((await get('/api/engineering/capabilities')).documentRevision.available,false);
+    assert.equal((await get('/api/engineering/capabilities')).documentRevision.automatic,false);
+    await post('/api/engineering/pr-review-automation',{enabled:true},409);
+    await post('/api/engineering/pr-review-automation',{enabled:true,prNumber:1},400);
+    await post('/api/engineering/pr-review-automation',{enabled:true},403,{Origin:'https://qa.invalid','Sec-Fetch-Site':'cross-site'});
+    await post('/api/engineering/pr-review-automation',{enabled:true},415,{'Content-Type':'text/plain'});
+    await post('/api/engineering/publication-automation',{enabled:true},409);
+    await post('/api/engineering/publication-automation',{enabled:true,remote:'invalid'},400);
+    await post('/api/engineering/publication-automation',{enabled:true},403,{Origin:'https://qa.invalid','Sec-Fetch-Site':'cross-site'});
+    await post('/api/engineering/review-automation',{enabled:true},409);
     const t=await newTask('disabled capability');assert.equal((await doc(t)).document,null);
+    const retryBody={expectedRunId:'a'.repeat(32),expectedCommit:'b'.repeat(40),prNumber:1};
+    const revisionBody={expectedCommit:'b'.repeat(40),expectedReviewId:123};
+    const authorRetry={expectedRound:5,expectedRunId:'a'.repeat(32),...revisionBody};
+    await post(document(t)+'/revision/retry-author',authorRetry,409);
+    await post(document(t)+'/revision/retry-author',{...authorRetry,expectedRound:0},400);
+    await post(document(t)+'/revision/retry-author',{...authorRetry,expectedRound:7},400);
+    await post(document(t)+'/revision/retry-author',{...authorRetry,expectedRunId:'invalid'},400);
+    await post(document(t)+'/revision/retry-author',{...authorRetry,expectedCommit:'bad'},400);
+    await post(document(t)+'/revision/retry-author',{...authorRetry,expectedReviewId:0},400);
+    await post(document(t)+'/revision/retry-author',{...authorRetry,content:'untrusted'},400);
+    await post(document(t)+'/revision/retry-author',authorRetry,403,{Origin:'https://qa.invalid','Sec-Fetch-Site':'cross-site'});
+    await post(document(t)+'/revision',revisionBody,409);
+    await post(document(t)+'/revision',{...revisionBody,model:'other'},400);
+    await post(document(t)+'/revision',{...revisionBody,expectedReviewId:0},400);
+    await post(document(t)+'/revision',{...revisionBody,expectedCommit:'invalid'},400);
+    await post(document(t)+'/revision',{...revisionBody,maxRounds:0},400);
+    await post(document(t)+'/revision',{...revisionBody,maxRounds:4},400);
+    await post(document(t)+'/revision',{...revisionBody,maxRounds:'3'},400);
+    await post(document(t)+'/revision',{...revisionBody,maxRounds:3},409);
+    await post(document(t)+'/revision',revisionBody,403,{Origin:'https://qa.invalid','Sec-Fetch-Site':'cross-site'});
+    assert.equal((await get(document(t)+'/revision')).revision,null);
+    assert.deepEqual((await get(document(t)+'/revision')).history,[]);
+    assert.equal((await get(document(t)+'/revision')).campaign,null);
+    await post(document(t)+'/pr-review/retry',retryBody,409);
+    await post(document(t)+'/pr-review/retry',{...retryBody,model:'other'},400);
+    await post(document(t)+'/pr-review/retry',{...retryBody,expectedRunId:'invalid'},400);
+    await post(document(t)+'/pr-review/retry',{...retryBody,prNumber:0},400);
+    await post(document(t)+'/pr-review/retry',retryBody,403,{Origin:'https://qa.invalid','Sec-Fetch-Site':'cross-site'});
+    assert.equal((await get(document(t)+'/publication')).publication,null);
+    assert.equal((await get(document(t)+'/pr-review')).review,null);
     await propose(t,{clientId:uuid(),expectedWorkspaceId:'a'.repeat(32)},409);
     await apply(t,{expectedWorkspaceId:'a'.repeat(32),runId:'b'.repeat(32),expectedProposalSha256:'c'.repeat(64)},409);
     assert.equal(observations().length,0);assert(!fs.existsSync(workspaceRoot));sameSource(s);
@@ -105,13 +154,14 @@ if(phase==='source') {
   }else if(phase==='tasks') {
     assert.equal((await get('/api/engineering/capabilities')).documentEngineering.available,true);
     assert.equal((await post('/api/runtime/victor-codex/bind',{agentId:'victor'})).runtimeId,victor);
+    if(reviewEnabled) assert.equal((await post('/api/runtime/claude/bind',{agentId:'steve'})).runtimeId,'claude-code-sonnet-v1');
     const c=await get('/api/agents/victor/context');await post('/api/agents/victor/context',{expectedRevision:c.revision,kind:'note',text:'VICTOR-QA-PRIVATE-829'});
     const t=await newTask('unprepared');const b={clientId:uuid(),expectedWorkspaceId:'a'.repeat(32)};
     await propose(t,b,409);await propose(t,{...b,path:docPath},400);await propose(t,{...b,clientId:'invalid'},400);
     await propose(t,{...b,expectedWorkspaceId:'A'.repeat(32)},400);await propose(t,b,403,{Origin:'https://qa.invalid','Sec-Fetch-Site':'cross-site'});
     await propose(t,b,415,{'Content-Type':'text/plain'});await apply(t,{expectedWorkspaceId:'a'.repeat(32),runId:'b'.repeat(32),expectedProposalSha256:'c'.repeat(64),content:'UNAUTHORIZED'},400);
     assert.equal((await doc(t)).document,null);await hiddenQueue(t);assert.equal(observations().length,0);
-    s.tasks=[];for(const title of ['good','stale','conflict','apply-conflict',...denied])s.tasks.push(await newTask(title));
+    s.tasks=[];for(const title of ['good','stale','conflict','apply-conflict',...denied,...(reviewEnabled?reviewTasks:[])])s.tasks.push(await newTask(title));
     const lead=await newTask('wrong author','steve');await propose(lead,b,409);assert.equal((await doc(lead)).document,null);
     if(fixtureMode==='native') {
       for(const task of s.tasks){const ready=await post(route(task)+'/workspace',{});if(ready.workspaceState!=='ready'){
@@ -153,5 +203,52 @@ if(phase==='source') {
   }else if(phase==='restart') {
     assert.equal(observations().length,s.count);assert.deepEqual((await doc(s.good.task)).document,s.good.result);assert.deepEqual(await propose(s.good.task,s.good.request),s.good.result);assert.deepEqual(await apply(s.good.task,evidence(s.good.result)),s.good.result);assert.equal(observations().length,s.count);assert.equal(digest(fs.readFileSync(target(s.good.task))),s.good.result.proposalSha256);sameSource(s);
     assert.deepEqual((await get('/api/usage?period=month')).rows.find(r=>r.agentId==='victor'),s.usage);const db=new DatabaseSync(dbPath,{readOnly:true});try{assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check,'ok');assert.equal(db.prepare('PRAGMA foreign_key_check').all().length,0);}finally{db.close();}console.log('PASS restart: proposal/apply evidence, exact bytes, replay no AI and SQLite integrity.');
+  }else if(phase==='review') {
+    assert(reviewEnabled);assert.equal((await get('/api/engineering/capabilities')).documentReview.available,true);
+    assert.equal((await get('/api/engineering/capabilities')).documentReview.automatic,false);
+    const state=async t=>(await get(document(t)+'/review')).review;
+    const cases=[{task:s.good.task,expected:'approved',digest:s.good.result.proposalSha256}];
+    for(const title of reviewTasks){const t=s.tasks.find(t=>t.title===title);Object.assign(t,await inspect(t));
+      const proposal=await propose(t,body(t));assert.equal(proposal.status,'proposal_ready');assert.equal((await apply(t,evidence(proposal))).status,'applied');
+      const expected=title.includes('changes')?'changes_requested':'blocked';cases.push({task:t,expected,digest:proposal.proposalSha256});
+      if(title==='review-tamper')fs.appendFileSync(target(t),'Tampered after apply.\n');
+    }
+    for(const {task} of cases)assert.equal(await state(task),null);
+    assert.equal(reviewObservations().length,0,'no model before owner opt-in');
+    await post('/api/engineering/review-automation',{enabled:true,agent:'sam'},400);
+    await post('/api/engineering/review-automation',{enabled:true},403,{Origin:'https://qa.invalid','Sec-Fetch-Site':'cross-site'});
+    assert.equal((await post('/api/engineering/review-automation',{enabled:true})).automatic,true);
+    const started=Date.now();let results, changedDuringReview=false;
+    do{
+      await new Promise(r=>setTimeout(r,500));
+      results=await Promise.all(cases.map(c=>state(c.task)));
+      if(!changedDuringReview&&reviewObservations().some(r=>r.reviewFixture==='[qa-review-slow]')){
+        assert.equal(results[4].status,'running');fs.appendFileSync(target(cases[4].task),'Modified during active model review.\n');changedDuringReview=true;
+      }
+    }while(results.some(r=>!r||r.status==='running')&&Date.now()-started<85000);
+    assert(changedDuringReview,'must exercise post-review byte verification');
+    assert.deepEqual(results.map(r=>r?.status),cases.map(c=>c.expected));
+    for(const [i,c] of cases.entries()) {
+      const r=results[i];assert.equal(r.taskId,c.task.id);assert.equal(r.documentSha256,c.digest);sameTask(await inspect(c.task),'review');
+      if(c.task.title!=='review-tamper'&&c.task.title!=='[qa-review-slow]')assert.equal(digest(fs.readFileSync(target(c.task))),c.digest);
+      assert.equal(git(ws(c.task),'status','--porcelain=v1'),'?? '+docPath);
+    }
+    assert.equal(results[0].decision,'approve');assert.equal(results[1].decision,'changes_requested');assert(results[1].findings.length>0);
+    assert.equal(results[3].runId,null,'tampered file must consume no model call');
+    assert(results[4].runId,'in-flight tamper consumes one already accepted model run');assert.equal(results[4].decision,null);
+    const logs=reviewObservations();assert.equal(logs.length,4);assert(logs.every(r=>r.engineeringReview&&r.reviewShaValid&&r.reviewExactTail&&r.reviewDocLength>4000));
+    const runs=(await get('/api/runtime')).runs.filter(r=>r.agentId==='steve');assert.equal(runs.length,4);assert(runs.every(r=>r.sessionRef===null));
+    assert.equal(runs.filter(r=>r.status==='succeeded').length,2);
+    assert.equal((await post('/api/engineering/review-automation',{enabled:true})).automatic,true);
+    await new Promise(r=>setTimeout(r,3500));assert.equal(reviewObservations().length,4);
+    sameSource(s);s.reviewCases=cases;s.reviewResults=results;save(s);
+    console.log('PASS auto hand-off consent, real verified file, independent verdict, changes requested, malformed result, tamper before and during review blocked, no retry or Git mutation.');
+  }else if(phase==='review-restart') {
+    assert.equal((await get('/api/engineering/capabilities')).documentReview.automatic,true);
+    for(const [i,c] of s.reviewCases.entries()) assert.deepEqual((await get(document(c.task)+'/review')).review,s.reviewResults[i]);
+    await new Promise(r=>setTimeout(r,3500));assert.equal(reviewObservations().length,4);
+    assert.equal((await post('/api/engineering/review-automation',{enabled:false})).automatic,false);sameSource(s);
+    const db=new DatabaseSync(dbPath,{readOnly:true});try{assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check,'ok');assert.equal(db.prepare('PRAGMA foreign_key_check').all().length,0);}finally{db.close();}
+    console.log('PASS automatic review restart, durable consent/verdicts, no new provider invocation, explicit disable and SQLite integrity.');
   }else throw new Error('Unknown phase '+phase);
 }

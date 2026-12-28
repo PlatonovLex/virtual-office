@@ -2,7 +2,7 @@ namespace VirtualOffice.Api;
 
 public sealed record AgentView(
     string Id, string Name, string Role, string Status, string Provider,
-    string[] Skills, string? CurrentTaskId, string RuntimeId, string ContextId, string Instructions);
+    string[] Skills, string? CurrentTaskId, string RuntimeId, string ContextId, string Instructions, string? StatusReason = null);
 
 public sealed record TaskView(string Id, string Title, string Description, string Status,
     string AssigneeId, string Priority, string CreatedAt, string UpdatedAt,
@@ -57,9 +57,37 @@ public sealed record EngineeringTaskView(string TaskId, string ProjectId, string
 public sealed record EngineeringWorkspaceReservation(EngineeringTaskView Task, bool Created);
 public sealed record EngineeringDocumentView(string TaskId, string ClientId, string WorkspaceId,
     string RunId, string Status, string Path, string? ProposalContent, string? ProposalSha256,
-    string? Error, string CreatedAt, string UpdatedAt, string? AppliedAt);
+    string? Error, string CreatedAt, string UpdatedAt, string? AppliedAt,
+    string AuthorId = "victor", string ReviewerId = "steve");
 internal sealed record EngineeringDocumentStart(EngineeringDocumentView View, ClaimedRun? Claim);
 internal sealed record EngineeringDocumentApply(EngineeringDocumentView View, bool Reserved, string? Content);
+public sealed record EngineeringDocumentReviewView(string TaskId, string WorkspaceId, string DocumentRunId,
+    string DocumentSha256, string? RunId, string Status, string? Decision, string? Summary, string[] Findings,
+    string? Error, string CreatedAt, string UpdatedAt);
+internal sealed record EngineeringDocumentReviewStart(EngineeringDocumentReviewView View, ClaimedRun? Claim);
+public sealed record EngineeringDocumentPublicationView(string TaskId, string WorkspaceId, string DocumentRunId,
+    string DocumentSha256, string Status, string? CommitSha, int? PrNumber, string? PrUrl, string? Error,
+    string CreatedAt, string UpdatedAt, string? CommittedAt = null, string? PushedAt = null);
+internal sealed record EngineeringPublicationStart(EngineeringDocumentPublicationView View, bool Reserved);
+// The internal Claude verdict is distinct from an official GitHub approval. Remote
+// evidence is present only after a confirmed COMMENT review on the exact PR revision.
+public sealed record EngineeringPrReviewView(string TaskId, string WorkspaceId, string DocumentRunId,
+    string DocumentSha256, string CommitSha, int PrNumber, string PrUrl,
+    string Status, string? RunId, string? Decision, string? Summary, string[] Findings,
+    string? Error, long? ReviewId, string? ReviewUrl, string CreatedAt, string UpdatedAt,
+    bool RetryAvailable = false, string? PreviousRunId = null, int RetryCount = 0,
+    string AuthorId = "victor", string ReviewerId = "steve");
+public sealed record EngineeringRevisionView(string TaskId, string WorkspaceId, int PrNumber, string PrUrl,
+    string PreviousCommit, long PreviousReviewId, string PreviousReviewRunId, string PreviousDocumentSha256,
+    string Status, string? VictorRunId, string? Content, string? DocumentSha256, string? CommitSha, string? SteveRunId,
+    string? Decision, string? Summary, string[] Findings, long? ReviewId, string? ReviewUrl, string? Error,
+    string CreatedAt, string UpdatedAt, int RoundNumber = 1, string? CampaignId = null, int? CampaignLastRound = null,
+    bool AuthorRetryAvailable = false, string? PreviousVictorRunId = null, string? PreviousVictorError = null,
+    string AuthorId = "victor", string ReviewerId = "steve");
+public sealed record EngineeringRevisionCampaignView(string Id, string TaskId, int FirstRound, int LastRound, string Status, string? Error);
+public sealed record EngineeringRevisionSnapshotView(EngineeringRevisionView? Revision, EngineeringRevisionView[] History,
+    EngineeringRevisionCampaignView? Campaign);
+internal sealed record EngineeringRevisionStart(EngineeringRevisionView View, ClaimedRun? Claim);
 public sealed record ChangeTaskStatusRequest(string? Status);
 public sealed record CreateMessageRequest(string? FromAgentId, string? ToAgentId, string? Text, string? TaskId);
 

@@ -1,4 +1,4 @@
-// Isolated V8.9: product revision, V11-V15 migration and PM recovery, no actual providers.
+// Isolated V8.19: product revision, V11-V22 migration and PM recovery, no actual providers.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -49,7 +49,7 @@ const snapInitial=(db,id)=>json({
   runs:db.prepare('SELECT r.* FROM agent_runs r JOIN (SELECT run_id FROM team_workflow_steps WHERE workflow_id=? UNION SELECT run_id FROM product_workflow_steps WHERE workflow_id=?) s ON s.run_id=r.id ORDER BY r.id').all(id,id)
 });
 function dbCheck(db) {
-  assert.equal(db.prepare("SELECT value FROM settings WHERE key='schema_version'").get().value,'15');
+  assert.equal(db.prepare("SELECT value FROM settings WHERE key='schema_version'").get().value,'24');
   assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check,'ok');
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);
 }
@@ -216,7 +216,7 @@ if(phase==='downgrade') {
     db.prepare("UPDATE tasks SET assignee_id='kitty' WHERE id=? AND assignee_id='steve'").run(e.taskId);
     db.prepare("DELETE FROM messages WHERE task_id=? AND from_agent_id='kitty' AND to_agent_id='steve'").run(e.taskId);
     db.prepare("DELETE FROM events WHERE task_id=? AND from_agent_id='kitty' AND to_agent_id='steve'").run(e.taskId);
-    db.exec("DROP TABLE engineering_document_runs; DROP TABLE agent_run_product_outputs; DROP TABLE agent_run_failure_kinds; DROP TABLE product_revision_tasks; DROP TABLE product_revision_steps; DROP TABLE product_revision_rounds; UPDATE settings SET value='11' WHERE key='schema_version'; COMMIT;");
+    db.exec("DROP TABLE engineering_revision_author_retries; DROP TABLE engineering_document_revisions; DROP TABLE engineering_revision_campaigns; DROP TABLE engineering_pr_review_retries; DROP TABLE engineering_pr_reviews; DROP TABLE engineering_document_publications; DROP TABLE engineering_document_reviews; DROP TABLE engineering_document_runs; DROP TABLE agent_run_product_outputs; DROP TABLE agent_run_failure_kinds; DROP TABLE product_revision_tasks; DROP TABLE product_revision_steps; DROP TABLE product_revision_rounds; UPDATE settings SET value='11' WHERE key='schema_version'; COMMIT;");
     assert.deepEqual(snapInitial(db,e.id),e.initial);
     assert.equal(db.prepare('SELECT assignee_id FROM tasks WHERE id=?').get(e.taskId).assignee_id,'kitty');
     assert.equal(handoffs(db,e.taskId).length,0);
@@ -229,7 +229,7 @@ if(phase==='downgrade') {
     dbCheck(db);
     assert.deepEqual(snapBlocked(db,e,blocked.result),blocked.snapshot);
     assert.equal(db.prepare('SELECT COUNT(*) AS n FROM agent_run_failure_kinds').get().n,0);
-    db.exec("DROP TABLE engineering_document_runs; DROP TABLE agent_run_product_outputs; DROP TABLE agent_run_failure_kinds; UPDATE settings SET value='12' WHERE key='schema_version'");
+    db.exec("DROP TABLE engineering_revision_author_retries; DROP TABLE engineering_document_revisions; DROP TABLE engineering_revision_campaigns; DROP TABLE engineering_pr_review_retries; DROP TABLE engineering_pr_reviews; DROP TABLE engineering_document_publications; DROP TABLE engineering_document_reviews; DROP TABLE engineering_document_runs; DROP TABLE agent_run_product_outputs; DROP TABLE agent_run_failure_kinds; UPDATE settings SET value='12' WHERE key='schema_version'");
     assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check,'ok');
     assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);
   } finally {db.close();}
@@ -242,7 +242,7 @@ if(phase==='downgrade') {
     dbCheck(db);
     assert.deepEqual(snapBlocked(db,w.e,w.review),w.snapshot);
     assert.deepEqual(json(db.prepare('SELECT * FROM agent_runs WHERE id=?').get(w.review.pmRunId)),w.pmRun);
-    db.exec("DROP TABLE engineering_document_runs; DROP TABLE agent_run_product_outputs; UPDATE settings SET value='13' WHERE key='schema_version'");
+    db.exec("DROP TABLE engineering_revision_author_retries; DROP TABLE engineering_document_revisions; DROP TABLE engineering_revision_campaigns; DROP TABLE engineering_pr_review_retries; DROP TABLE engineering_pr_reviews; DROP TABLE engineering_document_publications; DROP TABLE engineering_document_reviews; DROP TABLE engineering_document_runs; DROP TABLE agent_run_product_outputs; UPDATE settings SET value='13' WHERE key='schema_version'");
     assert.deepEqual(snapBlocked(db,w.e,w.review),w.snapshot);
     assert.deepEqual(json(db.prepare('SELECT * FROM agent_runs WHERE id=?').get(w.review.pmRunId)),w.pmRun);
     assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check,'ok');
@@ -250,7 +250,7 @@ if(phase==='downgrade') {
   } finally {db.close();}
   console.log('PASS prepared V13 legacy clipped Sam response; old rows and run preserved.');
 } else {
-const health=await get('/api/health'); assert.equal(health.build,'V8.9'); assert.equal(health.pid,Number(pid));
+const health=await get('/api/health'); assert.equal(health.build,'V8.19'); assert.equal(health.pid,Number(pid));
 assert.equal(availability(await runtime(),'codex-cli-victor-v1'),false,'Victor remains explicitly unavailable in the four-role fixture');
 if (phase==='seed') {
   const r=await runtime(); assert.equal(availability(r,kittyRuntime),true); assert.equal(availability(r,samRuntime),true);

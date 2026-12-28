@@ -4,6 +4,9 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <RootNamespace>VirtualOffice.Api</RootNamespace>
+    <!-- Runtime SQLite, provider homes and isolated Git task worktrees live under
+         data/. Never compile or package their files via recursive SDK defaults. -->
+    <DefaultItemExcludes>$(DefaultItemExcludes);data/**</DefaultItemExcludes>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.16" />

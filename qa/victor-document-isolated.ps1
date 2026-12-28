@@ -1,6 +1,7 @@
 param(
     [ValidateRange(1024,65535)][int]$Port = 15239,
-    [switch]$SeedPreparedFixtures
+    [switch]$SeedPreparedFixtures,
+    [switch]$Review
 )
 # V8.9 isolated API acceptance. Default mode exercises native provisioning, then document
 # proposal/apply. Explicit fixture mode tests document integration with independent synthetic
@@ -42,7 +43,7 @@ function Start-Office([string]$phase) {
     do {
         $script:server.Refresh()
         if ($script:server.HasExited) { throw "QA API exited: see $run" }
-        try { $health = Invoke-RestMethod "$base/api/health" -TimeoutSec 1; if ($health.status -eq 'ok' -and $health.pid -eq $script:server.Id -and $health.build -eq 'V8.9') { return } } catch {}
+        try { $health = Invoke-RestMethod "$base/api/health" -TimeoutSec 1; if ($health.status -eq 'ok' -and $health.pid -eq $script:server.Id -and $health.build -eq 'V8.19') { return } } catch {}
         Start-Sleep -Milliseconds 100
     } while ((Get-Date) -lt $deadline)
     throw 'QA API identity/version not verified.'
@@ -58,7 +59,8 @@ function Invoke-Phase([string]$phase, [switch]$Offline) {
     if (-not $Offline) { $pidArgument = [string]$script:server.Id }
     elseif ($null -ne $script:server) { throw 'Offline fixture operation requires isolated API stopped.' }
     $seedMode = if ($SeedPreparedFixtures) { 'seeded' } else { 'native' }
-    & $node (Join-Path $PSScriptRoot 'victor-document-smoke.mjs') $base $phase $run $codexLog $git $pidArgument $seedMode
+    $reviewMode = if ($Review) { 'review' } else { 'no-review' }
+    & $node (Join-Path $PSScriptRoot 'victor-document-smoke.mjs') $base $phase $run $codexLog $git $pidArgument $seedMode $reviewMode
     if ($LASTEXITCODE -ne 0) { throw "Victor document QA $phase failed or blocked: $run" }
 }
 try {
@@ -81,6 +83,13 @@ try {
     Set-TestEnv 'VirtualOffice__VictorCodex__WorkingDirectory' $cwd
     Set-TestEnv 'VirtualOffice__VictorCodex__Home' $homeDir
     [IO.File]::WriteAllText((Join-Path $homeDir 'auth.json'),'{}')
+    if ($Review) {
+        $steveCwd = (New-Item -ItemType Directory -Path (Join-Path $run 'steve-cwd')).FullName
+        Set-TestEnv 'VirtualOffice__Claude__Enabled' 'true'
+        Set-TestEnv 'VirtualOffice__Claude__Executable' $fake[0].FullName
+        Set-TestEnv 'VirtualOffice__Claude__WorkingDirectory' $steveCwd
+        Set-TestEnv 'VirtualOffice__Engineering__AllowDocumentReview' 'true'
+    }
     Set-TestEnv 'VirtualOffice__Engineering__Enabled' 'true'
     Set-TestEnv 'VirtualOffice__Engineering__AllowWorkspaceCreation' 'true'
     Set-TestEnv 'VirtualOffice__Engineering__AllowDocumentEngineering' 'false'
@@ -104,6 +113,10 @@ try {
     if ($SeedPreparedFixtures) { Invoke-Phase 'seed-ready' -Offline }
     Start-Office 'propose-apply'; Invoke-Phase 'propose-apply'; Stop-Office
     Start-Office 'restart'; Invoke-Phase 'restart'; Stop-Office
+    if ($Review) {
+        Start-Office 'review'; Invoke-Phase 'review'; Stop-Office
+        Start-Office 'review-restart'; Invoke-Phase 'review-restart'; Stop-Office
+    }
     if ($SeedPreparedFixtures) { Write-Warning 'PASS V8.9 document API with offline seeded independent native Git repositories; native workspace clone provisioning NOT tested.' }
     else { Write-Output 'PASS V8.9 native provisioning, document proposal/explicit apply, restart, rejection and accounting.' }
 } finally {

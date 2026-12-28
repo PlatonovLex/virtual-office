@@ -66,5 +66,42 @@ internal static class CodexCliContract
         Check(ParseDocument(start + Item("agent_message", "{}") + Item("agent_message", documentJson) + reportedEnd).Outcome == "failed" &&
             ParseDocument(start + Item("command_execution", "fixture") + Item("agent_message", documentJson) + reportedEnd).Outcome == "failed" &&
             ParseDocument(start + Item("agent_message", documentJson)).Outcome == "failed", "engineering transport rejects duplicate final answers, tools and incomplete turns");
+
+        var revisionMethod = typeof(CodexCliRuntimeAdapter).GetMethod("ParseEngineeringRevision", BindingFlags.Static | BindingFlags.NonPublic)!;
+        AgentExecutionResult ParseRevision(string input, string? prior = null) =>
+            (AgentExecutionResult)revisionMethod.Invoke(null, [input, "", 0, prior])!;
+        var revisionJson = Line(new { path = "docs/github-publishing-policy.md", content = new string('a', 19_999) + "\n" });
+        var revisionStream = start + Item("agent_message", revisionJson) + reportedEnd;
+        Check(ParseRevision(revisionStream, id) is { Outcome: "succeeded", Output: var revisionOutput } && revisionOutput == revisionJson &&
+              ParseDocument(revisionStream, id).Outcome == "failed", "revision-only expanded transport preserves full 20000-character document without raising initial JSON cap");
+        Check(ParseRevision(start + Item("agent_message", new string('X', 40_000)) + reportedEnd, id).Output.Length == 40_000 &&
+              ParseRevision(start + Item("agent_message", new string('X', 40_001)) + reportedEnd, id) is { Outcome: "failed", Usage.TotalTokens: 16, Output: var revisionFailure } &&
+              revisionFailure.Contains("40000") && revisionFailure.Length < 500,
+              "exact revision-only 40000 JSON limit, larger output diagnosed without payload exposure");
+        Check(ParseRevision(revisionStream, wrong).Outcome == "failed" &&
+              ParseRevision(start + Item("agent_message", revisionJson + id) + reportedEnd, id).Outcome == "failed" &&
+              ParseRevision(start + Item("command_execution", "fixture") + Item("agent_message", revisionJson) + reportedEnd, id).Outcome == "failed" &&
+              ParseRevision(start + Item("agent_message", "{}") + Item("agent_message", revisionJson) + reportedEnd, id).Outcome == "failed",
+              "larger revision transport preserves session/tool/duplicate guards");
+
+        // Exercise the actual store's decoder, not just the native JSONL transport.
+        // The historical failure was here, with valid 10806-char decoded Markdown.
+        var proposalParser = typeof(OfficeStore).GetMethod("TryParseEngineeringDocumentProposal", BindingFlags.Static | BindingFlags.NonPublic)!;
+        var run = new RuntimeRunView("run", "work", "task", "victor", "codex-cli-victor-v1", 1, 1, "running", "", null, null, null, id);
+        (bool Accepted, bool TooLarge) Decode(string content, bool revision)
+        {
+            var json = JsonSerializer.Serialize(new { path = "docs/github-publishing-policy.md", content },
+                new JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
+            object?[] args = [json, run, id, null, revision, false];
+            return ((bool)proposalParser.Invoke(null, args)!, (bool)args[5]!);
+        }
+        Check(Decode(new string('я', 10806), true) == (true, false) &&
+            Decode(new string('я', 10806), false) == (false, true) &&
+            Decode(new string('я', 20_000), true) == (true, false) &&
+            Decode(new string('я', 20_001), true) == (false, true),
+            "actual store parser accepts historical 10806-char and maximum 20000-char revisions, preserves initial bound, diagnoses overflow");
+        Check(Decode(new string('x', 12000) + id, true) == (false, false) &&
+            Decode(new string('x', 12000) + "github_pat_fixture", true) == (false, false),
+            "expanded revision decoder still rejects native session IDs and obvious credentials");
     }
 }

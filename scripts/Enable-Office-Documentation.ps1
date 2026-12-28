@@ -54,7 +54,7 @@ Write-Host 'Verified current GitHub baseline and enabled isolated workspaces plu
 & (Join-Path $PSScriptRoot 'Restart-Office.ps1') -UsePrepared
 $health = Invoke-RestMethod "$base/api/health" -TimeoutSec 5
 $cap = Invoke-RestMethod "$base/api/engineering/capabilities" -TimeoutSec 5
-if ($health.build -ne 'V8.9' -or $cap.workspaceCreationEnabled -ne $true -or $cap.documentEngineering.available -ne $true) {
-    throw 'Managed V8.9 did not confirm document capability. Do not dispatch a task.'
+if ($health.build -ne 'V8.16' -or $cap.workspaceCreationEnabled -ne $true -or $cap.documentEngineering.available -ne $true) {
+    throw 'Managed V8.16 did not confirm document capability. Do not dispatch a task.'
 }
-Write-Host 'READY: V8.9 document engineering is enabled. No AI request, workspace creation, file write, commit or push performed by this setup step.'
+Write-Host 'READY: V8.16 document engineering is enabled. No AI request, workspace creation, file write, commit or push performed by this setup step.'

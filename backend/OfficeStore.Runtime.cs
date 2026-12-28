@@ -94,6 +94,11 @@ public sealed partial class OfficeStore
                     AND NOT EXISTS(SELECT 1 FROM product_workflow_steps s WHERE s.work_item_id=w.id)
                     AND NOT EXISTS(SELECT 1 FROM product_revision_steps s WHERE s.work_item_id=w.id)
                     AND NOT EXISTS(SELECT 1 FROM engineering_document_runs d WHERE d.work_item_id=w.id)
+                    AND NOT EXISTS(SELECT 1 FROM engineering_document_reviews d WHERE d.work_item_id=w.id)
+                    AND NOT EXISTS(SELECT 1 FROM engineering_pr_reviews d WHERE d.work_item_id=w.id)
+                    AND NOT EXISTS(SELECT 1 FROM engineering_pr_review_retries d WHERE d.prior_work_item_id=w.id)
+                    AND NOT EXISTS(SELECT 1 FROM engineering_document_revisions d WHERE d.victor_work_item_id=w.id OR d.steve_work_item_id=w.id)
+                    AND NOT EXISTS(SELECT 1 FROM engineering_revision_author_retries a WHERE a.previous_victor_work_item_id=w.id)
                     AND NOT EXISTS(SELECT 1 FROM engineering_tasks e WHERE e.task_id=t.id)
                     ORDER BY w.rowid LIMIT 1
                     """, ("$runtime", RuntimeBindings.Demo)) as string;
@@ -192,7 +197,7 @@ public sealed partial class OfficeStore
             }
 
             var outcome = ExecutionOutcomes.Contains(result.Outcome) ? result.Outcome : "failed";
-            if (outcome == "budget" && run.RuntimeId is not (RuntimeBindings.Claude or RuntimeBindings.SamClaude)) outcome = "failed";
+            if (outcome == "budget" && run.RuntimeId is not (RuntimeBindings.Claude or RuntimeBindings.SamClaude or RuntimeBindings.FoxyClaude)) outcome = "failed";
             var output = result.Output?.Trim() ?? "";
             var sessionRef = string.IsNullOrWhiteSpace(result.SessionRef) ? run.SessionRef : result.SessionRef.Trim();
             var recipient = result.MessageToAgentId;
@@ -201,7 +206,20 @@ public sealed partial class OfficeStore
             var productPlanning = IsClaimedProductPlanning(connection, tx, run);
             var engineeringRow = FindEngineeringDocument(connection, tx, run.TaskId);
             var engineeringDocument = engineeringRow is not null && engineeringRow.WorkItemId == item.Id;
+            var codeRow = FindEngineeringCode(connection, tx, run.TaskId);
+            var engineeringCode = codeRow is not null && codeRow.WorkItemId == item.Id;
+            EngineeringCodeChange[]? codeChanges = null;
+            var engineeringReview = FindEngineeringReviewByWork(connection, tx, item.Id);
+            var correction = FindEngineeringRevisionByWork(connection, tx, item.Id);
+            var correctionAuthor = correction is not null && correction.VictorWorkItemId == item.Id;
             EngineeringDocumentProposal? engineeringProposal = null;
+            EngineeringReviewVerdict? engineeringVerdict = null;
+            var revisionDocumentTooLarge = false;
+            // Only recognize our own bounded diagnostic or a successful result whose measured
+            // JSON length is excessive. Do not expose arbitrary provider response/error text.
+            var revisionOutputTooLarge = correctionAuthor &&
+                (outcome == "succeeded" && output.Length > CodexCliRuntimeAdapter.RevisionResponseLimit ||
+                 outcome == "failed" && output == CodexCliRuntimeAdapter.RevisionOutputTooLargeError);
             var originalOutput = output;
             if (live)
             {
@@ -211,8 +229,8 @@ public sealed partial class OfficeStore
                 if (proposal is not null) proposal = proposal with { Question = RedactSession(proposal.Question, run.SessionRef, sessionRef) };
             }
             // Validate normalized text-only output before touching either the context or the queue.
-            if (outcome == "succeeded" && (output.Length < 1 || output.Length > (engineeringDocument ? EngineeringDocumentMaxOutputChars : productPlanning ? ProductPlanningMaxOutputChars : 4000) ||
-                ((productPlanning || engineeringDocument) && proposal is not null) || sessionRef?.Length > 500 ||
+            if (outcome == "succeeded" && (output.Length < 1 || output.Length > (correctionAuthor ? CodexCliRuntimeAdapter.RevisionResponseLimit : engineeringCode ? EngineeringCodeGateway.MaxProposalChars : engineeringDocument ? EngineeringDocumentMaxOutputChars : productPlanning ? ProductPlanningMaxOutputChars : 4000) ||
+                ((productPlanning || engineeringDocument || engineeringCode || engineeringReview is not null || correction is not null) && proposal is not null) || sessionRef?.Length > 500 ||
                 (live && (!Guid.TryParse(sessionRef, out _) || (run.SessionRef is not null && !string.Equals(run.SessionRef, sessionRef, StringComparison.OrdinalIgnoreCase)) ||
                     recipient is not null || message is not null)) ||
                 (recipient is null) != string.IsNullOrWhiteSpace(message) || message?.Length > 4000 ||
@@ -222,16 +240,64 @@ public sealed partial class OfficeStore
                 outcome = "failed";
                 output = "Адаптер вернул недопустимый текстовый результат.";
             }
+            if (engineeringCode && outcome == "succeeded" &&
+                (!CodeProposalAuthorized(connection, tx, run, codeRow!) || originalOutput != output ||
+                 !TryParseCodeProposal(output, run, sessionRef, codeRow!, out codeChanges)))
+            {
+                outcome = "failed";
+                output = "Предложение исходников не соответствует разрешённому набору файлов.";
+            }
             if (engineeringDocument && outcome == "succeeded" &&
                 (!EngineeringDocumentProposalAuthorized(connection, tx, run, engineeringRow!) || originalOutput != output ||
-                 !TryParseEngineeringDocumentProposal(output, run, sessionRef, out engineeringProposal)))
+                 !TryParseEngineeringDocumentProposal(output, run, sessionRef, out engineeringProposal, revision: false, out _)))
             {
                 outcome = "failed";
                 output = "Инженерное предложение не соответствует разрешённому формату или рабочее место изменилось.";
             }
+            if (engineeringReview is not null && outcome == "succeeded" &&
+                (!EngineeringReviewAuthorized(connection, tx, run, engineeringReview) || originalOutput != output ||
+                 !TryParseEngineeringReviewVerdict(output, run, sessionRef, out engineeringVerdict)))
+            {
+                outcome = "failed";
+                output = "Результат инженерного ревью не соответствует разрешённому формату или исходный документ изменился.";
+            }
+            if (correction is not null && outcome == "succeeded" &&
+                (!RevisionRunAuthorized(connection, tx, run, correction, correctionAuthor) || originalOutput != output ||
+                    (correctionAuthor
+                        ? !TryParseEngineeringDocumentProposal(output, run, sessionRef, out engineeringProposal, revision: true, out revisionDocumentTooLarge) ||
+                            engineeringProposal!.Sha256 == correction.View.PreviousDocumentSha256
+                        : !TryParseEngineeringReviewVerdict(output, run, sessionRef, out engineeringVerdict))))
+            {
+                outcome = "failed";
+                output = "Результат исправления или повторного ревью не прошёл проверку.";
+            }
             if (outcome != "succeeded")
             {
+                if (engineeringCode) output = outcome switch
+                {
+                    "quota" => "Предложение исходников остановлено: лимит провайдера. Автоматический повтор запрещён.",
+                    "budget" => "Предложение исходников остановлено: лимит бюджета. Автоматический повтор запрещён.",
+                    "timeout" => "Предложение исходников не получено до истечения времени. Автоматический повтор запрещён.",
+                    "unavailable" => "Провайдер разработчика недоступен. Автоматический повтор запрещён.",
+                    _ => "Предложение исходников не подтверждено. Автоматический повтор запрещён."
+                };
+                if (correctionAuthor) output = revisionOutputTooLarge ? CodexCliRuntimeAdapter.RevisionOutputTooLargeError :
+                    revisionDocumentTooLarge ? RevisionDocumentTooLargeError : outcome switch
+                    {
+                        "quota" => $"Исправление документа остановлено: адаптер {(run.RuntimeId == RuntimeBindings.FoxyClaude ? "Claude Code" : "Codex")} вернул ограничение квоты. Автоматического повтора нет.",
+                        "timeout" => "Исправление документа не подтверждено за отведённое время. Автоматического повтора нет.",
+                        "unavailable" => "Исправление документа недоступно: закреплённый адаптер не готов. Автоматического повтора нет.",
+                        _ => "Исправление документа не подтверждено. Автоматического повтора нет."
+                    };
                 if (engineeringDocument) output = "Инженерное предложение не подтверждено. Автоматического повтора нет.";
+                if (engineeringReview is not null || (correction is not null && !correctionAuthor)) output = outcome switch
+                {
+                    "budget" => "Инженерное ревью остановлено по локальному бюджету запуска Claude Code. Автоматического повтора нет.",
+                    "quota" => $"Инженерное ревью остановлено: адаптер {(run.RuntimeId == RuntimeBindings.VictorCodex ? "Codex" : "Claude Code")} вернул ограничение квоты. Автоматического повтора нет.",
+                    "timeout" => "Инженерное ревью не подтверждено за отведённое время. Автоматического повтора нет.",
+                    "unavailable" => "Инженерное ревью недоступно: закреплённый адаптер не готов. Автоматического повтора нет.",
+                    _ => "Инженерное ревью не подтверждено. Автоматического повтора нет."
+                };
                 var error = output.Length == 0 ? "Адаптер завершился без результата." : Bound(output, 4000);
                 var failed = FinishRun(connection, tx, run, outcome, error, null, run.SessionRef);
                 _ = UpdateWorkItem(connection, tx, item, "blocked", item.Fence, null, error,
@@ -245,8 +311,10 @@ public sealed partial class OfficeStore
             if (productPlanning) output = ClipProductCheckpoint(output);
             if (engineeringProposal is not null)
                 output = $"Предложен файл {EngineeringDocumentPath}, SHA-256 {engineeringProposal.Sha256}. Файл ещё не записан; требуется подтверждение.";
+            if (codeChanges is not null)
+                output = $"Предложены изменения исходников ({codeChanges.Length} файлов), SHA-256 {CodeHash(codeRow!.View.Baselines, codeChanges)}. Файлы ещё не записаны; требуется подтверждение.";
             var ownerChat = IsOwnerChatWork(connection, tx, item.Id);
-            AppendContextEntry(connection, tx, run.AgentId, "checkpoint", output, ownerChat ? null : task.Id, origin, null);
+            AppendContextEntry(connection, tx, run.AgentId, "checkpoint", output, ownerChat ? null : correction?.View.TaskId ?? engineeringReview?.View.TaskId ?? task.Id, origin, null);
             if (sessionRef is not null)
                 Execute(connection, tx, """
                     INSERT INTO agent_runtime_sessions(agent_id,runtime_id,session_ref,updated_at)
@@ -258,8 +326,17 @@ public sealed partial class OfficeStore
                     run.AgentId == "victor" && recipient == "foxy" ? "review.requested" : "message.sent", origin);
             var succeeded = FinishRun(connection, tx, run, "succeeded", null, output, sessionRef);
             if (fullProductOutput is not null) SaveProductOutput(connection, tx, succeeded.Id, fullProductOutput, "terminal");
-            if (engineeringProposal is not null) SaveEngineeringDocumentProposal(connection, tx, succeeded, engineeringProposal);
-            if (!engineeringDocument && !IsTeamWorkItem(connection, tx, item.Id))
+            if (codeChanges is not null) SaveEngineeringCodeProposal(connection, tx, succeeded, codeRow!, codeChanges);
+            if (engineeringProposal is not null)
+            {
+                if (correction is not null) SaveEngineeringRevisionProposal(connection, tx, succeeded, correction, engineeringProposal);
+                else SaveEngineeringDocumentProposal(connection, tx, succeeded, engineeringProposal);
+            }
+            if (engineeringReview is not null && engineeringVerdict is not null)
+                SaveEngineeringReviewVerdict(connection, tx, succeeded, engineeringReview, engineeringVerdict, output);
+            if (correction is not null && engineeringVerdict is not null)
+                SaveEngineeringRevisionVerdict(connection, tx, succeeded, correction, engineeringVerdict);
+            if (!engineeringDocument && !engineeringCode && engineeringReview is null && correction is null && !IsTeamWorkItem(connection, tx, item.Id))
                 ProcessConsultationResult(connection, tx, succeeded, proposal, output);
             if (ownerChat)
                 Event(connection, tx, "chat.answered", run.AgentId, null, task.Id, "Сотрудник ответил владельцу.", origin);

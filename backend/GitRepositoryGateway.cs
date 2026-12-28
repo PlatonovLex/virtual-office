@@ -208,8 +208,12 @@ public sealed partial class GitRepositoryGateway(IConfiguration configuration)
     private Task<CommandResult> RunAsync(string executable, string? repository, int outputLimit, CancellationToken token, params string[] command)
         => RunCoreAsync(executable, repository, outputLimit, token, false, command);
 
-    private async Task<CommandResult> RunCoreAsync(string executable, string? repository, int outputLimit, CancellationToken token,
+    private Task<CommandResult> RunCoreAsync(string executable, string? repository, int outputLimit, CancellationToken token,
         bool allowLocalFile, params string[] command)
+        => RunCoreAsync(executable, repository, outputLimit, token, allowLocalFile, null, null, command);
+
+    private async Task<CommandResult> RunCoreAsync(string executable, string? repository, int outputLimit, CancellationToken token,
+        bool allowLocalFile, string? publicationSshCommand, byte[]? input, string[] command, byte[]? expectedOutput = null)
     {
         var executableDirectory = Path.GetDirectoryName(executable)!;
         var start = new ProcessStartInfo(executable)
@@ -218,7 +222,7 @@ public sealed partial class GitRepositoryGateway(IConfiguration configuration)
             // at the validated workspace by a fixed -C argument, never by shell interpolation.
             WorkingDirectory = executableDirectory, UseShellExecute = false, CreateNoWindow = true,
             RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
-            StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
+            StandardInputEncoding = new UTF8Encoding(false), StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
         };
         foreach (var key in start.Environment.Keys.ToArray())
             if (key.StartsWith("GIT_", StringComparison.OrdinalIgnoreCase) || key.StartsWith("GCM_", StringComparison.OrdinalIgnoreCase))
@@ -233,9 +237,17 @@ public sealed partial class GitRepositoryGateway(IConfiguration configuration)
         start.Environment["GIT_TERMINAL_PROMPT"] = "0";
         start.Environment["GCM_INTERACTIVE"] = "Never";
         start.Environment["GIT_NO_LAZY_FETCH"] = "1";
-        // The sole exception is the fixed local clone in EngineeringWorkspaceProvisioner.
-        // Even then, only the file protocol is enabled; no remote network transport.
-        start.Environment["GIT_ALLOW_PROTOCOL"] = allowLocalFile ? "file" : "";
+        // Only the fixed local clone and the separately authorized document publication
+        // gateway ever enable transport. No model/HTTP argument can choose a protocol.
+        if (allowLocalFile && publicationSshCommand is not null) throw new InvalidOperationException("Conflicting Git protocols.");
+        start.Environment["GIT_ALLOW_PROTOCOL"] = publicationSshCommand is not null ? "ssh" : allowLocalFile ? "file" : "";
+        if (publicationSshCommand is not null)
+        {
+            start.Environment["GIT_SSH_VARIANT"] = "ssh";
+            start.Environment["GIT_SSH_COMMAND"] = publicationSshCommand;
+            start.Environment.Remove("SSH_ASKPASS");
+            start.Environment["SSH_ASKPASS_REQUIRE"] = "never";
+        }
         start.Environment["GIT_PROTOCOL_FROM_USER"] = "0";
         start.Environment["GIT_NO_REPLACE_OBJECTS"] = "1";
         foreach (var argument in new[] { "--no-pager", "--no-optional-locks", "-c", "core.fsmonitor=false",
@@ -252,9 +264,13 @@ public sealed partial class GitRepositoryGateway(IConfiguration configuration)
             token.ThrowIfCancellationRequested();
             started = process.Start();
             if (!started) throw new InvalidOperationException("Git CLI start failed.");
-            process.StandardInput.Close();
-            var stdout = ReadBoundedAsync(process.StandardOutput, outputLimit, token);
+            var stdout = expectedOutput is null ? ReadBoundedAsync(process.StandardOutput, outputLimit, token) :
+                MatchExpectedOutputAsync(process.StandardOutput.BaseStream, expectedOutput, token);
             var stderr = ReadBoundedAsync(process.StandardError, 0, token);
+            // Optional stdin is used only for the validated exact Markdown blob.
+            // Send raw bytes without newline/encoding conversion.
+            if (input is not null) await process.StandardInput.BaseStream.WriteAsync(input.AsMemory(), token);
+            process.StandardInput.Close();
             await Task.WhenAll(stdout, stderr, process.WaitForExitAsync(token));
             var (output, truncated) = await stdout;
             return new(process.ExitCode, output, truncated);
@@ -270,6 +286,23 @@ public sealed partial class GitRepositoryGateway(IConfiguration configuration)
                 }
             }
             catch (Exception error) when (error is InvalidOperationException or Win32Exception or TimeoutException) { }
+        }
+    }
+
+    // Exact byte comparison for the single approved blob; read and discard even
+    // on mismatch and never return its content (or a decoded/replaced version).
+    private static async Task<(string Output, bool Truncated)> MatchExpectedOutputAsync(Stream stream, byte[] expected, CancellationToken token)
+    {
+        var offset = 0;
+        var matched = true;
+        var buffer = new byte[2048];
+        while (true)
+        {
+            var count = await stream.ReadAsync(buffer.AsMemory(), token);
+            if (count == 0) return ("", !matched || offset != expected.Length);
+            var compare = Math.Min(count, expected.Length - offset);
+            if (compare != count || !buffer.AsSpan(0, compare).SequenceEqual(expected.AsSpan(offset, compare))) matched = false;
+            offset += compare;
         }
     }
 

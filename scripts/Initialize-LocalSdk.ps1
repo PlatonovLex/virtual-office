@@ -33,7 +33,8 @@ $voFeed = if ($env:VIRTUAL_OFFICE_NUGET_FEED) { $env:VIRTUAL_OFFICE_NUGET_FEED }
 if (-not (Test-Path -LiteralPath $voFeed -PathType Container)) { throw 'Offline NuGet feed not found. Set VIRTUAL_OFFICE_NUGET_FEED to a folder of .nupkg files.' }
 $voFeed = (Resolve-Path -LiteralPath $voFeed).Path
 $voEscapedFeed = [System.Security.SecurityElement]::Escape($voFeed)
-$env:VIRTUAL_OFFICE_NUGET_CONFIG = Join-Path $voScratch 'offline.nuget.config'
+# Parallel disposable QA/managed builds must never interleave writes to the same XML.
+$env:VIRTUAL_OFFICE_NUGET_CONFIG = Join-Path $voScratch ('offline-' + [Guid]::NewGuid().ToString('N') + '.nuget.config')
 @"
 <?xml version="1.0" encoding="utf-8"?>
 <configuration><packageSources><clear/><add key="local-cache" value="$voEscapedFeed"/></packageSources></configuration>

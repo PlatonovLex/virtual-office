@@ -20,6 +20,8 @@ if (-not $NoRun) {
         Write-Host 'Claude Code available for explicit Steve runs only. Sign in with claude auth login if required. No automatic provider calls.'
         try { & (Join-Path $PSScriptRoot 'Configure-Claude.ps1') -Sam }
         catch { $env:VirtualOffice__SamClaude__Enabled = 'false'; Write-Warning 'Optional Sam slot could not be prepared. Steve remains available.' }
+        try { & (Join-Path $PSScriptRoot 'Configure-Claude.ps1') -Foxy }
+        catch { $env:VirtualOffice__FoxyClaude__Enabled = 'false'; Write-Warning 'Optional Foxy slot could not be prepared. Steve and Sam remain available.' }
     }
     if ($Codex) {
         $env:APPDATA = $originalAppData

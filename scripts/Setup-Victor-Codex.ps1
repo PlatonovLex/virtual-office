@@ -37,13 +37,13 @@ if ($ForceLogin -or -not (Test-OfficeCredentialFile $victorHome 'auth.json')) {
 if (-not (Test-OfficeCredentialFile $victorHome 'auth.json')) { throw 'Victor login file missing. No binding changed.' }
 
 # The managed launcher handles service identity, idle drain, backup, build and readiness.
-if (-not $health -or $health.build -ne 'V8.9' -or -not $rt -or -not (Has-VictorSlot $rt)) {
+if (-not $health -or $health.build -ne 'V8.16' -or -not $rt -or -not (Has-VictorSlot $rt)) {
     & (Join-Path $PSScriptRoot 'Restart-Office.ps1') -UsePrepared
 }
 $health = Invoke-RestMethod "$base/api/health" -TimeoutSec 5
 $active = Get-Content -LiteralPath (Join-Path $root 'artifacts\office-host\active.json') -Raw | ConvertFrom-Json
-if ($health.status -ne 'ok' -or $health.build -ne 'V8.9' -or $health.pid -ne $active.pid -or $health.managedInstance -ne $active.instance) {
-    throw 'Managed V8.9 identity/readiness was not confirmed; no binding changed.'
+if ($health.status -ne 'ok' -or $health.build -ne 'V8.16' -or $health.pid -ne $active.pid -or $health.managedInstance -ne $active.instance) {
+    throw 'Managed V8.16 identity/readiness was not confirmed; no binding changed.'
 }
 $rt = Invoke-RestMethod "$base/api/runtime" -TimeoutSec 5
 if (-not (Has-VictorSlot $rt)) { throw 'Victor runtime unavailable; no binding changed.' }

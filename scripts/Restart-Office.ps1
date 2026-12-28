@@ -55,8 +55,21 @@ function Assert-Providers($rt) {
         }
     }
 }
+function Assert-PrReviewTimeout {
+    # Validate any explicit env override before stopping the old server, using the same bounds
+    # and integer syntax as the adapter. Missing uses the backend's 240s default.
+    $value = [Environment]::GetEnvironmentVariable('VirtualOffice__Claude__PrReviewTimeoutSeconds','Process')
+    if ($null -eq $value) { return }
+    $seconds = 0
+    if (-not [int]::TryParse($value,[Globalization.NumberStyles]::None,[Globalization.CultureInfo]::InvariantCulture,[ref]$seconds) -or
+        $seconds -lt 90 -or $seconds -gt 240) {
+        throw 'Invalid VirtualOffice__Claude__PrReviewTimeoutSeconds: expected an integer from 90 through 240. Current server was not stopped.'
+    }
+}
 function Wait-Idle {
-    $until = (Get-Date).AddSeconds(105)
+    # A pinned PR review may use 240s of model time, then final verification and persistence.
+    # The maximum review work lease is 330s. Give a claimed run that full window to finish.
+    $until = (Get-Date).AddSeconds(330)
     do {
         $rt = Invoke-RestMethod "$base/api/runtime" -TimeoutSec 3
         if (-not @($rt.runs | Where-Object { $_.status -eq 'running' }).Count) { return }
@@ -96,12 +109,15 @@ try {
 
     # Preflight both installed CLI paths, but never invoke the AI or read tokens.
     $env:APPDATA=$originalAppData; $env:TEMP=$originalTemp; $env:TMP=$originalTmp
+    Assert-PrReviewTimeout
     . (Join-Path $PSScriptRoot 'Configure-Claude.ps1')
     . (Join-Path $PSScriptRoot 'Configure-Codex.ps1')
     # PO/PM are separate optional native accounts. Missing login or invalid optional paths must
     # never stop existing Steve/Anna or fall back to their identity. Do not invoke login here.
     try { & (Join-Path $PSScriptRoot 'Configure-Claude.ps1') -Sam }
     catch { $env:VirtualOffice__SamClaude__Enabled = 'false'; Write-Warning 'Optional Sam slot could not be prepared. Steve remains available.' }
+    try { & (Join-Path $PSScriptRoot 'Configure-Claude.ps1') -Foxy }
+    catch { $env:VirtualOffice__FoxyClaude__Enabled = 'false'; Write-Warning 'Optional Foxy slot could not be prepared. Steve and Sam remain available.' }
     try { & (Join-Path $PSScriptRoot 'Configure-Codex.ps1') -Kitty }
     catch { $env:VirtualOffice__KittyCodex__Enabled = 'false'; Write-Warning 'Optional Kitty slot could not be prepared. Anna remains available.' }
     try { & (Join-Path $PSScriptRoot 'Configure-Codex.ps1') -Victor }
@@ -151,7 +167,9 @@ try {
         if ($oldRequest) {
             $stopRequest=$oldRequest
             [IO.File]::WriteAllText($oldRequest,'stop',$encoding)
-            if (-not $existing.WaitForExit(110000)) {
+            # One bounded revision can hold the gate through two model calls, exact verification,
+            # a fast-forward push and the new COMMENT. Never interrupt those stages.
+            if (-not $existing.WaitForExit(1200000)) {
                 Remove-Item -LiteralPath $oldRequest -ErrorAction SilentlyContinue
                 $stopRequest=$null
                 throw 'Managed stop timed out; no process forcibly killed.'
@@ -199,9 +217,10 @@ try {
     $kittyReady = @($newRuntime.providers | Where-Object { $_.id -eq 'codex-cli-kitty-v1' -and $_.available -eq $true }).Count -eq 1
     $samReady = @($newRuntime.providers | Where-Object { $_.id -eq 'claude-code-sam-sonnet-v1' -and $_.available -eq $true }).Count -eq 1
     $victorReady = @($newRuntime.providers | Where-Object { $_.id -eq 'codex-cli-victor-v1' -and $_.available -eq $true }).Count -eq 1
+    $foxyReady = @($newRuntime.providers | Where-Object { $_.id -eq 'claude-code-foxy-sonnet-v1' -and $_.available -eq $true }).Count -eq 1
     [IO.File]::WriteAllText($activePath,(@{instance=$instance;pid=$child.Id;exe=$exe;startedAt=(Get-Date).ToString('o')}|ConvertTo-Json -Compress),$encoding)
     $phase='ready'
-    Write-State 'ready' "Virtual Office $($newHealth.build) is serving port 5187. PID $($child.Id). Steve/Anna adapters available. Kitty configured: $kittyReady; Sam configured: $samReady; Victor configured: $victorReady."
+    Write-State 'ready' "Virtual Office $($newHealth.build) is serving port 5187. PID $($child.Id). Steve/Anna adapters available. Kitty configured: $kittyReady; Sam configured: $samReady; Victor configured: $victorReady; Foxy configured: $foxyReady."
     # The prepared build is consumed; next restart must create a new marker/release.
     if (Test-Path -LiteralPath $preparedPath) { Remove-Item -LiteralPath $preparedPath }
 } catch {
@@ -211,7 +230,9 @@ try {
             if (-not $child.HasExited) {
                 # This is the exact process just launched by this script, not a port-based kill.
                 if ($shutdownFile) { [IO.File]::WriteAllText($shutdownFile,'stop',$encoding) }
-                if (-not $child.WaitForExit(5000)) { Stop-Process -Id $child.Id -ErrorAction SilentlyContinue }
+                if (-not $child.WaitForExit(1200000)) {
+                    Write-Warning 'New server did not stop gracefully; shutdown request left in place, no process forcibly killed.'
+                }
             }
         } catch {}
     }

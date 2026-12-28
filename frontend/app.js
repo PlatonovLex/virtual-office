@@ -7,7 +7,7 @@ const roster=[
  ['anna','Анна','Solution Architect','#8b7fc4','#4a3c34',['Архитектура','ADR','Интеграции']],
  ['steve','Стив','Tech Lead','#558ac2','#5a4839',['Технические решения','Review','Качество']],
  ['victor','Виктор','Developer','#5b9d76','#573c2d',['C#','API','Frontend']],
- ['foxy','Фокси','Code Reviewer','#ca8165','#a7542e',['Code review','Безопасность','Качество']],
+ ['foxy','Фокси','Developer','#ca8165','#a7542e',['C#','TypeScript','Code review']],
  ['luis','Луис','QA Engineer','#d0a54a','#513e32',['Тестирование','Сценарии','Регрессия']]
 ];
 const known=Object.fromEntries(roster.map(r=>[r[0],r]));
@@ -28,15 +28,16 @@ const claudeRuntimeId='claude-code-sonnet-v1';
 const claudeState={busy:'',workItemId:'',fence:null,bindConsent:false,stepConsent:false,boundObserved:false,result:''};
 const codexRuntimeId='codex-cli-v1';
 const codexState={busy:'',workItemId:'',fence:null,bindConsent:false,stepConsent:false,boundObserved:false,result:''};
-const kittyRuntimeId='codex-cli-kitty-v1',samRuntimeId='claude-code-sam-sonnet-v1',victorRuntimeId='codex-cli-victor-v1';
+const kittyRuntimeId='codex-cli-kitty-v1',samRuntimeId='claude-code-sam-sonnet-v1',victorRuntimeId='codex-cli-victor-v1',foxyRuntimeId='claude-code-foxy-sonnet-v1';
 const newLiveState=()=>({busy:'',workItemId:'',fence:null,bindConsent:false,stepConsent:false,boundObserved:false,result:''});
-const kittyState=newLiveState(),samState=newLiveState(),victorState=newLiveState();
+const kittyState=newLiveState(),samState=newLiveState(),victorState=newLiveState(),foxyState=newLiveState();
 const liveSlots=[
  {key:'claude',agentId:'steve',runtimeId:claudeRuntimeId,name:'Стив',genitive:'Стива',provider:'Claude Code',state:claudeState},
  {key:'codex',agentId:'anna',runtimeId:codexRuntimeId,name:'Анна',genitive:'Анны',provider:'OpenAI Codex',state:codexState},
  {key:'kitty-codex',agentId:'kitty',runtimeId:kittyRuntimeId,name:'Китти',genitive:'Китти',provider:'OpenAI Codex',state:kittyState},
  {key:'sam-claude',agentId:'sam',runtimeId:samRuntimeId,name:'Сэм',genitive:'Сэма',provider:'Claude Code',state:samState},
- {key:'victor-codex',agentId:'victor',runtimeId:victorRuntimeId,name:'Виктор',genitive:'Виктора',provider:'OpenAI Codex',state:victorState}
+ {key:'victor-codex',agentId:'victor',runtimeId:victorRuntimeId,name:'Виктор',genitive:'Виктора',provider:'OpenAI Codex',state:victorState},
+ {key:'foxy-claude',agentId:'foxy',runtimeId:foxyRuntimeId,name:'Фокси',genitive:'Фокси',provider:'Claude Code',state:foxyState}
 ];
 function liveSlotForAgent(agent){return liveSlots.find(slot=>slot.agentId===agent?.id&&slot.runtimeId===agent.runtimeId);}
 function liveSlotForRuntime(id){return liveSlots.find(slot=>slot.runtimeId===id);}
@@ -92,7 +93,8 @@ function selectAgent(id){
  render();const dialog=$('profile-dialog');if(!dialog.open)dialog.showModal();
  void refreshContext(id);void refreshRuntime({quiet:true});
 }
-function renderTeam(agents){const root=$('team-list');root.replaceChildren();for(const a of agents){const b=node('button','person-row'+(selection===a.id?' selected':''));b.type='button';b.addEventListener('click',()=>selectAgent(a.id));const text=node('span','person-name');append(text,node('strong','',a.name),node('small','',a.role));const status=node('span','person-status');append(status,statusDot(a.status),node('span','',statusLabels[a.status]||a.status));append(b,miniAvatar(a.id),text,status);root.append(b);}}
+function agentBlockReason(a){return a?.status==='blocked'&&typeof a.statusReason==='string'&&a.statusReason.trim()&&a.statusReason.length<=500?a.statusReason:'Требуется решение по задаче. Проверьте состояние работы.';}
+function renderTeam(agents){const root=$('team-list');root.replaceChildren();for(const a of agents){const b=node('button','person-row'+(selection===a.id?' selected':''));b.type='button';b.addEventListener('click',()=>selectAgent(a.id));const text=node('span','person-name');append(text,node('strong','',a.name),node('small','',a.role));const status=node('span','person-status');append(status,statusDot(a.status),node('span','',statusLabels[a.status]||a.status));if(a.status==='blocked')status.title=agentBlockReason(a);append(b,miniAvatar(a.id),text,status);root.append(b);}}
 function section(label,...kids){const el=node('div','profile-section');append(el,node('h4','',label),...kids);return el;}
 function contextState(id){if(!contextStates.has(id))contextStates.set(id,{snapshot:null,loading:false,saving:false,error:'',draft:{kind:'note',text:'',taskId:'',expectedRevision:null},conflict:false});return contextStates.get(id);}
 function demoContext(id){const a=getAgent(id);if(!state.contexts||typeof state.contexts!=='object'||Array.isArray(state.contexts))state.contexts={};if(!state.contexts[id])state.contexts[id]={agentId:id,contextId:'preview-'+id,revision:0,entries:[]};return state.contexts[id];}
@@ -246,11 +248,14 @@ function renderProfile(){
  });
  const current=state.tasks.find(t=>t.id===a.currentTaskId)||state.tasks.find(t=>t.assigneeId===a.id&&['in_progress','review'].includes(t.status));
  const activeTasks=state.tasks.filter(t=>t.assigneeId===a.id&&['in_progress','review'].includes(t.status));
- updateProfileRegion(currentHost,[current||null,activeTasks.length],()=>{
-  if(!current)return [node('p','employee-current-idle','Текущая задача: нет активной задачи')];
+ const blockReason=status==='blocked'?agentBlockReason(a):null;
+ updateProfileRegion(currentHost,[current||null,activeTasks.length,blockReason,mode],()=>{
+  if(!current)return blockReason?[node('p','employee-block-reason',blockReason)]:[node('p','employee-current-idle','Текущая задача: нет активной задачи')];
   const card=node('article','employee-current'),top=node('div','employee-current-top');
   append(top,node('span','employee-kicker','Текущая задача'),current?node('span','work-status',taskLabels[current.status]||current.status):null);card.append(top);
   card.append(node('strong','employee-task-title',current?.title||'Нет активной задачи'));
+  if(blockReason){card.append(node('p','employee-block-reason',blockReason));
+   if(current.projectId&&typeof openEngineeringTask==='function'){const open=node('button','button secondary','Посмотреть ход доработки');open.type='button';open.disabled=mode!=='live';open.addEventListener('click',()=>void openEngineeringTask(current.id,current.title));card.append(open);}}
   if(current?.description){const disclosure=node('details','employee-description');append(disclosure,node('summary','','Описание задачи'),node('p','',current.description));card.append(disclosure);}
   if(activeTasks.length>1)card.append(node('p','context-muted','Других активных задач: '+(activeTasks.length-1)));
   return [card];
@@ -516,7 +521,7 @@ function slotNotice(slot){
  if(mode!=='live')return 'Требуется связь с локальным сервером. Реальные запросы отключены.';
  if(!runtimeState.fresh||runtimeState.loading)return 'Ожидается подтверждение состояния сервера.';
  if(!provider)return 'Этот сервер ещё не объявляет адаптер для '+slot.genitive+'.';
- if(!provider.available)return name+' недоступен для '+slot.genitive+' в локальной конфигурации. Реальные запросы отключены.'+(slot.agentId==='victor'?' Однократная настройка: Setup-Victor-Codex.cmd.':'');
+ if(!provider.available)return name+' недоступен для '+slot.genitive+' в локальной конфигурации. Реальные запросы отключены.'+(slot.agentId==='victor'?' Однократная настройка: Setup-Victor-Codex.cmd.':slot.agentId==='foxy'?' Однократная авторизация: Login-Foxy-Claude.cmd.':'');
  if(runtimeState.snapshot?.enabled)return 'Остановите ДЕМО-воркер перед подключением или ручным вызовом '+name+'.';
  if(liveRequestBusy())return 'Оркестратор выполняет другой реальный запрос.';
  if(slotBound(slot))return queueState.error?'Привязка сохранена, но очередь недоступна.':queueState.items&&!slotEligibleItems(slot).length?'Привязка сохранена. Нет ожидающей текстовой работы: можно назначить задачу и поставить её в очередь на доске.':'Привязка сохранена. Выберите поставленную в очередь текстовую работу и подтвердите отправку.';
@@ -639,7 +644,7 @@ function startWalk(e){const a=seats[e.fromAgentId],b=seats[e.toAgentId];if(!a||!
 function travel(anim,t){const pts=anim.points,durations=[430,660,430,150],sum=durations.reduce((a,b)=>a+b,0);let elapsed=t;for(let i=0;i<durations.length;i++){if(elapsed<=durations[i]){const q=elapsed/durations[i];return {x:pts[i].x+(pts[i+1].x-pts[i].x)*q,y:pts[i].y+(pts[i+1].y-pts[i].y)*q};}elapsed-=durations[i];}return pts[pts.length-1];}
 function posOf(a,t){const home=seats[a.id];const anim=animations.get(a.id);if(!anim)return {...home,walking:false,talking:false};const elapsed=t-anim.started;if(elapsed<1670)return {...travel(anim,elapsed),walking:true,talking:true};if(elapsed<3450)return {...anim.points[3],walking:false,talking:true};if(elapsed<5120)return {...travel(anim,1670-(elapsed-3450)),walking:true,talking:true};animations.delete(a.id);queueMicrotask(()=>render());return {...home,walking:false,talking:false};}
 function label(c,text,x,y,status,selected){c.font='bold 11px Segoe UI,sans-serif';const w=Math.ceil(c.measureText(text).width)+14;rect(c,x-w/2,y-12,w,16,selected?'#39815e':'#fcfff4');rect(c,x-w/2,y+4,w,1,'#b3c0a5');c.fillStyle=selected?'#ffffff':'#36584a';c.textAlign='center';c.fillText(text,x,y);const color=status==='working'?'#54a97c':status==='talking'?'#608fc6':status==='blocked'?'#d27966':'#abb7aa';rect(c,x-w/2+3,y-9,4,4,color);}
-function drawFrame(t){floor();agentRects=[];const ordered=state.agents.filter(a=>seats[a.id]).map(a=>({a,p:posOf(a,t)})).sort((a,b)=>a.p.y-b.p.y);for(const {a,p} of ordered){const {x,y,walking,talking}=p;const s=talking||Array.from(animations.values()).some(anim=>anim.event.toAgentId===a.id)?'talking':a.status;if(selection===a.id){rect(ctx,x-22,y-4,44,5,'#5c9874');rect(ctx,x-22,y-1,44,2,'#9fc3a2');}drawSprite(ctx,x,y,a.id,walking,1,Math.floor(t/145));label(ctx,a.name,x,y-47,s,selection===a.id);if(s==='idle'){ctx.font='bold 13px monospace';ctx.textAlign='center';ctx.fillStyle='#8994ab';ctx.fillText('zzz',x+23,y-31+Math.sin(t/600)*2);}else if(s==='talking'){rect(ctx,x+15,y-37,20,12,'#f8fdfb');rect(ctx,x+14,y-36,1,11,'#8cb4c5');rect(ctx,x+17,y-31,3,3,'#6f9caf');rect(ctx,x+23,y-31,3,3,'#6f9caf');rect(ctx,x+29,y-31,3,3,'#6f9caf');rect(ctx,x+18,y-25,4,4,'#f8fdfb');}agentRects.push({id:a.id,x:x-27,y:y-61,w:54,h:64});}requestAnimationFrame(drawFrame);}
+function drawFrame(t){floor();agentRects=[];const ordered=state.agents.filter(a=>seats[a.id]).map(a=>({a,p:posOf(a,t)})).sort((a,b)=>a.p.y-b.p.y);for(const {a,p} of ordered){const {x,y,walking,talking}=p;const s=talking||Array.from(animations.values()).some(anim=>anim.event.toAgentId===a.id)?'talking':a.status;if(selection===a.id){rect(ctx,x-22,y-4,44,5,'#5c9874');rect(ctx,x-22,y-1,44,2,'#9fc3a2');}drawSprite(ctx,x,y,a.id,walking,1,Math.floor(t/145));label(ctx,a.name,x,y-47,s,selection===a.id);if(s==='idle'){ctx.font='bold 13px monospace';ctx.textAlign='center';ctx.fillStyle='#8994ab';ctx.fillText('zzz',x+23,y-31+Math.sin(t/600)*2);}else if(s==='blocked'){rect(ctx,x+15,y-39,15,16,'#fff0dc');rect(ctx,x+16,y-40,13,1,'#bd6c49');rect(ctx,x+14,y-38,1,14,'#bd6c49');rect(ctx,x+30,y-38,1,14,'#bd6c49');rect(ctx,x+16,y-23,13,1,'#bd6c49');ctx.font='bold 13px monospace';ctx.textAlign='center';ctx.fillStyle='#a64f34';ctx.fillText('!',x+22,y-27);}else if(s==='talking'){rect(ctx,x+15,y-37,20,12,'#f8fdfb');rect(ctx,x+14,y-36,1,11,'#8cb4c5');rect(ctx,x+17,y-31,3,3,'#6f9caf');rect(ctx,x+23,y-31,3,3,'#6f9caf');rect(ctx,x+29,y-31,3,3,'#6f9caf');rect(ctx,x+18,y-25,4,4,'#f8fdfb');}agentRects.push({id:a.id,x:x-27,y:y-61,w:54,h:64});}requestAnimationFrame(drawFrame);}
 function point(e){const r=canvas.getBoundingClientRect();return {x:(e.clientX-r.left)*canvas.width/r.width,y:(e.clientY-r.top)*canvas.height/r.height};}function contains(r,p){return p.x>=r.x&&p.x<=r.x+r.w&&p.y>=r.y&&p.y<=r.y+r.h;}
 canvas.addEventListener('pointermove',e=>{const p=point(e);hoverBoard=contains(boardRect,p);canvas.style.cursor=hoverBoard||agentRects.some(r=>contains(r,p))?'pointer':'default';});canvas.addEventListener('pointerleave',()=>{hoverBoard=false;canvas.style.cursor='default';});canvas.addEventListener('click',e=>{const p=point(e);if(contains(boardRect,p)){showDialog('board-dialog');return;}const a=[...agentRects].reverse().find(r=>contains(r,p));if(a)selectAgent(a.id);});
 requestAnimationFrame(drawFrame);connect();
