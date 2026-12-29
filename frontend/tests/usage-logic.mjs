@@ -53,3 +53,30 @@ assert.equal(get('usage-refresh').disabled, false);
 assert.deepEqual(calls.map(x => x[0]), ['/api/usage?period=day', '/api/usage?period=week', '/api/usage?period=month', '/api/usage?period=month']);
 assert.ok(calls.every(x => x[1].method == null));
 console.log('PASS usage UI: periods, coverage, unknown vs zero, safe text, no closed polling, stale responses and error.');
+// Sort: confirmed totalTokens first desc, unknown after, stable for equal values
+replies.push(respond(report('month', [
+  row('x', 'Alice', { runCount: 1, knownRunCount: 1, totalTokens: 100 }),
+  row('y', 'Bob',   { runCount: 1, knownRunCount: 0, totalTokens: null }),
+  row('z', 'Carol', { runCount: 1, knownRunCount: 1, totalTokens: 300 }),
+  row('w', 'Dave',  { runCount: 1, knownRunCount: 1, totalTokens: 100 }),
+  row('v', 'Eve',   { runCount: 1, knownRunCount: 0, totalTokens: null }),
+])));
+get('usage-refresh').trigger('click'); await tick();
+{ const trs = get('usage-rows').children;
+  assert.match(trs[0].textContent, /Carol/, 'Carol 300 first');
+  assert.match(trs[1].textContent, /Alice/, 'Alice 100 second');
+  assert.match(trs[2].textContent, /Dave/, 'Dave 100 third — stable tie');
+  assert.match(trs[3].textContent, /Bob/, 'Bob null fourth');
+  assert.match(trs[4].textContent, /Eve/, 'Eve null fifth — stable'); }
+// Zero totalTokens is known, sorted among known by value; null shown after all known
+replies.push(respond(report('month', [
+  row('p', 'Paul',  { runCount: 1, knownRunCount: 1, totalTokens: 0 }),
+  row('q', 'Quinn', { runCount: 1, knownRunCount: 1, totalTokens: 50 }),
+  row('r', 'Ruth',  { runCount: 1, knownRunCount: 0, totalTokens: null }),
+])));
+get('usage-refresh').trigger('click'); await tick();
+{ const trs = get('usage-rows').children;
+  assert.match(trs[0].textContent, /Quinn/, 'Quinn 50 before Paul 0');
+  assert.match(trs[1].textContent, /Paul/, 'Paul 0 is known, not null');
+  assert.match(trs[2].textContent, /Ruth/, 'Ruth null last'); }
+console.log('PASS usage UI: sort by totalTokens desc, unknown after known, stable ties, zero is known.');
