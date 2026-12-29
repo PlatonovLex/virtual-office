@@ -70,9 +70,9 @@ get('usage-refresh').trigger('click'); await tick();
   assert.match(trs[4].textContent, /Eve/, 'Eve null fifth — stable'); }
 // Zero totalTokens is known, sorted among known by value; null shown after all known
 replies.push(respond(report('month', [
+  row('r', 'Ruth',  { runCount: 1, knownRunCount: 0, totalTokens: null }),
   row('p', 'Paul',  { runCount: 1, knownRunCount: 1, totalTokens: 0 }),
   row('q', 'Quinn', { runCount: 1, knownRunCount: 1, totalTokens: 50 }),
-  row('r', 'Ruth',  { runCount: 1, knownRunCount: 0, totalTokens: null }),
 ])));
 get('usage-refresh').trigger('click'); await tick();
 { const trs = get('usage-rows').children;
