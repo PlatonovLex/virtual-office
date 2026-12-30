@@ -145,6 +145,22 @@
         <p id="victor-codex-result" class="context-muted" role="status"></p>
         <p class="context-muted">Ручное текстовое исполнение и чат. Изменение файлов, запуск проектных тестов и Git-публикация пока не подключены.</p>
       </section>
+      <section class="runtime-block claude-block" aria-label="OpenAI Codex — Луис">
+        <div class="runtime-heading"><h3>OpenAI Codex · Луис</h3><span id="luis-codex-status" class="queue-badge" role="status">Подключение…</span></div>
+        <p id="luis-codex-notice" class="context-muted" role="status"></p>
+        <div id="luis-codex-bind-panel" hidden>
+          <p class="context-muted">У Луиса собственные авторизация и сессии Codex. Личный контекст сохраняется; привязка не запускает модель.</p>
+          <label class="runtime-consent"><input id="luis-codex-bind-consent" type="checkbox" disabled>Подтверждаю постоянную привязку Луиса к OpenAI Codex.</label>
+          <button id="luis-codex-bind" type="button" class="button secondary" disabled>Подключить Луиса</button>
+        </div>
+        <form id="luis-codex-step-form" hidden>
+          <label class="claude-work-label">Текстовая работа Луиса<select id="luis-codex-work" required disabled><option value="">Выберите элемент очереди</option></select></label>
+          <label class="runtime-consent"><input id="luis-codex-step-consent" type="checkbox" disabled>Подтверждаю отправку выбранной задачи и ограниченного личного контекста Луиса в OpenAI Codex. Запуск может расходовать лимит подписки или квоту.</label>
+          <button id="luis-codex-step" type="submit" class="button primary" disabled>Получить текстовый результат</button>
+        </form>
+        <p id="luis-codex-result" class="context-muted" role="status"></p>
+        <p class="context-muted">Заключения по PR сохраняются отдельно от чата. Проверка кода не даёт права на слияние.</p>
+      </section>
       <section class="runtime-block claude-block" aria-label="Claude Code — Фокси">
         <div class="runtime-heading"><h3>Claude Code · Фокси</h3><span id="foxy-claude-status" class="queue-badge" role="status">Подключение…</span></div>
         <p id="foxy-claude-notice" class="context-muted" role="status"></p>

@@ -48,7 +48,8 @@ if (prompt.StartsWith("ENGINEERING_SCOPED_CODE_PROPOSAL_V1\n", StringComparison.
         Console.WriteLine(JsonSerializer.Serialize(new { type = "item.completed", item = new { type = "agent_message", text = output } }));
         Console.WriteLine(JsonSerializer.Serialize(new { type = "turn.completed", usage = new { input_tokens = 12, output_tokens = 7, cached_input_tokens = 2 } }));
     }
-    else Console.WriteLine(JsonSerializer.Serialize(new { type = "result", subtype = "success", is_error = false, result = output, session_id = codeSession, num_turns = 1,
+    // Real Foxy returned the entire JSON object inside one Markdown block.
+    else Console.WriteLine(JsonSerializer.Serialize(new { type = "result", subtype = "success", is_error = false, result = "```json\n" + output + "\n```", session_id = codeSession, num_turns = 1,
         usage = new { input_tokens = 12, output_tokens = 7, cache_creation_input_tokens = 0, cache_read_input_tokens = 0 } }));
     return 0;
 }

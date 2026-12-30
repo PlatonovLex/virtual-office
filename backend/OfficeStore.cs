@@ -47,6 +47,9 @@ public sealed partial class OfficeStore : IDisposable
             using var connection = Open();
             using var tx = connection.BeginTransaction(deferred: true);
             var tasks = ReadTasks(connection, tx);
+            var qa = ReadCodeQa(connection, tx);
+            for (int i = 0; i < tasks.Length; i++)
+                if (qa.FirstOrDefault(q => q.CardId == tasks[i].Id) is { } check) tasks[i] = tasks[i] with { CodeQa = check };
             var agents = new List<AgentView>();
             using (var cmd = Command(connection, tx,
                 "SELECT id,name,role,provider,skills_json,context_id,runtime_id,instructions FROM agents ORDER BY rowid"))
@@ -85,7 +88,7 @@ public sealed partial class OfficeStore : IDisposable
             }
             // Runtime execution is authoritative even if the board status remains backlog/review.
             using (var cmd = Command(connection, tx, """
-                SELECT r.agent_id,COALESCE(f.task_id,pf.task_id,rf.task_id,pr.task_id,dr.task_id,er.task_id,r.task_id) FROM agent_runs r JOIN work_items w ON w.id=r.work_item_id
+                SELECT r.agent_id,COALESCE(f.task_id,pf.task_id,rf.task_id,ca.task_id,cr.task_id,pr.task_id,dr.task_id,er.task_id,r.task_id) FROM agent_runs r JOIN work_items w ON w.id=r.work_item_id
                 LEFT JOIN team_workflow_steps s ON s.work_item_id=w.id
                 LEFT JOIN team_workflows f ON f.id=s.workflow_id
                 LEFT JOIN product_workflow_steps ps ON ps.work_item_id=w.id
@@ -95,6 +98,8 @@ public sealed partial class OfficeStore : IDisposable
                 LEFT JOIN team_workflows rf ON rf.id=rr.workflow_id
                 LEFT JOIN engineering_document_reviews dr ON dr.work_item_id=w.id
                 LEFT JOIN engineering_pr_reviews pr ON pr.work_item_id=w.id
+                LEFT JOIN engineering_code_reviews cr ON cr.work_item_id=w.id
+                LEFT JOIN engineering_code_rounds ca ON ca.work_item_id=w.id
                 LEFT JOIN engineering_document_revisions er ON er.victor_work_item_id=w.id OR er.steve_work_item_id=w.id
                 WHERE r.status='running' AND w.status='running' AND r.fence=w.fence AND w.lease_expires_at > $now
                 """, ("$now", Now())))
@@ -131,10 +136,31 @@ public sealed partial class OfficeStore : IDisposable
                             : "Серия раундов остановлена; нужно решение о продолжении.");
                     agents[index] = agents[index] with { Status = "blocked", CurrentTaskId = reader.GetString(1), StatusReason = reason };
                 }
-            // A scoped proposal awaits an explicit apply, or the still-unimplemented
-            // code PR/QA gate. This is visible waiting work, not an idle developer.
             using (var cmd = Command(connection, tx, """
-                SELECT p.author_id,c.task_id,c.status,c.error FROM engineering_code_runs c
+                SELECT p.reviewer_id,r.task_id,r.status,r.error FROM engineering_code_reviews r
+                JOIN engineering_peer_assignments p ON p.task_id=r.task_id
+                JOIN tasks t ON t.id=r.task_id AND t.status='review'
+                WHERE r.status IN ('queued','verdict_ready','posting','blocked')
+                ORDER BY r.updated_at DESC
+                """))
+            using (var reader = cmd.ExecuteReader())
+                while (reader.Read())
+                {
+                    var index = agents.FindIndex(a => a.Id == reader.GetString(0));
+                    if (index < 0 || agents[index].Status != "idle") continue;
+                    var phase = reader.GetString(2);
+                    var reason = NullableString(reader, 3) ?? (phase == "queued"
+                        ? "Ревью в очереди. Ожидается проверка файлов PR."
+                        : "Заключение готово. Ожидается подтверждение GitHub.");
+                    agents[index] = agents[index] with { Status = phase is "posting" ? "working" : "blocked",
+                        CurrentTaskId = reader.GetString(1), StatusReason = reason };
+                }
+            // The author may be waiting for confirmation or for a correction after review.
+            using (var cmd = Command(connection, tx, """
+                SELECT p.author_id,c.task_id,COALESCE(rd.status,pub.status,c.status),COALESCE(rd.error,pub.error,c.error)
+                FROM engineering_code_current c LEFT JOIN engineering_code_publications pub ON pub.task_id=c.task_id
+                LEFT JOIN engineering_code_rounds rd ON rd.task_id=c.task_id AND rd.number=(
+                    SELECT MAX(number) FROM engineering_code_rounds WHERE task_id=c.task_id)
                 JOIN engineering_peer_assignments p ON p.task_id=c.task_id
                 JOIN tasks t ON t.id=c.task_id AND t.status='in_progress'
                 WHERE c.status IN ('proposal_ready','applying','applied','blocked')
@@ -150,10 +176,15 @@ public sealed partial class OfficeStore : IDisposable
                     {
                         "proposal_ready" => "Ожидается подтверждение записи предложенных исходников.",
                         "applying" => "Зарезервирована запись исходников; проверяется рабочая копия.",
-                        "applied" => "Исходники записаны. Ожидается независимая проверка и PR; этот этап ещё недоступен.",
+                        "applied" => "Исходники записаны. Ожидается публикация PR.",
+                        "published" => "Получены замечания коллеги. Требуется доработка кода.",
+                        "queued" => "Получены замечания. Ожидается проверка ревизии.",
+                        "proposed" or "committing" or "pushing" => "Проверяем и публикуем доработку в ветке PR.",
+                        "escalated" => "После трёх раундов нужна помощь Стива.",
+                        "publishing" => "Проверяем изменения и публикуем ветку задачи в GitHub.",
                         _ => "Задача с исходниками остановлена; необходимо решение владельца."
                     });
-                    agents[index] = agents[index] with { Status = status == "applying" ? "working" : "blocked", CurrentTaskId = reader.GetString(1), StatusReason = reason };
+                    agents[index] = agents[index] with { Status = status is "applying" or "publishing" or "proposed" or "committing" or "pushing" ? "working" : "blocked", CurrentTaskId = reader.GetString(1), StatusReason = reason };
                 }
             var step = ReadDemoStep(connection, tx);
             var consultations = ReadConsultations(connection, tx);
@@ -194,6 +225,7 @@ public sealed partial class OfficeStore : IDisposable
             if (IsOwnerChatTask(connection, tx, id)) throw Conflict("Личный разговор не является карточкой доски.");
             if (IsTeamWorkTask(connection, tx, id)) throw Conflict("Статус совместной проработки управляется её фактическими этапами.");
             var task = FindTask(connection, tx, id);
+            if (IsQaCard(connection, tx, id) && task.Status != target) throw Conflict("Статус QA зависит от заключения Луиса.");
             if (task.ProjectId is not null && task.Status != target &&
                 (target is "review" or "done" || FindEngineeringDocument(connection, tx, id) is not null ||
                     FindEngineeringCode(connection, tx, id) is not null))
@@ -271,7 +303,26 @@ public sealed partial class OfficeStore : IDisposable
                 DROP INDEX IF EXISTS ux_engineering_document_revision_active;
                 ALTER TABLE engineering_document_revisions RENAME TO engineering_document_revisions_pre_v22;
                 """);
+        var migrateCodeReviews = Scalar(connection, tx, "SELECT name FROM sqlite_master WHERE type='table' AND name='engineering_code_reviews'") is not null &&
+            Scalar(connection, tx, "SELECT name FROM pragma_table_info('engineering_code_reviews') WHERE name='round_number'") is null;
+        if (migrateCodeReviews)
+            Execute(connection, tx, """
+                DROP TRIGGER IF EXISTS engineering_code_review_grant;
+                DROP TRIGGER IF EXISTS engineering_code_review_fence;
+                DROP TRIGGER IF EXISTS engineering_code_review_keep;
+                DROP INDEX IF EXISTS ux_code_review_active;
+                ALTER TABLE engineering_code_reviews RENAME TO engineering_code_reviews_v26;
+                """);
         Execute(connection, tx, schema);
+        if (migrateCodeReviews)
+        {
+            Execute(connection, tx, """
+                DROP TRIGGER engineering_code_review_grant;
+                INSERT INTO engineering_code_reviews SELECT *,0,0 FROM engineering_code_reviews_v26;
+                DROP TABLE engineering_code_reviews_v26;
+                """);
+            Execute(connection, tx, schema);
+        }
         if (migrateRevision)
         {
             // The original checks and FKs still apply. Historic terminal
@@ -293,7 +344,7 @@ public sealed partial class OfficeStore : IDisposable
                 """);
             Execute(connection, tx, schema);
         }
-        Execute(connection, tx, "INSERT OR IGNORE INTO settings(key,value) VALUES('schema_version','24')");
+        Execute(connection, tx, "INSERT OR IGNORE INTO settings(key,value) VALUES('schema_version','28')");
         var version = Scalar(connection, tx, "SELECT value FROM settings WHERE key='schema_version'") as string;
         if (version is "1" or "2" or "3" or "4" or "5")
         {
@@ -321,9 +372,9 @@ public sealed partial class OfficeStore : IDisposable
             // Renamed tables carried original index names until removed; restore indexes now.
             Execute(connection, tx, schema);
         }
-        else if (version is not ("6" or "7" or "8" or "9" or "10" or "11" or "12" or "13" or "14" or "15" or "16" or "17" or "18" or "19" or "20" or "21" or "22" or "23" or "24"))
+        else if (version is not ("6" or "7" or "8" or "9" or "10" or "11" or "12" or "13" or "14" or "15" or "16" or "17" or "18" or "19" or "20" or "21" or "22" or "23" or "24" or "25" or "26" or "27" or "28"))
             throw new InvalidOperationException("Unsupported office schema version.");
-        Execute(connection, tx, "UPDATE settings SET value='24' WHERE key='schema_version'");
+        Execute(connection, tx, "UPDATE settings SET value='28' WHERE key='schema_version'");
 
         Execute(connection, tx, "INSERT OR IGNORE INTO settings(key,value) VALUES('demo_step','0')");
         SeedAgent(connection, tx, "kitty", "Китти", "Product Owner",
@@ -376,6 +427,9 @@ public sealed partial class OfficeStore : IDisposable
         RecoverEngineeringDocumentReviews(connection, tx);
         RecoverEngineeringPublications(connection, tx);
         RecoverEngineeringPrReviews(connection, tx);
+        RecoverCodeReviews(connection, tx);
+        RecoverCodeRounds(connection, tx);
+        BackfillCodeQa(connection, tx);
         RecoverEngineeringRevisions(connection, tx);
         RecoverTeamWorkflows(connection, tx);
         RecoverProductWorkflows(connection, tx);
@@ -471,6 +525,8 @@ public sealed partial class OfficeStore : IDisposable
                 AND NOT EXISTS(SELECT 1 FROM product_revision_steps s WHERE s.task_id=t.id)
                 AND NOT EXISTS(SELECT 1 FROM engineering_document_reviews d WHERE d.review_task_id=t.id)
                 AND NOT EXISTS(SELECT 1 FROM engineering_pr_reviews d WHERE d.review_task_id=t.id)
+                AND NOT EXISTS(SELECT 1 FROM engineering_code_reviews d WHERE d.review_task_id=t.id)
+                  AND NOT EXISTS(SELECT 1 FROM engineering_code_rounds d WHERE d.author_task_id=t.id)
                 AND NOT EXISTS(SELECT 1 FROM engineering_pr_review_retries d WHERE d.prior_review_task_id=t.id)
                 AND NOT EXISTS(SELECT 1 FROM engineering_document_revisions d WHERE d.victor_task_id=t.id OR d.steve_task_id=t.id)
                 AND NOT EXISTS(SELECT 1 FROM engineering_revision_author_retries d WHERE d.previous_victor_task_id=t.id)

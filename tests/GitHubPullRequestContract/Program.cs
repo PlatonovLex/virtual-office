@@ -157,6 +157,78 @@ foreach (var badCommit in new[] { "bad", new string('A', 40), baseCommit })
 }
 Pass("service allowlist and task/workspace/branch/commit identity gate all CLI calls");
 
+// Code PRs require the same authenticated GitHub account and both immutable
+// commits. Reconciliation may observe an already transitioned review task.
+var codeTask = task with { TaskStatus = "in_progress" };
+const string pilotId = "eb007b7ebf304de784ca01c5392a9152";
+var pilot = foxyTask with { TaskStatus = "in_progress", TaskId = pilotId, Branch = "vo/task-" + pilotId };
+var me = Ok("{\"id\":72001002}");
+var accountGet = new[] { "api", "--hostname", "github.com", "--method", "GET", "user" };
+string CodePull(EngineeringTaskView owner, string? parent = null, string? headSha = null, long account = 72001002) =>
+    JsonSerializer.Serialize(new
+    {
+        number = 42, state = "open", draft = false, html_url = url, user = new { id = account },
+        head = new { @ref = owner.Branch, sha = headSha ?? commit, repo = new { full_name = repository } },
+        @base = new { @ref = "main", sha = parent ?? baseCommit, repo = new { full_name = repository } }
+    });
+foreach (var t in new[] { codeTask, pilot })
+{
+    var codeGet = expectedGet.Select(arg => arg.Replace(branch, t.Branch!, StringComparison.Ordinal)).ToArray();
+    var create = Fixture(me, Ok("[]"), Ok(CodePull(t)));
+    var codeResult = await create.Gateway.CreateOrFindCodeAsync(project, t, commit, default);
+    Check(codeResult.Success && codeResult.Number == 42 && codeResult.Url == url &&
+        create.Calls.Count == 3 && create.Calls[0].SequenceEqual(accountGet) && create.Calls[1].SequenceEqual(codeGet),
+        "authenticated account, reserved branch and single code PR created");
+    var argsPost = create.Calls[2];
+    Check(argsPost.Length == expectedPost.Length && argsPost.Take(7).SequenceEqual(expectedPost.Take(7)) &&
+        argsPost.Skip(10).SequenceEqual(new[] { "--raw-field", "head=" + t.Branch, "--raw-field", "base=main" }) &&
+        argsPost[8] == "--raw-field" && argsPost[9].StartsWith("body=") && argsPost[9].Contains(t.TaskId), "controlled code POST fields");
+    if (t == pilot)
+        Check(argsPost[7] == "title=Sort the token usage report by confirmed consumption" &&
+            new[] { "measured zero", "ties stable", "unknown totals last", "Prepared by Foxy", "Intended peer reviewer: Victor" }
+                .All(part => argsPost[9].Contains(part, StringComparison.Ordinal)), "usage report PR title and authorship");
+    else
+        Check(argsPost[7] == "title=Virtual Office code changes for task " + taskId && argsPost[9].Contains("Prepared by Victor") &&
+            argsPost[9].Contains("Intended peer reviewer: Foxy"), "other code tasks use neutral service title and opposite reviewer");
+    var previous = Fixture(me, Ok("[" + CodePull(t) + "]"));
+    Check(await previous.Gateway.CreateOrFindCodeAsync(project, t, commit, default) == codeResult &&
+        previous.Calls.Count == 2 && previous.Calls.All(call => call[4] == "GET"), "matching code PR is not duplicated");
+    foreach (var status in new[] { "in_progress", "review" })
+    {
+        var check = Fixture(me, Ok("[" + CodePull(t) + "]"));
+        Check(await check.Gateway.CheckCodePullRequestAsync(project, t with { TaskStatus = status }, commit, default) == codeResult &&
+            check.Calls.Count == 2 && check.Calls[0].SequenceEqual(accountGet) && check.Calls[1].SequenceEqual(codeGet),
+            "exact code PR read-back is GET only in progress and review");
+    }
+}
+var missingCode = Fixture(me, Ok("[]"));
+Block(await missingCode.Gateway.CheckCodePullRequestAsync(project, codeTask, commit, default), "github_pull_request_missing", "absent PR lookup");
+Check(missingCode.Calls.Count == 2 && missingCode.Calls.All(call => call[4] == "GET"), "absent code PR lookup cannot create");
+var noAccount = Fixture(Ok("{\"id\":3,\"id\":4}"));
+Block(await noAccount.Gateway.CreateOrFindCodeAsync(project, codeTask, commit, default), "github_account_unconfirmed", "ambiguous GitHub account");
+Check(noAccount.Calls.Count == 1, "invalid account prevents POST");
+foreach (var badCode in new[] { CodePull(codeTask, parent: commit), CodePull(codeTask, headSha: baseCommit), CodePull(codeTask, account: 42),
+    CodePull(pilot), goodPr, CodePull(codeTask).Replace("\"draft\":false,", ""), CodePull(codeTask).Replace("\"open\"", "\"closed\""),
+    CodePull(codeTask).Replace(repository, "foreign/fork"), CodePull(codeTask).Replace("\"id\":72001002", "\"id\":72001002,\"id\":72001002") })
+{
+    var conflict = Fixture(me, Ok("[" + badCode + "]"));
+    Block(await conflict.Gateway.CreateOrFindCodeAsync(project, codeTask, commit, default), "github_pull_request_conflict", "wrong code PR evidence");
+    Check(conflict.Calls.Count == 2 && conflict.Calls.All(call => call[4] == "GET"), "conflict cannot issue POST");
+    var unmatched = Fixture(me, Ok("[]"), Ok(badCode));
+    Block(await unmatched.Gateway.CreateOrFindCodeAsync(project, codeTask, commit, default), "github_pull_request_creation_unconfirmed", "unconfirmed code PR");
+    Check(unmatched.Calls.Count == 3 && unmatched.Calls.Count(call => call[4] == "POST") == 1, "unconfirmed code POST never retried");
+}
+foreach (var badTask in new[] { task, codeTask with { WorkspaceAssigneeId = "foxy" }, codeTask with { Error = "blocked" },
+    pilot with { AssigneeId = "victor", WorkspaceAssigneeId = "victor" }, codeTask with { Branch = "main" } })
+{
+    var refused = Fixture();
+    Block(await refused.Gateway.CreateOrFindCodeAsync(project, badTask, commit, default), "github_publication_identity", "bad code PR task");
+    Check(refused.Calls.Count == 0, "invalid code task blocked before CLI");
+}
+Block(await Configure(true, null).CreateOrFindCodeAsync(project, codeTask, commit, default),
+    "github_code_publication_disabled", "separate code opt-in");
+Pass("scoped code publication, actor, exact base/head, read-only reconciliation, missing PR, conflicts and ambiguous POST");
+
 // Real PR review contract: all transport simulated; verify remote evidence rather than
 // trusting the publication row, a caller-provided summary, or a patch.
 const string reviewPath = "docs/github-publishing-policy.md";
@@ -505,4 +577,5 @@ var stalePreflight = Fixture();
 Check(!await stalePreflight.Gateway.CheckRevisionReviewHistoryAsync(project, task, newPublication, newDocument, [history[0]], default) &&
     stalePreflight.Calls.Count == 0, "history must end at current old publication head");
 Pass("V21 second correction and third same-PR COMMENT with every previous marker verified; stale/edited/duplicate/missing histories fail closed");
+await CodeReviewContract.RunAsync(project, pilot with { TaskStatus = "review" }, commit);
 Console.WriteLine("Offline GitHub PR contract complete. In-memory fixture only: no real CLI, auth, API, remote or approval was exercised.");

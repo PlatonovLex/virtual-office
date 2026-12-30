@@ -366,12 +366,13 @@ public sealed partial class OfficeStore
     }
 
     private static void SaveEngineeringPrReviewVerdict(SqliteConnection connection, SqliteTransaction tx,
-        RuntimeRunView run, EngineeringPrReviewView pr, EngineeringReviewVerdict verdict)
+        RuntimeRunView run, EngineeringPrReviewView pr, EngineeringReviewVerdict verdict, bool source = false)
     {
         // Model completion and its structured verdict are atomic. Publishing a
         // GitHub review is a separate durable operation, never done here.
-        using var cmd = Command(connection, tx, """
-            UPDATE engineering_pr_reviews SET status='verdict_ready',decision=$decision,summary=$summary,findings_json=$findings,updated_at=$now
+        var table = source ? "engineering_code_reviews" : "engineering_pr_reviews";
+        using var cmd = Command(connection, tx, $"""
+            UPDATE {table} SET status='verdict_ready',decision=$decision,summary=$summary,findings_json=$findings,updated_at=$now
             WHERE run_id=$run AND task_id=$task AND commit_sha=$commit AND pr_number=$number AND status='running'
             """, ("$decision", verdict.Decision), ("$summary", verdict.Summary), ("$findings", verdict.FindingsJson),
             ("$now", Now()), ("$run", run.Id), ("$task", pr.TaskId), ("$commit", pr.CommitSha), ("$number", pr.PrNumber));

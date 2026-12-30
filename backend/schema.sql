@@ -435,6 +435,73 @@ CREATE TRIGGER IF NOT EXISTS engineering_code_runs_immutable
 CREATE TRIGGER IF NOT EXISTS engineering_code_runs_no_delete
     BEFORE DELETE ON engineering_code_runs BEGIN SELECT RAISE(ABORT, 'Immutable scoped code run'); END;
 
+
+-- V25: A recovered reply is a separate, one-shot proposal. Original failure,
+-- timestamps, native run and token counters remain immutable.
+CREATE TABLE IF NOT EXISTS engineering_code_recoveries (
+    task_id TEXT PRIMARY KEY REFERENCES engineering_code_runs(task_id),
+    run_id TEXT NOT NULL UNIQUE REFERENCES engineering_code_runs(run_id),
+    status TEXT NOT NULL CHECK(status IN ('proposal_ready','applying','applied','blocked')),
+    changes_json TEXT NOT NULL CHECK(length(changes_json) BETWEEN 1 AND 80000),
+    proposal_sha256 TEXT NOT NULL CHECK(length(proposal_sha256)=64 AND proposal_sha256 NOT GLOB '*[^0-9a-f]*'),
+    error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    applied_at TEXT,
+    CHECK((status='blocked')=(error IS NOT NULL)),
+    CHECK((status='applied')=(applied_at IS NOT NULL))
+);
+CREATE TRIGGER IF NOT EXISTS code_recovery_insert BEFORE INSERT ON engineering_code_recoveries
+WHEN NEW.status<>'proposal_ready' OR NOT EXISTS (
+    SELECT 1 FROM engineering_code_runs c JOIN agent_runs r ON r.id=c.run_id
+    JOIN work_items w ON w.id=c.work_item_id
+    WHERE c.task_id=NEW.task_id AND c.run_id=NEW.run_id AND r.agent_id='foxy' AND r.status='failed'
+      AND w.status='blocked' AND c.status='blocked' AND c.changes_json IS NULL AND c.applied_at IS NULL
+) BEGIN SELECT RAISE(ABORT,'No eligible failed proposal'); END;
+CREATE TRIGGER IF NOT EXISTS code_recovery_update BEFORE UPDATE ON engineering_code_recoveries
+WHEN NEW.task_id<>OLD.task_id OR NEW.run_id<>OLD.run_id OR NEW.changes_json<>OLD.changes_json
+ OR NEW.proposal_sha256<>OLD.proposal_sha256 OR NEW.created_at<>OLD.created_at
+ OR NOT ((OLD.status='proposal_ready' AND NEW.status='applying') OR
+         (OLD.status='applying' AND NEW.status IN ('applied','blocked')))
+BEGIN SELECT RAISE(ABORT,'Immutable recovered proposal'); END;
+CREATE TRIGGER IF NOT EXISTS code_recovery_no_delete BEFORE DELETE ON engineering_code_recoveries
+BEGIN SELECT RAISE(ABORT,'Immutable recovered proposal'); END;
+CREATE VIEW IF NOT EXISTS engineering_code_current AS
+SELECT c.task_id,c.client_id,c.workspace_id,c.run_id,c.project_fingerprint,c.branch,c.base_commit,c.work_item_id,
+    c.baselines_json,c.created_at,COALESCE(r.status,c.status) AS status,COALESCE(r.changes_json,c.changes_json) AS changes_json,
+    COALESCE(r.proposal_sha256,c.proposal_sha256) AS proposal_sha256,COALESCE(r.updated_at,c.updated_at) AS updated_at,
+    CASE WHEN r.run_id IS NULL THEN c.error ELSE r.error END AS error, COALESCE(r.applied_at,c.applied_at) AS applied_at,
+    r.run_id IS NOT NULL AS recovered
+FROM engineering_code_runs c LEFT JOIN engineering_code_recoveries r ON c.task_id=r.task_id AND c.run_id=r.run_id;
+
+CREATE TABLE IF NOT EXISTS engineering_code_publications (
+    task_id TEXT PRIMARY KEY REFERENCES engineering_code_runs(task_id),
+    run_id TEXT NOT NULL UNIQUE REFERENCES engineering_code_runs(run_id),
+    proposal_sha256 TEXT NOT NULL CHECK(length(proposal_sha256)=64 AND proposal_sha256 NOT GLOB '*[^0-9a-f]*'),
+    status TEXT NOT NULL CHECK(status IN ('publishing','published','blocked')),
+    commit_sha TEXT CHECK(commit_sha IS NULL OR (length(commit_sha)=40 AND commit_sha NOT GLOB '*[^0-9a-f]*')),
+    pr_number INTEGER UNIQUE CHECK(pr_number IS NULL OR pr_number>0),
+    error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    CHECK((status='blocked')=(error IS NOT NULL)),
+    CHECK((status='published')=(pr_number IS NOT NULL)),
+    CHECK(pr_number IS NULL OR commit_sha IS NOT NULL)
+);
+CREATE TRIGGER IF NOT EXISTS code_publication_insert BEFORE INSERT ON engineering_code_publications
+WHEN NEW.status<>'publishing' OR NEW.commit_sha IS NOT NULL OR NOT EXISTS (
+    SELECT 1 FROM engineering_code_current c WHERE c.task_id=NEW.task_id AND c.run_id=NEW.run_id
+      AND c.proposal_sha256=NEW.proposal_sha256 AND c.status='applied'
+) BEGIN SELECT RAISE(ABORT,'No matching applied proposal'); END;
+CREATE TRIGGER IF NOT EXISTS code_publication_update BEFORE UPDATE ON engineering_code_publications
+WHEN NEW.task_id<>OLD.task_id OR NEW.run_id<>OLD.run_id OR NEW.proposal_sha256<>OLD.proposal_sha256
+ OR NEW.created_at<>OLD.created_at OR OLD.status<>'publishing'
+ OR (OLD.commit_sha IS NOT NULL AND NEW.commit_sha IS NOT OLD.commit_sha)
+ OR (NEW.status='published' AND OLD.commit_sha IS NULL)
+BEGIN SELECT RAISE(ABORT,'Immutable code publication'); END;
+CREATE TRIGGER IF NOT EXISTS code_publication_no_delete BEFORE DELETE ON engineering_code_publications
+BEGIN SELECT RAISE(ABORT,'Immutable code publication'); END;
+
 -- V16: one independent Steve review of the exact, already applied V15 document.
 -- A preflight block has no provider run. Once claimed, the hidden task, work
 -- item and run are all referenced; never reuse a review for another hash.
@@ -762,3 +829,146 @@ CREATE TRIGGER IF NOT EXISTS engineering_document_revisions_exact_lineage
               AND prev.commit_sha=NEW.previous_commit AND prev.review_id=NEW.previous_review_id
               AND prev.steve_run_id=NEW.previous_review_run_id AND prev.document_sha256=NEW.previous_document_sha256))
     BEGIN SELECT RAISE(ABORT,'Invalid correction predecessor or campaign'); END;
+
+-- V26. An explicit grant is bound to one already verified source publication.
+-- No startup scan of unrelated PRs, provider retries or GitHub write replays.
+-- V27. Bounded source corrections. Original proposal and publication stay immutable.
+CREATE TABLE IF NOT EXISTS engineering_code_rounds (
+    task_id TEXT NOT NULL REFERENCES engineering_code_publications(task_id),
+    number INTEGER NOT NULL CHECK(number BETWEEN 1 AND 3),
+    previous_commit TEXT NOT NULL CHECK(length(previous_commit)=40 AND previous_commit NOT GLOB '*[^0-9a-f]*'),
+    author_task_id TEXT UNIQUE REFERENCES tasks(id),
+    status TEXT NOT NULL CHECK(status IN ('queued','authoring','proposed','committing','pushing','reviewing','commented','blocked','escalated')),
+    work_item_id TEXT UNIQUE REFERENCES work_items(id),
+    author_run_id TEXT UNIQUE REFERENCES agent_runs(id),
+    changes_json TEXT CHECK(changes_json IS NULL OR (length(changes_json)<=80000 AND json_valid(changes_json))),
+    proposal_sha256 TEXT CHECK(proposal_sha256 IS NULL OR (length(proposal_sha256)=64 AND proposal_sha256 NOT GLOB '*[^0-9a-f]*')),
+    commit_sha TEXT UNIQUE CHECK(commit_sha IS NULL OR (length(commit_sha)=40 AND commit_sha NOT GLOB '*[^0-9a-f]*' AND commit_sha<>previous_commit)),
+    error TEXT CHECK(error IS NULL OR length(error) BETWEEN 1 AND 500),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(task_id,number),
+    UNIQUE(task_id,previous_commit),
+    CHECK((status='blocked')=(error IS NOT NULL)),
+    CHECK((author_run_id IS NULL)=(work_item_id IS NULL) AND (work_item_id IS NULL)=(author_task_id IS NULL)),
+    CHECK((changes_json IS NULL)=(proposal_sha256 IS NULL)),
+    CHECK(status='blocked' OR (status='queued')=(author_run_id IS NULL)),
+    CHECK(status='blocked' OR (status IN ('queued','authoring'))=(changes_json IS NULL)),
+    CHECK(status='blocked' OR (status IN ('pushing','reviewing','commented','escalated'))=(commit_sha IS NOT NULL)),
+    CHECK(status<>'escalated' OR number=3)
+);
+CREATE TRIGGER IF NOT EXISTS code_round_start BEFORE INSERT ON engineering_code_rounds
+WHEN NEW.status<>'queued' OR NOT EXISTS(SELECT 1 FROM engineering_code_reviews r JOIN tasks t ON t.id=r.task_id
+    WHERE r.task_id=NEW.task_id AND t.status='in_progress' AND r.round_number=NEW.number-1
+    AND r.commit_sha=NEW.previous_commit AND r.status='commented' AND r.decision='changes_requested')
+    OR EXISTS(SELECT 1 FROM engineering_code_rounds WHERE task_id=NEW.task_id AND number>=NEW.number)
+BEGIN SELECT RAISE(ABORT,'A confirmed change request is required'); END;
+CREATE TRIGGER IF NOT EXISTS code_round_fence BEFORE UPDATE ON engineering_code_rounds
+WHEN OLD.task_id<>NEW.task_id OR OLD.number<>NEW.number OR OLD.previous_commit<>NEW.previous_commit OR OLD.created_at<>NEW.created_at
+    OR (OLD.status<>'queued' AND (OLD.author_task_id IS NOT NEW.author_task_id OR OLD.work_item_id IS NOT NEW.work_item_id OR OLD.author_run_id IS NOT NEW.author_run_id))
+    OR (OLD.status<>'authoring' AND (OLD.changes_json IS NOT NEW.changes_json OR OLD.proposal_sha256 IS NOT NEW.proposal_sha256))
+    OR (OLD.status<>'committing' AND OLD.commit_sha IS NOT NEW.commit_sha)
+    OR NOT ((OLD.status='queued' AND NEW.status IN ('authoring','blocked'))
+        OR (OLD.status='authoring' AND NEW.status IN ('proposed','blocked'))
+        OR (OLD.status='proposed' AND NEW.status IN ('committing','blocked'))
+        OR (OLD.status='committing' AND NEW.status IN ('pushing','blocked'))
+        OR (OLD.status='pushing' AND NEW.status IN ('reviewing','blocked'))
+        OR (OLD.status='reviewing' AND NEW.status IN ('commented','escalated','blocked')))
+BEGIN SELECT RAISE(ABORT,'Invalid source correction transition'); END;
+CREATE TRIGGER IF NOT EXISTS code_round_keep BEFORE DELETE ON engineering_code_rounds
+BEGIN SELECT RAISE(ABORT,'Source correction history is immutable'); END;
+
+CREATE TABLE IF NOT EXISTS engineering_code_reviews (
+    task_id TEXT NOT NULL REFERENCES engineering_code_publications(task_id),
+    workspace_id TEXT NOT NULL REFERENCES engineering_tasks(workspace_id),
+    code_run_id TEXT NOT NULL REFERENCES engineering_code_runs(run_id),
+    proposal_sha256 TEXT NOT NULL CHECK(length(proposal_sha256)=64 AND proposal_sha256 NOT GLOB '*[^0-9a-f]*'),
+    commit_sha TEXT NOT NULL CHECK(length(commit_sha)=40 AND commit_sha NOT GLOB '*[^0-9a-f]*'),
+    pr_number INTEGER NOT NULL CHECK(pr_number BETWEEN 1 AND 2147483647),
+    review_task_id TEXT UNIQUE REFERENCES tasks(id),
+    work_item_id TEXT UNIQUE REFERENCES work_items(id),
+    run_id TEXT UNIQUE REFERENCES agent_runs(id),
+    status TEXT NOT NULL CHECK(status IN ('queued','running','verdict_ready','posting','commented','blocked')),
+    decision TEXT CHECK(decision IS NULL OR decision IN ('approve','changes_requested')),
+    summary TEXT CHECK(summary IS NULL OR length(trim(summary)) BETWEEN 1 AND 1200),
+    findings_json TEXT CHECK(findings_json IS NULL OR length(findings_json) BETWEEN 2 AND 3500),
+    error TEXT CHECK(error IS NULL OR length(trim(error)) BETWEEN 1 AND 500),
+    review_id INTEGER UNIQUE CHECK(review_id IS NULL OR review_id BETWEEN 1 AND 9007199254740991),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    round_number INTEGER NOT NULL DEFAULT 0 CHECK(round_number BETWEEN 0 AND 3),
+    auto_correct INTEGER NOT NULL DEFAULT 0 CHECK(auto_correct IN (0,1)),
+    PRIMARY KEY(task_id,round_number),
+    UNIQUE(task_id,commit_sha),
+    CHECK((review_task_id IS NULL)=(work_item_id IS NULL) AND (work_item_id IS NULL)=(run_id IS NULL)),
+    CHECK(status='blocked' OR (status='queued')=(run_id IS NULL)),
+    CHECK((status='blocked')=(error IS NOT NULL)),
+    CHECK((decision IS NULL)=(summary IS NULL) AND (summary IS NULL)=(findings_json IS NULL)),
+    CHECK(decision IS NULL OR run_id IS NOT NULL),
+    CHECK(status='blocked' OR (status IN ('queued','running'))=(decision IS NULL)),
+    CHECK(findings_json IS NULL OR CASE WHEN json_valid(findings_json) THEN
+        json_type(findings_json)='array' AND json_array_length(findings_json) BETWEEN 0 AND 8 AND
+        ((decision='approve')=(json_array_length(findings_json)=0)) ELSE 0 END),
+    CHECK((status='commented')=(review_id IS NOT NULL))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_code_review_active ON engineering_code_reviews((1)) WHERE status IN ('running','posting');
+CREATE TRIGGER IF NOT EXISTS engineering_code_review_grant BEFORE INSERT ON engineering_code_reviews
+WHEN NEW.status<>'queued' OR EXISTS(SELECT 1 FROM engineering_code_reviews WHERE (task_id=NEW.task_id AND round_number>=NEW.round_number) OR (task_id<>NEW.task_id AND pr_number=NEW.pr_number))
+    OR NOT EXISTS(SELECT 1 FROM engineering_code_publications p JOIN engineering_code_current c USING(task_id)
+            JOIN tasks t ON t.id=p.task_id JOIN engineering_peer_assignments a ON a.task_id=p.task_id
+        WHERE p.task_id=NEW.task_id AND p.status='published' AND c.status='applied' AND t.status='review'
+            AND t.assignee_id=a.author_id AND a.author_id<>a.reviewer_id AND c.workspace_id=NEW.workspace_id
+            AND c.run_id=NEW.code_run_id AND p.run_id=c.run_id AND (NEW.round_number<>0 OR (p.proposal_sha256=NEW.proposal_sha256 AND p.commit_sha=NEW.commit_sha))
+            AND c.proposal_sha256=p.proposal_sha256 AND p.pr_number=NEW.pr_number)
+    OR (NEW.round_number>0 AND NOT EXISTS(SELECT 1 FROM engineering_code_rounds d WHERE d.task_id=NEW.task_id
+            AND d.number=NEW.round_number AND d.status='reviewing' AND d.proposal_sha256=NEW.proposal_sha256 AND d.commit_sha=NEW.commit_sha))
+BEGIN SELECT RAISE(ABORT,'Invalid code review publication'); END;
+CREATE TRIGGER IF NOT EXISTS engineering_code_review_fence BEFORE UPDATE ON engineering_code_reviews
+WHEN OLD.auto_correct<>NEW.auto_correct OR OLD.round_number<>NEW.round_number OR OLD.task_id<>NEW.task_id OR OLD.workspace_id<>NEW.workspace_id OR OLD.code_run_id<>NEW.code_run_id
+    OR OLD.commit_sha<>NEW.commit_sha OR OLD.pr_number<>NEW.pr_number OR OLD.proposal_sha256<>NEW.proposal_sha256
+    OR OLD.created_at<>NEW.created_at
+    OR (OLD.status<>'queued' AND (OLD.review_task_id IS NOT NEW.review_task_id OR OLD.work_item_id IS NOT NEW.work_item_id OR OLD.run_id IS NOT NEW.run_id))
+    OR (OLD.status<>'running' AND (OLD.decision IS NOT NEW.decision OR OLD.summary IS NOT NEW.summary OR OLD.findings_json IS NOT NEW.findings_json))
+    OR NOT ((OLD.status='queued' AND NEW.status IN ('running','blocked'))
+        OR (OLD.status='running' AND NEW.status IN ('verdict_ready','blocked'))
+        OR (OLD.status='verdict_ready' AND NEW.status IN ('posting','blocked'))
+        OR (OLD.status='posting' AND NEW.status IN ('commented','blocked')))
+BEGIN SELECT RAISE(ABORT,'Invalid code review transition'); END;
+CREATE TRIGGER IF NOT EXISTS engineering_code_review_keep BEFORE DELETE ON engineering_code_reviews
+BEGIN SELECT RAISE(ABORT,'Code review history is immutable'); END;
+
+CREATE TABLE IF NOT EXISTS engineering_code_qa (
+    task_id TEXT NOT NULL,
+    commit_sha TEXT NOT NULL,
+    card_id TEXT NOT NULL UNIQUE REFERENCES tasks(id),
+    work_item_id TEXT UNIQUE REFERENCES work_items(id),
+    run_id TEXT UNIQUE REFERENCES agent_runs(id),
+    status TEXT NOT NULL CHECK(status IN ('waiting','queued','running','blocked','passed','defect','inconclusive')),
+    evidence TEXT,
+    report TEXT CHECK(report IS NULL OR json_valid(report)),
+    error TEXT,
+    changed_head TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(task_id,commit_sha),
+    FOREIGN KEY(task_id,commit_sha) REFERENCES engineering_code_reviews(task_id,commit_sha),
+    CHECK((work_item_id IS NULL)=(run_id IS NULL)),
+    CHECK((status IN ('waiting','blocked'))=(error IS NOT NULL)),
+    CHECK((status IN ('passed','defect','inconclusive'))=(report IS NOT NULL)),
+    CHECK(status='blocked' OR (status IN ('waiting','queued'))=(run_id IS NULL))
+);
+CREATE TRIGGER IF NOT EXISTS code_qa_grant BEFORE INSERT ON engineering_code_qa
+WHEN NEW.status NOT IN ('waiting','queued') OR NOT EXISTS (
+    SELECT 1 FROM engineering_code_reviews r JOIN tasks t ON t.id=NEW.card_id
+    WHERE r.task_id=NEW.task_id AND r.commit_sha=NEW.commit_sha AND r.status='commented'
+    AND r.decision='approve' AND r.review_id IS NOT NULL AND t.assignee_id='luis')
+BEGIN SELECT RAISE(ABORT,'QA requires a confirmed code review'); END;
+CREATE TRIGGER IF NOT EXISTS code_qa_identity BEFORE UPDATE ON engineering_code_qa
+WHEN OLD.task_id<>NEW.task_id OR OLD.commit_sha<>NEW.commit_sha OR OLD.card_id<>NEW.card_id
+    OR (OLD.run_id IS NOT NULL AND (OLD.run_id IS NOT NEW.run_id OR OLD.work_item_id IS NOT NEW.work_item_id OR OLD.evidence IS NOT NEW.evidence))
+    OR (OLD.status IN ('passed','defect','inconclusive','blocked') AND
+        (OLD.report IS NOT NEW.report OR OLD.status<>NEW.status OR OLD.error IS NOT NEW.error))
+    OR (OLD.status='running' AND NEW.status NOT IN ('passed','defect','inconclusive','blocked'))
+    OR OLD.changed_head IS NOT NULL
+BEGIN SELECT RAISE(ABORT,'QA evidence is immutable'); END;
+CREATE TRIGGER IF NOT EXISTS code_qa_keep BEFORE DELETE ON engineering_code_qa
+BEGIN SELECT RAISE(ABORT,'QA history is immutable'); END;

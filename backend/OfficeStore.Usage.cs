@@ -62,10 +62,10 @@ public sealed partial class OfficeStore
             using (var cmd = Command(connection, tx, """
                 WITH attempts AS (
                     SELECT id, agent_id, runtime_id FROM agent_runs
-                    WHERE runtime_id IN ($claude,$codex,$kitty,$sam,$victor,$foxy) AND status<>'running'
+                    WHERE runtime_id IN ($claude,$codex,$kitty,$sam,$victor,$foxy,$luis) AND status<>'running'
                       AND created_at >= $from AND created_at < $to
                 ), bindings AS (
-                    SELECT id AS agent_id,runtime_id FROM agents WHERE runtime_id IN ($claude,$codex,$kitty,$sam,$victor,$foxy)
+                    SELECT id AS agent_id,runtime_id FROM agents WHERE runtime_id IN ($claude,$codex,$kitty,$sam,$victor,$foxy,$luis)
                     UNION SELECT agent_id,runtime_id FROM attempts
                 )
                 SELECT b.agent_id,a.name,b.runtime_id,r.id,u.total_tokens,
@@ -76,7 +76,7 @@ public sealed partial class OfficeStore
                 LEFT JOIN agent_run_usage u ON u.run_id=r.id
                 ORDER BY a.rowid,b.runtime_id,r.id
                 """, ("$claude", RuntimeBindings.Claude), ("$codex", RuntimeBindings.Codex),
-                    ("$kitty", RuntimeBindings.KittyCodex), ("$sam", RuntimeBindings.SamClaude), ("$victor", RuntimeBindings.VictorCodex), ("$foxy", RuntimeBindings.FoxyClaude), ("$from", from), ("$to", to)))
+                    ("$kitty", RuntimeBindings.KittyCodex), ("$sam", RuntimeBindings.SamClaude), ("$victor", RuntimeBindings.VictorCodex), ("$foxy", RuntimeBindings.FoxyClaude), ("$luis", RuntimeBindings.LuisCodex), ("$from", from), ("$to", to)))
             using (var reader = cmd.ExecuteReader())
             {
                 while (reader.Read())

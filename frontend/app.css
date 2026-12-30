@@ -192,6 +192,12 @@ body:has(.employee-dialog[open]){overflow:hidden}
 .engineering-field dt{color:var(--muted)}.engineering-field dd{margin:0;overflow-wrap:anywhere}
 .engineering-result{background:#f4f6ef;border-radius:9px;padding:12px;display:grid;gap:12px}
 .engineering-result p{margin:0;overflow-wrap:anywhere}
+.engineering-code-review{display:grid;gap:10px;min-width:0;padding:14px;background:var(--paper);border:1px solid var(--line);border-radius:10px}
+.engineering-code-review h4{margin:0;font-size:15px}
+.engineering-code-cycle{display:flex;align-items:flex-start;gap:10px;font-size:13px;line-height:1.5;cursor:pointer}
+.engineering-code-cycle input{flex:none;width:16px;height:16px;margin:2px 0 0;accent-color:var(--green)}
+#engineering-task-detail .button{white-space:normal;text-align:center}
+#engineering-task-detail summary{cursor:pointer;overflow-wrap:anywhere}
 .engineering-pr-review[hidden]{display:none}
 .engineering-revision[hidden]{display:none}
 .engineering-revision-preview{border:1px solid var(--line);border-radius:8px;padding:8px 10px;background:#fffefa;min-width:0}

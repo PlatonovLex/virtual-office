@@ -20,6 +20,7 @@ builder.Services.AddSingleton<IAgentExecutionAdapter, DeterministicExecutionAdap
 builder.Services.AddSingleton(sp => new ClaudeRuntimeCapability(ClaudeCodeRuntimeAdapter.TryCreate(sp.GetRequiredService<IConfiguration>())));
 builder.Services.AddSingleton(sp => new CodexRuntimeCapability(CodexCliRuntimeAdapter.TryCreate(sp.GetRequiredService<IConfiguration>())));
 builder.Services.AddSingleton(sp => new KittyCodexRuntimeCapability(CodexCliRuntimeAdapter.TryCreate(sp.GetRequiredService<IConfiguration>(), kitty: true)));
+builder.Services.AddSingleton(sp => new LuisCodexRuntimeCapability(CodexCliRuntimeAdapter.TryCreate(sp.GetRequiredService<IConfiguration>(), luis: true)));
 builder.Services.AddSingleton(sp => new VictorCodexRuntimeCapability(CodexCliRuntimeAdapter.TryCreate(sp.GetRequiredService<IConfiguration>(), victor: true)));
 builder.Services.AddSingleton(sp => new SamClaudeRuntimeCapability(ClaudeCodeRuntimeAdapter.TryCreate(sp.GetRequiredService<IConfiguration>(), sam: true)));
 builder.Services.AddSingleton(sp => new FoxyClaudeRuntimeCapability(ClaudeCodeRuntimeAdapter.TryCreate(sp.GetRequiredService<IConfiguration>(), foxy: true)));
@@ -94,6 +95,7 @@ app.Use(async (context, next) =>
     }
     else if (context.Request.Path.StartsWithSegments("/api/runtime/claude") || context.Request.Path.StartsWithSegments("/api/runtime/codex") ||
         context.Request.Path.StartsWithSegments("/api/runtime/kitty-codex") || context.Request.Path.StartsWithSegments("/api/runtime/sam-claude") ||
+        context.Request.Path.StartsWithSegments("/api/runtime/luis-codex") ||
         context.Request.Path.StartsWithSegments("/api/runtime/victor-codex") || context.Request.Path.StartsWithSegments("/api/runtime/foxy-claude") ||
         context.Request.Path.StartsWithSegments("/api/chat") ||
         (HttpMethods.IsPost(context.Request.Method) && context.Request.Path.StartsWithSegments("/api/consultations")))
@@ -116,7 +118,7 @@ else
     app.MapGet("/", () => Results.Ok(new { name = "Virtual Office", mode = "demo", office = "/api/office" }));
 }
 
-app.MapGet("/api/health", () => Results.Ok(new { status = "ok", mode = "demo", build = "V8.19", managedInstance, pid = Environment.ProcessId }));
+app.MapGet("/api/health", () => Results.Ok(new { status = "ok", mode = "demo", build = "V8.23", managedInstance, pid = Environment.ProcessId }));
 app.MapGet("/api/office", () => store.Snapshot());
 app.MapGet("/api/usage", (string? period) => store.ReportUsage(period));
 // The bounded discussion is launched only by an explicit local JSON POST.
@@ -168,12 +170,23 @@ app.MapPost("/api/engineering/projects/{id}/preflight", async (string id, Engine
 app.MapGet("/api/engineering/capabilities", (EngineeringWorkspaceProvisioner workspaces, EngineeringDocumentGateway documents, EngineeringCodeGateway code, GitHubPullRequestGateway github) =>
     Results.Ok(new { workspaceCreationEnabled = workspaces.Enabled, backlogBindingEnabled = true,
         codeEngineering = runtime.EngineeringCodeCapability(code),
+        codePublication = runtime.CodePublicationCapability(code, github),
+        codeQa = runtime.CodeQaCapability(github),
+        codeReview = runtime.CodePublicationCapability(code, github),
         documentEngineering = runtime.EngineeringDocumentCapability(documents),
         documentReview = runtime.EngineeringReviewCapability(documents),
         documentPublication = runtime.EngineeringPublicationCapability(documents, github),
         documentPrReview = runtime.EngineeringPrReviewCapability(documents, github),
         documentRevision = runtime.EngineeringRevisionCapability(documents, github) }));
 app.MapGet("/api/engineering/tasks/{id}", (string id) => Results.Ok(store.GetEngineeringTask(id)));
+app.MapPost("/api/engineering/tasks/{id}/code/qa", async (string id, QueueQaRequest request, GitHubPullRequestGateway github, IHubContext<OfficeHub> hub) =>
+{
+    var cap = runtime.CodeQaCapability(github);
+    if (!cap.Available) throw new OfficeApiException(409, cap.Reason!);
+    var qa = store.QueueCodeQa(id, request.ExpectedCommit);
+    await Notify(hub, app.Logger);
+    return Results.Ok(qa);
+});
 app.MapGet("/api/engineering/tasks/{id}/code", (string id) => Results.Ok(new { code = store.GetEngineeringCode(id) }));
 app.MapPost("/api/engineering/tasks/{id}/code/propose", async (string id, JsonElement request,
     EngineeringProjectRegistry projects, EngineeringCodeGateway code, CancellationToken ct) =>
@@ -194,6 +207,43 @@ app.MapPost("/api/engineering/tasks/{id}/code/propose", async (string id, JsonEl
     var task = store.GetEngineeringTask(id);
     return Results.Ok(await runtime.ProposeEngineeringCodeAsync(id, client.ToString("D"),
         request.GetProperty("expectedWorkspaceId").GetString()!, paths, projects.Get(task.ProjectId), code, ct));
+});
+app.MapPost("/api/engineering/tasks/{id}/code/recover", async (string id, JsonElement request,
+    EngineeringProjectRegistry projects, EngineeringCodeGateway code, IConfiguration settings, CancellationToken ct) =>
+{
+    var fields = ReadEngineeringFields(request, "expectedWorkspaceId", "runId");
+    if (!IsEngineeringHex(id, 32) || !IsEngineeringHex(fields["expectedWorkspaceId"], 32) || !IsEngineeringHex(fields["runId"], 32))
+        throw new OfficeApiException(400, "Укажите рабочую копию и исходный запуск.");
+    var task = store.GetEngineeringTask(id);
+    return Results.Ok(await runtime.RecoverCodeAsync(id, fields["expectedWorkspaceId"], fields["runId"],
+        projects.Get(task.ProjectId), code, settings["VirtualOffice:FoxyClaude:ConfigDirectory"], ct));
+});
+foreach (var step in new[] { "review", "review-cycle", "correct" })
+app.MapPost("/api/engineering/tasks/{id}/code/" + step, async (string id, JsonElement request,
+    EngineeringProjectRegistry projects, EngineeringCodeGateway code, GitHubPullRequestGateway github) =>
+{
+    var fields = ReadEngineeringFields(request, "expectedWorkspaceId", "runId", "expectedProposalSha256", "expectedCommit", "prNumber");
+    if (!IsEngineeringHex(id, 32) || !IsEngineeringHex(fields["expectedWorkspaceId"], 32) ||
+        !IsEngineeringHex(fields["runId"], 32) || !IsEngineeringHex(fields["expectedProposalSha256"], 64) ||
+        !IsEngineeringHex(fields["expectedCommit"], 40) ||
+        !int.TryParse(fields["prNumber"], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var pr) ||
+        pr <= 0 || fields["prNumber"][0] == '0')
+        throw new OfficeApiException(400, "Укажите рабочую копию, запуск, SHA-256, коммит и номер PR.");
+    var task = store.GetEngineeringTask(id);
+    return Results.Ok(await runtime.RequestCodeReviewAsync(projects.Get(task.ProjectId), code, github, id,
+        fields["expectedWorkspaceId"], fields["runId"], fields["expectedProposalSha256"], fields["expectedCommit"], pr, step));
+});
+foreach (var action in new[] { "publish", "publish-and-review", "publish-and-review-cycle" })
+app.MapPost("/api/engineering/tasks/{id}/code/" + action, async (string id, JsonElement request,
+    EngineeringProjectRegistry projects, EngineeringCodeGateway code, GitHubPullRequestGateway github, CancellationToken ct) =>
+{
+    var fields = ReadEngineeringFields(request, "expectedWorkspaceId", "runId", "expectedProposalSha256");
+    if (!IsEngineeringHex(id, 32) || !IsEngineeringHex(fields["expectedWorkspaceId"], 32) ||
+        !IsEngineeringHex(fields["runId"], 32) || !IsEngineeringHex(fields["expectedProposalSha256"], 64))
+        throw new OfficeApiException(400, "Укажите рабочую копию, запуск и SHA-256 применённого предложения.");
+    var task = store.GetEngineeringTask(id);
+    return Results.Ok(await runtime.PublishCodeAsync(id, fields["expectedWorkspaceId"], fields["runId"],
+        fields["expectedProposalSha256"], projects.Get(task.ProjectId), code, github, ct, action != "publish", action == "publish-and-review-cycle"));
 });
 app.MapPost("/api/engineering/tasks/{id}/code/apply", async (string id, JsonElement request,
     EngineeringProjectRegistry projects, EngineeringCodeGateway code, CancellationToken ct) =>
@@ -475,6 +525,14 @@ app.MapPost("/api/runtime/victor-codex/bind", async (ClaudeBindRequest request, 
 });
 app.MapPost("/api/runtime/victor-codex/step", async (RuntimeStepRequest request, CancellationToken cancellationToken) =>
     Results.Ok(new RuntimeStepResponse(await runtime.ProductEmployeeStepAsync(request.WorkItemId, RuntimeBindings.VictorCodex, cancellationToken))));
+app.MapPost("/api/runtime/luis-codex/bind", async (ClaudeBindRequest request, IHubContext<OfficeHub> hub) =>
+{
+    var agent = runtime.BindProductEmployee(request.AgentId, RuntimeBindings.LuisCodex);
+    await Notify(hub, app.Logger);
+    return Results.Ok(agent);
+});
+app.MapPost("/api/runtime/luis-codex/step", async (RuntimeStepRequest request, CancellationToken cancellationToken) =>
+    Results.Ok(new RuntimeStepResponse(await runtime.ProductEmployeeStepAsync(request.WorkItemId, RuntimeBindings.LuisCodex, cancellationToken))));
 app.MapPost("/api/runtime/sam-claude/bind", async (ClaudeBindRequest request, IHubContext<OfficeHub> hub) =>
 {
     var agent = runtime.BindProductEmployee(request.AgentId, RuntimeBindings.SamClaude);

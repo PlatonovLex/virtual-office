@@ -54,7 +54,7 @@ public sealed partial class OfficeStore
                 throw Conflict("Карточка уже привязана к проекту; изменить её этим действием нельзя.");
             }
             var role = Scalar(connection, tx, "SELECT role FROM agents WHERE id=$agent", ("$agent", task.AssigneeId)) as string;
-            if (!string.Equals(task.UpdatedAt, expectedUpdatedAt, StringComparison.Ordinal) || task.Status != "backlog" ||
+            if (IsQaCard(connection, tx, taskId) || !string.Equals(task.UpdatedAt, expectedUpdatedAt, StringComparison.Ordinal) || task.Status != "backlog" ||
                 role is not ("Developer" or "Tech Lead") || IsOwnerChatTask(connection, tx, taskId) ||
                 IsTeamWorkTask(connection, tx, taskId) ||
                 Scalar(connection, tx, "SELECT id FROM work_items WHERE task_id=$task", ("$task", taskId)) is not null)

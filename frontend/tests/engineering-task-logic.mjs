@@ -9,7 +9,7 @@ const ids = ['task-project', 'engineering-task-dialog', 'engineering-task-subtit
   'engineering-task-detail', 'engineering-task-notice', 'engineering-task-refresh', 'engineering-task-prepare'];
 for (const id of ids) assert.equal(html.split('id="' + id + '"').length, 2);
 assert.match(html, /src="engineering-task\.js"/);
-assert.match(app, /!t\.projectId&&!t\.teamWorkId&&!enqueued\.has/);
+assert.match(app, /!t\.projectId&&!t\.teamWorkId&&!t\.codeQa&&!enqueued\.has/);
 assert.match(app, /!task\.projectId\|\|s!=="done"/);
 assert.doesNotMatch(source, /\b(?:localStorage|sessionStorage|innerHTML|insertAdjacentHTML|eval)\b/);
 
@@ -974,3 +974,349 @@ await context.openEngineeringTask(codeTask.taskId,'Invalid reviewer');
 assert.equal(find(details,'Применить к отдельной рабочей копии'),undefined);
 assert.equal(posts().length,codeBefore+2);assert.equal(replies.length,0);dialog.close();
 console.log('PASS scoped-code UI: disabled capability, explicit paths, separate digest-bound apply, self-review refused, no automatic PR.');
+
+// Recover, apply and publish are three distinct explicit actions on one pinned attempt.
+{
+  const t = {...codeTask, taskId:'92'.repeat(16),branch:'vo/task-'+'92'.repeat(16),taskStatus:'in_progress',
+    assigneeId:'foxy',workspaceAssigneeId:'foxy'};
+  const cap = {...codeCap,codePublication:{available:true,busy:false}};
+  const recovered = {...codeProposal,taskId:t.taskId,authorId:'foxy',reviewerId:'victor',canRecover:false,recovered:true,publication:null};
+  const failed = {...recovered,status:'blocked',changes:null,proposalSha256:null,error:'Ответ не принят',canRecover:true,recovered:false};
+  const local = {...recovered,status:'applied'};
+  const pr = {status:'published',commitSha:'1'.repeat(40),pullRequestNumber:84,
+    pullRequestUrl:'https://github.com/PlatonovLex/virtual-office/pull/84',error:null};
+  const published = {...local,publication:pr};
+  const review = {...t,taskStatus:'review'};
+  const responses = (code,task=t,settings=cap) => [reply(task),reply(settings),reply({code}),reply({document:null})];
+  const open = async (...args) => {
+    replies.push(...responses(...args));
+    await context.openEngineeringTask(t.taskId,'Foxy task');
+  };
+  const restore = () => find(details,'Восстановить ответ без запроса AI');
+  const apply = () => find(details,'Применить к отдельной рабочей копии');
+  const publish = () => find(details,'Опубликовать ветку и открыть PR');
+  const links = () => tags(details,'a');
+  const intent = {expectedWorkspaceId:t.workspaceId,runId:failed.runId};
+  const approved = {...intent,expectedProposalSha256:local.proposalSha256};
+  const initial = posts().length;
+  const assertLast = (count,action,payload) => {
+    assert.equal(posts().length,initial+count);
+    assert.equal(posts().at(-1).path,'/api/engineering/tasks/'+t.taskId+'/code/'+action);
+    assert.deepEqual(JSON.parse(posts().at(-1).options.body),payload);
+  };
+  await open({...failed,canRecover:false});
+  assert.equal(restore(),undefined);
+  await open(failed);
+  assert.equal(apply(),undefined);assert.equal(publish(),undefined);
+  const first=restore();assert.ok(first&&!first.disabled);
+  const finishRecovery = delayed();
+  first.click();first.click();assertLast(1,'recover',intent);
+  assert.match(notice.textContent,/без обращения к AI/);
+  replies.push(...responses(recovered));
+  finishRecovery(reply(recovered));await settle();
+  assert.doesNotMatch(notice.textContent,/Некорректное/);
+  assert.match(details.textContent,/восстановлен без повторного запроса AI.*export const answer = 2;/);
+  assert.equal(restore(),undefined);assert.equal(publish(),undefined);
+  first.click();assertLast(1,'recover',intent);
+  replies.push(reply(local),...responses(local));
+  apply().click();await settle();assertLast(2,'apply',approved);
+  assert.equal(apply(),undefined);assert.ok(publish()&&!publish().disabled);
+  const publishOnce=publish();
+  const finishPublish=delayed();
+  publishOnce.click();publishOnce.click();assertLast(3,'publish',approved);
+  assert.equal(links().length,0);
+  replies.push(...responses(published,review));
+  finishPublish(reply(published));await settle();
+  assert.equal(notice.textContent,'');assert.equal(publish(),undefined);
+  assert.match(details.textContent,/Ожидается независимое ревью.*victor/);
+  assert.equal(links().length,1);assert.equal(links()[0].href,pr.pullRequestUrl);
+  assert.equal(links()[0].target,'_blank');assert.equal(links()[0].rel,'noopener noreferrer');
+  await open(published,t);assert.equal(links().length,0);
+  await open(local,t,{...cap,codePublication:{available:false,reason:'Доступ закрыт'}});
+  assert.equal(publish(),undefined);assert.match(details.textContent,/Доступ закрыт/);
+  await open(local,t,{...cap,codePublication:{available:true,busy:true}});
+  assert.equal(publish().disabled,true);publish().click();assertLast(3,'publish',approved);
+  for (const publication of [
+    {...pr,pullRequestNumber:85}, {...pr,pullRequestUrl:pr.pullRequestUrl+'/files'},
+    {...pr,pullRequestUrl:'https://github.com/other/repo/pull/84'}, {...pr,pullRequestUrl:'javascript:void(0)'},
+    {...pr,commitSha:null}, {...pr,commitSha:t.baseCommit}, {...pr,status:'blocked'}
+  ]) {
+    replies.push(reply(review),reply(cap),reply({code:{...local,publication}}));
+    await context.openEngineeringTask(t.taskId,'Invalid publication');
+    assert.match(notice.textContent,/Не удалось/);
+    assert.equal(links().length,0);assert.equal(publish(),undefined);
+  }
+  // A successful POST is never a substitute for a fresh GET.
+  await open(local);
+  replies.push(reply(published),...responses({...local,publication:{status:'publishing'}}));
+  publish().click();await settle();assertLast(4,'publish',approved);
+  assert.match(details.textContent,/Публикация выполняется/);
+  assert.equal(links().length,0);assert.equal(publish(),undefined);
+  await open(local);
+  replies.push(reply({error:'Конфликт версии'},409),...responses({...local,publication:{status:'blocked',error:'<Ошибка Git>'}}));
+  publish().click();await settle();assertLast(5,'publish',approved);
+  assert.match(notice.textContent,/Конфликт версии/);assert.match(details.textContent,/Публикация остановлена.*<Ошибка Git>/);
+  assert.equal(links().length,0);assert.equal(publish(),undefined);
+  await open(local);
+  const lost=delayed();publish().click();assertLast(6,'publish',approved);
+  replies.push(...responses(published,review));lost(undefined);await settle();
+  assert.match(notice.textContent,/не подтверждён/);
+  assert.equal(links()[0].href,pr.pullRequestUrl);assert.equal(publish(),undefined);
+  await open(local);
+  const reopened=delayed();publish().click();dialog.close();
+  await open(local);assert.equal(publish().disabled,true);
+  replies.push(...responses(published,review));reopened(reply(published));await settle();
+  assert.equal(links()[0].href,pr.pullRequestUrl);assert.equal(refresh.disabled,false);
+  assertLast(7,'publish',approved);assert.equal(replies.length,0);assert.equal(reviewTimers.size,0);
+  dialog.close();
+}
+console.log('PASS scoped recovery and PR UI: one explicit POST per stage, safe GET-only evidence, canonical links, blocked, stale, uncertain and reopened states.');
+
+// A published code PR is reviewed independently of the document PR workflow.
+{
+  const t = {...codeTask,taskId:'93'.repeat(16),taskStatus:'review',assigneeId:'foxy',workspaceAssigneeId:'foxy'};
+  const developing = {...t,taskStatus:'in_progress'};
+  const cap = {...codeCap,codePublication:{available:true,busy:false},codeReview:{available:true,busy:false,peerAvailable:true}};
+  const applied = {...appliedCode,taskId:t.taskId,authorId:'foxy',reviewerId:'victor',publication:null,review:null};
+  const publication = {status:'published',commitSha:'1'.repeat(40),pullRequestNumber:84,
+    pullRequestUrl:'https://github.com/PlatonovLex/virtual-office/pull/84'};
+  const pub = {...applied,publication};
+  const queued = {status:'queued',taskId:t.taskId,workspaceId:pub.workspaceId,authorId:'foxy',reviewerId:'victor',
+    documentRunId:pub.runId,documentSha256:pub.proposalSha256,
+    commitSha:publication.commitSha,prNumber:84,prUrl:publication.pullRequestUrl,runId:null,decision:null,summary:null,
+    findings:[],error:null,reviewId:null,reviewUrl:null};
+  const running = {...queued,status:'running',runId:'2'.repeat(32)};
+  const verdict = {...running,status:'verdict_ready',decision:'changes_requested',summary:'Исправить сортировку <b>0</b>',
+    findings:['frontend/example.js, строка 9 — теряется нулевое значение']};
+  const posted = {...verdict,status:'commented',reviewId:499,reviewUrl:queued.prUrl+'#pullrequestreview-499'};
+  const approval = {...posted,decision:'approve',summary:'Проверил граничные случаи',findings:[]};
+  const blocked = {...queued,status:'blocked',error:'Ревизия PR изменилась'};
+  const path = '/api/engineering/tasks/'+t.taskId+'/code';
+  const responses = (code,task=t,settings=cap) => [reply(task),reply(settings),reply({code}),reply({document:null})];
+  const openSource = async (code,task=t,settings=cap) => {
+    replies.push(...responses(code,task,settings));
+    await context.openEngineeringTask(task.taskId,'Code review');
+  };
+  const state = review => ({...pub,review});
+  const tick = review => fireTimer(path,reply({code:state(review)}));
+  const request = () => find(details,'Передать Виктору на ревью');
+  const combined = () => find(details,'Опубликовать и передать Виктору на ревью');
+  const publishOnly = () => find(details,'Опубликовать ветку и открыть PR');
+  const links = () => tags(details,'a');
+  const startCount = posts().length;
+  const body = {expectedWorkspaceId:t.workspaceId,runId:pub.runId,expectedProposalSha256:pub.proposalSha256};
+  for (const flags of [{available:false,reason:'Ревью выключено'},{available:true,busy:true},
+    {available:true,busy:false,peerAvailable:false}]) {
+    await openSource(pub,t,{...cap,codeReview:flags});
+    assert.ok(!request() || request().disabled); request()?.click();
+  }
+  assert.equal(posts().length,startCount);
+  await openSource(pub);
+  const start = request();
+  assert.ok(start && !start.disabled);assert.match(details.textContent,/Один запрос AI.*комментарий в GitHub/);
+  const accepted = delayed();
+  start.click();start.click();assert.equal(posts().length,startCount+1);
+  assert.equal(posts().at(-1).path,path+'/review');
+  assert.deepEqual(JSON.parse(posts().at(-1).options.body),{...body,expectedCommit:queued.commitSha,prNumber:'84'});
+  replies.push(...responses(state(queued)));
+  accepted(reply(state(approval)));await settle();
+  // Only the fresh GET, never a POST response, may assert a verdict or link.
+  assert.equal(links().length,1);assert.match(details.textContent,/Ревью в очереди/);
+  assert.equal(request(),undefined);assert.equal(reviewTimers.size,1);
+  const file = tags(details,'details')[0]; file.open = true;
+  await tick(running);assert.match(details.textContent,/Проверка изменений в GitHub/);
+  assert.equal(file,tags(details,'details')[0]);assert.equal(file.open,true);
+  await tick(verdict);assert.match(details.textContent,/Заключение готово.*<b>0<\/b>.*теряется нулевое значение/);
+  assert.equal(tags(details,'b').length,0);assert.equal(links().length,1);
+  await tick({...verdict,status:'posting'});assert.match(details.textContent,/Публикуется комментарий/);
+  assert.doesNotMatch(details.textContent,/возвращена Фокси/);
+  await tick(posted);assert.match(details.textContent,/Задача возвращена Фокси.*вручную/);
+  assert.equal(links()[1].href,posted.reviewUrl);assert.equal(links()[1].rel,'noopener noreferrer');assert.equal(links()[1].target,'_blank');
+  assert.equal(reviewTimers.size,0);assert.equal(posts().length,startCount+1);
+  await openSource(state(posted),developing);
+  assert.equal(links().length,2);assert.equal(request(),undefined);assert.equal(combined(),undefined);
+  assert.equal(publishOnly(),undefined);assert.match(details.textContent,/Задача возвращена Фокси/);
+  await openSource(state(approval));assert.match(details.textContent,/Замечаний нет.*проверка QA.*вручную/);
+  await openSource(state(blocked));assert.match(details.textContent,/Ревью остановлено.*Ревизия PR изменилась/);
+  assert.equal(links().length,1);assert.equal(request(),undefined);assert.equal(reviewTimers.size,0);
+  await openSource(applied,developing);
+  assert.ok(!combined().disabled && !publishOnly().disabled);
+  const both=combined(), plain=publishOnly();
+  replies.push(reply(state(queued)),...responses(state(queued)));
+  both.click();plain.click();both.click();await settle();
+  assert.equal(posts().length,startCount+2);assert.equal(posts().at(-1).path,path+'/publish-and-review');
+  assert.deepEqual(JSON.parse(posts().at(-1).options.body),body);assert.equal(reviewTimers.size,1);
+  dialog.close();assert.equal(reviewTimers.size,0);
+  // The reciprocal pair is also supported. Do not reuse a stale request button.
+  const other = {...t,assigneeId:'victor',workspaceAssigneeId:'victor'};
+  await openSource({...pub,authorId:'victor',reviewerId:'foxy'},other);
+  assert.equal(find(details,'Передать Фокси на ревью').disabled,false);
+  start.click();assert.equal(posts().length,startCount+2);
+  await openSource({...pub,authorId:'victor',reviewerId:'foxy',review:{...posted,authorId:'victor',reviewerId:'foxy'}},other);
+  assert.match(details.textContent,/комментарий Фокси.*возвращена Виктору/);
+  // No mismatched PR, revision, peer, verdict or remote link can be presented as verified.
+  for (const forged of [
+    {...posted,taskId:'abc'}, {...posted,workspaceId:'f'.repeat(32)}, {...posted,authorId:'victor'}, {...posted,reviewerId:'foxy'},
+    {...posted,documentRunId:'4'.repeat(32)}, {...posted,documentSha256:'7'.repeat(64)},
+    {...posted,runId:pub.runId}, {...posted,commitSha:'0'.repeat(40)}, {...posted,prNumber:85},
+    {...posted,prUrl:posted.prUrl+'/files'}, {...posted,reviewId:500}, {...posted,reviewUrl:'javascript:void(0)'},
+    {...posted,reviewUrl:posted.reviewUrl+'/'}, {...posted,decision:'approve'}, {...posted,status:'posting'},
+    {...queued,runId:running.runId}, {...running,summary:'Неподтверждённое заключение'}, {...blocked,error:null}
+  ]) {
+    replies.push(reply(t),reply(cap),reply({code:state(forged)}));
+    await context.openEngineeringTask(t.taskId,'Unverified evidence');
+    assert.match(notice.textContent,/Не удалось/);assert.equal(links().length,0);
+    assert.equal(request(),undefined);assert.equal(reviewTimers.size,0);
+  }
+  await openSource(state(running));await tick({...posted,runId:'f'.repeat(32)});
+  assert.match(details.textContent,/Не удалось подтвердить состояние ревью/);
+  assert.equal(links().length,1);assert.equal(reviewTimers.size,0);
+  await openSource(state(running));const timeout = reviewTimers.entries().next().value;
+  reviewTimers.delete(timeout[0]);const late = delayed();timeout[1]();dialog.close();
+  await openSource(state(approval));late(reply({code:state(posted)}));await settle();
+  assert.match(details.textContent,/проверка QA/);assert.doesNotMatch(details.textContent,/возвращена Фокси/);
+  await openSource(pub);
+  const lost = delayed();request().click();
+  replies.push(...responses(pub));lost(undefined);await settle();
+  assert.match(notice.textContent,/не подтверждён/);assert.equal(request(),undefined);
+  dialog.close();await openSource(pub);assert.equal(request(),undefined);
+  assert.equal(posts().length,startCount+3);assert.equal(reviewTimers.size,0);assert.equal(replies.length,0);
+  dialog.close();
+
+  // Corrections reuse the PR and fixed pair. A grant is off by default and scopes a
+  // single server-side campaign, never a series of actions in the browser.
+  const correct = () => find(details,'Исправить и перепроверить');
+  const cycle = () => tags(details,'input').find(i => i.type==='checkbox');
+  const support = (code,rounds=[]) => ({...code,rounds,correctionEnabled:rounds.length>0});
+  const pendingRequest = support(pub);
+  const needsChanges = support(state(posted));
+  const reviewBody = {...body,expectedCommit:posted.commitSha,prNumber:String(posted.prNumber)};
+  await openSource(support(state(approval)));
+  assert.equal(correct(),undefined);assert.equal(cycle(),undefined);
+  await openSource(pendingRequest);
+  assert.equal(cycle().checked,false);assert.equal(cycle().disabled,false);
+  assert.match(details.textContent,/до 3 раз.*6 дополнительных запросов AI.*ветку PR/);
+  const once = request();
+  replies.push(reply(support(state(queued))),...responses(support(state(queued))));
+  once.click();once.click();await settle();
+  assert.equal(posts().at(-1).path,path+'/review');
+  await openSource(pendingRequest);
+  cycle().checked=true;
+  const authorized = request();
+  const autoQueue={...support(state(queued)),correctionEnabled:true};
+  replies.push(reply(autoQueue),...responses(autoQueue));
+  authorized.click();authorized.click();await settle();
+  assert.equal(posts().at(-1).path,path+'/review-cycle');
+  assert.deepEqual(JSON.parse(posts().at(-1).options.body),reviewBody);
+  assert.match(details.textContent,/Автоматическая доработка включена/);
+  await fireTimer(path,reply({code:{...needsChanges,correctionEnabled:true}}));
+  assert.equal(correct(),undefined);assert.equal(reviewTimers.size,1);
+  await openSource(support(applied),developing);
+  assert.equal(cycle().checked,false);cycle().checked=true;assert.ok(publishOnly());
+  replies.push(reply(autoQueue),...responses(autoQueue));
+  combined().click();await settle();
+  assert.equal(posts().at(-1).path,path+'/publish-and-review-cycle');
+  assert.deepEqual(JSON.parse(posts().at(-1).options.body),body);
+  assert.equal(posts().length,startCount+6);
+  const nextCommit = n => String(n+2).repeat(40);
+  const nextDigest = n => String(n+4).repeat(64);
+  const nextReview = (n,r=posted) => ({...r,commitSha:nextCommit(n),documentSha256:nextDigest(n),
+    runId:r.runId ? String(n+4).repeat(32) : null,
+    reviewId:r.reviewId ? 499+n : null,reviewUrl:r.reviewId ? queued.prUrl+'#pullrequestreview-'+(499+n) : null});
+  const round = (number,status='commented') => ({number,status,priorReview:number===1?posted:nextReview(number-1),
+    previousCommit:number===1?posted.commitSha:nextCommit(number-1),
+    commitSha:['queued','authoring','proposed','committing'].includes(status)?null:nextCommit(number),
+    authorRunId:status==='queued'?null:'a'+String(number).repeat(31),error:null});
+  const version = (n,rounds,r=posted) => ({...support(pub,rounds),proposalSha256:nextDigest(n),
+    publication:{...publication,commitSha:nextCommit(n)},review:r ? nextReview(n,r) : null,
+    changes:[{...after,sha256:nextDigest(n),content:'// исправление '+n}]});
+  const pollState = code => fireTimer(path,reply({code}));
+  const r1 = round(1), r2=round(2), r3=round(3,'escalated');
+  const queuedFix=support(needsChanges,[round(1,'queued')]);
+  await openSource(needsChanges,developing);
+  assert.ok(correct()&&!correct().disabled);assert.equal(cycle(),undefined);
+  assert.match(details.textContent,/До трёх раундов.*До 6 запросов AI.*Стив/);
+  const startCorrection = correct();
+  replies.push(reply(queuedFix),...responses(queuedFix,developing));
+  startCorrection.click();startCorrection.click();await settle();
+  assert.equal(posts().at(-1).path,path+'/correct');
+  assert.deepEqual(JSON.parse(posts().at(-1).options.body),reviewBody);
+  assert.equal(correct(),undefined);assert.match(details.textContent,/Доработка 1 из 3.*Исправления в очереди/);
+  assert.equal(links()[1].href,posted.reviewUrl);
+  tags(details,'details')[0].open = true;
+  tags(details,'details').at(-1).open = true;
+  for (const stage of ['authoring','proposed','committing','pushing']) {
+    await pollState(support(needsChanges,[round(1,stage)]));
+    assert.equal(correct(),undefined);assert.equal(request(),undefined);assert.equal(reviewTimers.size,1);
+    assert.equal(tags(details,'details').at(-1).open,true);
+  }
+  await pollState(version(1,[round(1,'reviewing')],null));
+  assert.equal(request(),undefined);assert.equal(tags(details,'details')[0].open,true);
+  assert.match(details.textContent,/исправление 1.*Повторное ревью/);
+  await pollState(version(1,[round(1,'reviewing')],queued));
+  await pollState(version(1,[round(1,'reviewing')],running));
+  await pollState(version(1,[r1,round(2,'queued')]));
+  assert.match(details.textContent,/Доработка 2 из 3/);assert.equal(links().length,3);
+  await pollState(version(2,[r1,r2,round(3,'queued')]));
+  assert.equal(links().length,4);assert.equal(correct(),undefined);
+  await pollState(version(3,[r1,r2,r3]));
+  assert.match(details.textContent,/исправление 3.*Доработка 3 из 3.*переданы Стиву/);
+  assert.equal(links().length,5);assert.equal(correct(),undefined);assert.equal(reviewTimers.size,0);
+  startCorrection.click();assert.equal(posts().length,startCount+7);
+  await openSource(version(1,[r1],approval));assert.match(details.textContent,/Следующий шаг — проверка QA/);
+  assert.equal(links().length,3);assert.equal(reviewTimers.size,0);
+  const clean=version(1,[r1],approval);
+  const qa={taskId:t.taskId,cardId:'3'.repeat(32),commitSha:clean.publication.commitSha,prNumber:clean.publication.pullRequestNumber,
+    runId:'4'.repeat(32),status:'passed',report:{decision:'passed',commitSha:clean.publication.commitSha,checks:['Проверка покрытия'],defects:[]}};
+  await openSource({...clean,qa:[qa]});
+  assert.match(details.textContent,/QA пройдено.*передано Стиву.*Проверка покрытия/);
+  assert.doesNotMatch(details.textContent,/Автоматические тесты не запускаются/);
+  await openSource({...clean,qa:[{...qa,changedHead:'7'.repeat(40)}]});
+  assert.match(details.textContent,/История.*требуется новое ревью и QA/);
+  await openSource({...clean,qa:[{...qa,status:'defect',report:{...qa.report,decision:'defect',defects:['Ошибка сортировки']}}]});
+  assert.match(details.textContent,/Найден дефект.*Ошибка сортировки/);
+  // A different client starts the review or the correction while this card is idle.
+  assert.match(app,/observeEngineeringTaskEvents\(unseen\)/);
+  const external = (kind,taskId=t.taskId) => context.observeEngineeringTaskEvents([{taskId,type:'engineering.code.'+kind}]);
+  await openSource(needsChanges,developing);
+  tags(details,'details')[0].open=true;
+  external('correction_requested','other');assert.equal(reviewTimers.size,0);
+  external('correction_requested');external('correcting');
+  await pollState(queuedFix);
+  assert.equal(correct(),undefined);
+  external('corrected');assert.equal(reviewTimers.size,1);
+  await pollState(version(1,[r1],approval));
+  assert.equal(tags(details,'details')[0].open,true);
+  assert.match(details.textContent,/Следующий шаг — проверка QA/);assert.equal(reviewTimers.size,0);
+  await openSource(pendingRequest);
+  external('review_queued');
+  await pollState(autoQueue);
+  assert.equal(request(),undefined);assert.equal(reviewTimers.size,1);
+  await pollState({...support(state(approval)),correctionEnabled:true});
+  assert.match(details.textContent,/Следующий шаг — проверка QA/);
+  dialog.close();external('review_commented');assert.equal(reviewTimers.size,0);
+  assert.equal(posts().length,startCount+7);
+  await openSource(support(needsChanges,[{...round(1,'queued'),status:'blocked',error:'Ветка изменилась'}]),developing);
+  assert.match(details.textContent,/Доработка остановлена.*Ветка изменилась/);assert.equal(reviewTimers.size,0);
+  assert.equal(correct(),undefined);
+  for (const invalid of [
+    version(1,[{...r1,priorReview:approval}]),version(1,[{...r1,number:2}]),
+    version(1,[{...r1,status:'escalated'}]),version(1,[{...r1,authorRunId:posted.runId}]),
+    version(1,[{...r1,status:'pushing'}]),version(1,[{...r1,status:'authoring'}]),
+    version(1,[{...r1,priorReview:{...posted,reviewUrl:'https://other.invalid/'}}]),
+    version(1,[{...r1,priorReview:{...posted,documentSha256:'short'}}]),version(1,[{...r1,commitSha:r1.previousCommit}]),
+    version(2,[r1,{...r2,previousCommit:posted.commitSha}]),version(3,[r1,r2,r3,r3]),
+    version(3,[r1,r2,r3],approval),version(1,[r1],running)
+  ]) {
+    replies.push(reply(t),reply(cap),reply({code:invalid}));
+    await context.openEngineeringTask(t.taskId,'Invalid correction lineage');
+    assert.match(notice.textContent,/Не удалось/);assert.equal(links().length,0);assert.equal(correct(),undefined);
+  }
+  await openSource(queuedFix,developing);
+  await pollState(version(1,[{...r1,priorReview:{...posted,summary:'Подмена'}}],approval));
+  assert.match(details.textContent,/Не удалось подтвердить состояние ревью/);assert.equal(reviewTimers.size,0);
+  assert.equal(posts().length,startCount+7);assert.equal(replies.length,0);
+  dialog.close();
+}
+console.log('PASS source peer review UI: one-shot and combined handoff, GET-only polling, trusted COMMENT, immutable pair, revision mismatch, rework, QA and lost response.');
+console.log('PASS scoped corrections UI: opt-in review cycles, one three-round grant, linked revision history, no repeat on refresh, pending QA, blocking and escalation.');

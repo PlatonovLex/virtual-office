@@ -47,6 +47,9 @@ public sealed partial class OfficeStore
                 ("$runtime", runtimeId), ("$provider", provider),
                 ("$agent", agentId), ("$demo", RuntimeBindings.Demo));
             if (cmd.ExecuteNonQuery() != 1) throw Conflict("Привязка уже изменена.");
+            if (runtimeId == RuntimeBindings.LuisCodex)
+                Execute(connection, tx, "UPDATE engineering_code_qa SET error='Ожидается запуск QA по ревизии.',updated_at=$now WHERE status='waiting' AND error=$demo",
+                    ("$now",Now()), ("$demo",QaDemo));
             // Context ID and historical entries are preserved; demo and live session rows are distinct.
             Event(connection, tx, "runtime.bound", null, agentId, null,
                 $"Владелец явно привязал {employee.Name} к {provider}. Предыдущая демонстрационная история сохранена отдельно по источнику.", "manual");
@@ -96,6 +99,8 @@ public sealed partial class OfficeStore
                     AND NOT EXISTS(SELECT 1 FROM engineering_document_runs d WHERE d.work_item_id=w.id)
                     AND NOT EXISTS(SELECT 1 FROM engineering_document_reviews d WHERE d.work_item_id=w.id)
                     AND NOT EXISTS(SELECT 1 FROM engineering_pr_reviews d WHERE d.work_item_id=w.id)
+                    AND NOT EXISTS(SELECT 1 FROM engineering_code_reviews d WHERE d.work_item_id=w.id)
+                    AND NOT EXISTS(SELECT 1 FROM engineering_code_rounds d WHERE d.work_item_id=w.id)
                     AND NOT EXISTS(SELECT 1 FROM engineering_pr_review_retries d WHERE d.prior_work_item_id=w.id)
                     AND NOT EXISTS(SELECT 1 FROM engineering_document_revisions d WHERE d.victor_work_item_id=w.id OR d.steve_work_item_id=w.id)
                     AND NOT EXISTS(SELECT 1 FROM engineering_revision_author_retries a WHERE a.previous_victor_work_item_id=w.id)
@@ -206,8 +211,9 @@ public sealed partial class OfficeStore
             var productPlanning = IsClaimedProductPlanning(connection, tx, run);
             var engineeringRow = FindEngineeringDocument(connection, tx, run.TaskId);
             var engineeringDocument = engineeringRow is not null && engineeringRow.WorkItemId == item.Id;
-            var codeRow = FindEngineeringCode(connection, tx, run.TaskId);
-            var engineeringCode = codeRow is not null && codeRow.WorkItemId == item.Id;
+            var correctionParent=CodeCorrectionTask(connection,tx,item.Id);
+            var codeRow = FindEngineeringCode(connection, tx, correctionParent ?? run.TaskId);
+            var engineeringCode = codeRow is not null && (correctionParent is not null || codeRow.WorkItemId == item.Id);
             EngineeringCodeChange[]? codeChanges = null;
             var engineeringReview = FindEngineeringReviewByWork(connection, tx, item.Id);
             var correction = FindEngineeringRevisionByWork(connection, tx, item.Id);
@@ -241,8 +247,10 @@ public sealed partial class OfficeStore
                 output = "Адаптер вернул недопустимый текстовый результат.";
             }
             if (engineeringCode && outcome == "succeeded" &&
-                (!CodeProposalAuthorized(connection, tx, run, codeRow!) || originalOutput != output ||
-                 !TryParseCodeProposal(output, run, sessionRef, codeRow!, out codeChanges)))
+                (originalOutput != output || (correctionParent is not null
+                    ? !ParseCorrection(connection, tx, codeRow!, run, sessionRef, output, out codeChanges)
+                    : !CodeProposalAuthorized(connection, tx, run, codeRow!) ||
+                      !TryParseCodeProposal(output, run, sessionRef, codeRow!, out codeChanges))))
             {
                 outcome = "failed";
                 output = "Предложение исходников не соответствует разрешённому набору файлов.";
@@ -271,6 +279,18 @@ public sealed partial class OfficeStore
                 outcome = "failed";
                 output = "Результат исправления или повторного ревью не прошёл проверку.";
             }
+            var qa = IsQaCard(connection, tx, run.TaskId);
+            CodeQaReport? report = null;
+            if (qa)
+            {
+                if (outcome == "succeeded" && proposal is null && originalOutput == output)
+                    report = ParseQa(connection, tx, run, output);
+                if (report is null)
+                {
+                    if (outcome == "succeeded") outcome = "failed";
+                    output = $"QA не подтверждено ({outcome}). Проверьте Codex, формат ответа и актуальность SHA. Автоматического повтора нет.";
+                }
+            }
             if (outcome != "succeeded")
             {
                 if (engineeringCode) output = outcome switch
@@ -279,6 +299,7 @@ public sealed partial class OfficeStore
                     "budget" => "Предложение исходников остановлено: лимит бюджета. Автоматический повтор запрещён.",
                     "timeout" => "Предложение исходников не получено до истечения времени. Автоматический повтор запрещён.",
                     "unavailable" => "Провайдер разработчика недоступен. Автоматический повтор запрещён.",
+                    "failed" when output == CodeProposalProtocol.InvalidProposal => CodeProposalProtocol.InvalidProposal,
                     _ => "Предложение исходников не подтверждено. Автоматический повтор запрещён."
                 };
                 if (correctionAuthor) output = revisionOutputTooLarge ? CodexCliRuntimeAdapter.RevisionOutputTooLargeError :
@@ -313,8 +334,10 @@ public sealed partial class OfficeStore
                 output = $"Предложен файл {EngineeringDocumentPath}, SHA-256 {engineeringProposal.Sha256}. Файл ещё не записан; требуется подтверждение.";
             if (codeChanges is not null)
                 output = $"Предложены изменения исходников ({codeChanges.Length} файлов), SHA-256 {CodeHash(codeRow!.View.Baselines, codeChanges)}. Файлы ещё не записаны; требуется подтверждение.";
+            if(correctionParent is not null && codeChanges is not null)
+                output=$"Подготовлена доработка по замечаниям ревью. SHA-256 {CodeHash(codeRow!.View.Baselines,codeChanges)}. Ожидается проверка перед публикацией.";
             var ownerChat = IsOwnerChatWork(connection, tx, item.Id);
-            AppendContextEntry(connection, tx, run.AgentId, "checkpoint", output, ownerChat ? null : correction?.View.TaskId ?? engineeringReview?.View.TaskId ?? task.Id, origin, null);
+            AppendContextEntry(connection, tx, run.AgentId, "checkpoint", output, ownerChat ? null : correctionParent ?? correction?.View.TaskId ?? engineeringReview?.View.TaskId ?? task.Id, origin, null);
             if (sessionRef is not null)
                 Execute(connection, tx, """
                     INSERT INTO agent_runtime_sessions(agent_id,runtime_id,session_ref,updated_at)
@@ -326,7 +349,11 @@ public sealed partial class OfficeStore
                     run.AgentId == "victor" && recipient == "foxy" ? "review.requested" : "message.sent", origin);
             var succeeded = FinishRun(connection, tx, run, "succeeded", null, output, sessionRef);
             if (fullProductOutput is not null) SaveProductOutput(connection, tx, succeeded.Id, fullProductOutput, "terminal");
-            if (codeChanges is not null) SaveEngineeringCodeProposal(connection, tx, succeeded, codeRow!, codeChanges);
+            if (codeChanges is not null)
+            {
+                if (correctionParent is not null) SaveCorrection(connection,tx,succeeded,codeRow!.View,codeChanges);
+                else SaveEngineeringCodeProposal(connection, tx, succeeded, codeRow!, codeChanges);
+            }
             if (engineeringProposal is not null)
             {
                 if (correction is not null) SaveEngineeringRevisionProposal(connection, tx, succeeded, correction, engineeringProposal);
@@ -336,14 +363,15 @@ public sealed partial class OfficeStore
                 SaveEngineeringReviewVerdict(connection, tx, succeeded, engineeringReview, engineeringVerdict, output);
             if (correction is not null && engineeringVerdict is not null)
                 SaveEngineeringRevisionVerdict(connection, tx, succeeded, correction, engineeringVerdict);
-            if (!engineeringDocument && !engineeringCode && engineeringReview is null && correction is null && !IsTeamWorkItem(connection, tx, item.Id))
+            if (report is not null) FinishQa(connection, tx, succeeded, report);
+            if (!qa && !engineeringDocument && !engineeringCode && engineeringReview is null && correction is null && !IsTeamWorkItem(connection, tx, item.Id))
                 ProcessConsultationResult(connection, tx, succeeded, proposal, output);
             if (ownerChat)
                 Event(connection, tx, "chat.answered", run.AgentId, null, task.Id, "Сотрудник ответил владельцу.", origin);
             if (live || !AdvanceDemoWorkflow(connection, tx, item, run))
                 _ = UpdateWorkItem(connection, tx, item, "completed", item.Fence, null,
-                    live ? $"{label}: текстовый результат сохранён; статус карточки не изменён." : "ДЕМО: сценарный шаг сохранён; статус карточки не изменён.", "work.completed",
-                    $"{label}: исполнение завершено; не независимая приёмка.", origin);
+                    qa ? "Заключение передано Стиву." : live ? $"{label}: текстовый результат сохранён; статус карточки не изменён." : "ДЕМО: сценарный шаг сохранён; статус карточки не изменён.", "work.completed",
+                    qa ? "Заключение QA сохранено." : $"{label}: исполнение завершено; не независимая приёмка.", origin);
             return succeeded;
         });
     }

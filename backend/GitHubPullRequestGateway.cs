@@ -22,9 +22,11 @@ public sealed partial class GitHubPullRequestGateway
     private const string RepoEndpoint = "repos/" + Repository;
     private const string PullsEndpoint = RepoEndpoint + "/pulls";
     private const string Remote = "git@github.com:" + Repository + ".git";
+    private const string UsageSortTask = "eb007b7ebf304de784ca01c5392a9152";
     private const int OutputLimit = 262_144;
     private readonly string? _configuredExecutable;
     private readonly bool _enabled;
+    private readonly bool _codeEnabled;
     private readonly Func<string[], CancellationToken, Task<CliResult>>? _contractRunner;
 
     // The only production constructor. No PATH lookup, repo-local binary, shell, or network
@@ -34,6 +36,7 @@ public sealed partial class GitHubPullRequestGateway
         var section = config.GetSection("VirtualOffice:Engineering");
         _configuredExecutable = section["GitHubCliExecutable"];
         _enabled = bool.TryParse(section["AllowDocumentPublication"], out var value) && value;
+        _codeEnabled = bool.TryParse(section["AllowScopedCodePublication"], out var code) && code;
     }
 
     // Explicit in-memory command runner solely for offline contract tests. No config switch or
@@ -42,6 +45,7 @@ public sealed partial class GitHubPullRequestGateway
     {
         _contractRunner = contractRunner;
         _enabled = true;
+        _codeEnabled = true;
     }
 
     public bool Available => _enabled && (_contractRunner is not null || ResolveInstalledCli() is not null);
@@ -68,12 +72,36 @@ public sealed partial class GitHubPullRequestGateway
         catch (Exception error) when (SafeFailure(error)) { return Block("github_repository_access_failed"); }
     }
 
-    public async Task<EngineeringPullRequestResult> CreateOrFindAsync(EngineeringProject project,
-        EngineeringTaskView task, string expectedCommit, CancellationToken ct)
+    private enum PullAction { PublishDocument, PublishCode, CheckCode }
+
+    public Task<EngineeringPullRequestResult> CreateOrFindAsync(EngineeringProject project,
+        EngineeringTaskView task, string expectedCommit, CancellationToken ct) =>
+        ResolvePullAsync(project, task, expectedCommit, PullAction.PublishDocument, ct);
+
+    internal Task<EngineeringPullRequestResult> CreateOrFindCodeAsync(EngineeringProject project,
+        EngineeringTaskView task, string expectedCommit, CancellationToken ct) =>
+        ResolvePullAsync(project, task, expectedCommit, PullAction.PublishCode, ct);
+
+    internal Task<EngineeringPullRequestResult> CheckCodePullRequestAsync(EngineeringProject project,
+        EngineeringTaskView task, string expectedCommit, CancellationToken ct) =>
+        ResolvePullAsync(project, task, expectedCommit, PullAction.CheckCode, ct);
+
+    private async Task<EngineeringPullRequestResult> ResolvePullAsync(EngineeringProject project,
+        EngineeringTaskView task, string expectedCommit, PullAction action, CancellationToken ct)
     {
+        var code = action != PullAction.PublishDocument;
+        if (code && !_codeEnabled) return Block("github_code_publication_disabled");
         if (!Available) return Block("github_cli_unavailable");
+        var allowedStatus = action switch
+        {
+            PullAction.PublishDocument => task.TaskStatus == "review",
+            PullAction.PublishCode => task.TaskStatus == "in_progress",
+            PullAction.CheckCode => task.TaskStatus is "in_progress" or "review",
+            _ => false
+        };
         if (!AllowedProject(project) || task.ProjectId != project.Id || task.AssigneeId is not (RuntimeBindings.VictorEmployee or RuntimeBindings.FoxyEmployee) ||
-            task.WorkspaceAssigneeId != task.AssigneeId || task.WorkspaceState != "ready" || task.TaskStatus != "review" ||
+            task.WorkspaceAssigneeId != task.AssigneeId || task.WorkspaceState != "ready" || !allowedStatus ||
+            code && (task.Error is not null || task.TaskId == UsageSortTask && task.AssigneeId != RuntimeBindings.FoxyEmployee) ||
             !LowerHex(task.TaskId, 32) || !LowerHex(task.WorkspaceId, 32) || !LowerHex(task.BaseCommit, 40) ||
             task.Branch != "vo/task-" + task.TaskId || !LowerHex(expectedCommit, 40) || expectedCommit == task.BaseCommit)
             return Block("github_publication_identity");
@@ -84,6 +112,22 @@ public sealed partial class GitHubPullRequestGateway
         var postStarted = false;
         try
         {
+            // The account publishing the PR is distinct from its Virtual Office
+            // developer. Reconcile only PRs owned by the active GitHub account.
+            long accountId = 0;
+            if (code)
+            {
+                accountId = await ReadAccountAsync(timeout.Token);
+                if (accountId <= 0) return Block("github_account_unconfirmed");
+            }
+            EngineeringPullRequestResult? Match(JsonElement pull)
+            {
+                if (code && (!TryProperty(pull, "draft", out var draft) || draft.ValueKind != JsonValueKind.False ||
+                    !TryProperty(pull, "base", out var target) || !StringEquals(target, "sha", task.BaseCommit!) ||
+                    !MatchesUser(pull, accountId))) return null;
+                return Validate(pull, task.Branch!, expectedCommit);
+            }
+
             // Search ALL prior states. A closed or mismatching prior PR is not permission to
             // create another one; fail closed. GET with -f places fields in the query string.
             var list = await InvokeAsync(["api", "--hostname", "github.com", "--method", "GET", PullsEndpoint,
@@ -96,19 +140,29 @@ public sealed partial class GitHubPullRequestGateway
                 if (root.ValueKind != JsonValueKind.Array) return Block("github_pull_request_lookup_failed");
                 var count = root.GetArrayLength();
                 if (count > 1) return Block("github_pull_request_conflict");
-                if (count == 1) return Validate(root[0], task.Branch!, expectedCommit) ?? Block("github_pull_request_conflict");
+                if (count == 1) return Match(root[0]) ?? Block("github_pull_request_conflict");
             }
+            if (action == PullAction.CheckCode) return Block("github_pull_request_missing");
             timeout.Token.ThrowIfCancellationRequested();
-            // Title and body are service-authored, not agent output, and contain only the
-            // validated task ID. No --fill, no prompts, no implicit push/fork, no duplicate POST.
+            // Service-authored metadata only. No model text, --fill, implicit
+            // push/fork, review decisions or duplicate POST.
+            var title = "Virtual Office: GitHub publication policy (" + authorName + ")";
+            var body = "Virtual Office engineering task " + task.TaskId + ". Prepared by " + authorName + ". Review in GitHub; no approval or merge is implied.";
+            if (code)
+            {
+                var usage = task.TaskId == UsageSortTask;
+                title = usage ? "Sort the token usage report by confirmed consumption" : "Virtual Office code changes for task " + task.TaskId;
+                var reviewer = task.AssigneeId == RuntimeBindings.FoxyEmployee ? "Victor" : "Foxy";
+                body = (usage ? "Show confirmed token totals in descending order, including measured zero. Keep ties stable and list unknown totals last in their original order.\n\n" : "") +
+                    "Virtual Office task " + task.TaskId + ". Prepared by " + authorName + ". Intended peer reviewer: " + reviewer + ".";
+            }
             postStarted = true;
             var created = await InvokeAsync(["api", "--hostname", "github.com", "--method", "POST", PullsEndpoint,
-                "--raw-field", "title=Virtual Office: GitHub publication policy (" + authorName + ")",
-                "--raw-field", "body=Virtual Office engineering task " + task.TaskId + ". Prepared by " + authorName + ". Review in GitHub; no approval or merge is implied.",
+                "--raw-field", "title=" + title, "--raw-field", "body=" + body,
                 "--raw-field", "head=" + task.Branch, "--raw-field", "base=main"], timeout.Token);
             if (created.ExitCode != 0 || created.Truncated) return Block("github_pull_request_creation_unconfirmed");
             using var response = Parse(created.Output);
-            return Validate(response.RootElement, task.Branch!, expectedCommit) ?? Block("github_pull_request_creation_unconfirmed");
+            return Match(response.RootElement) ?? Block("github_pull_request_creation_unconfirmed");
         }
         catch (OperationCanceledException)
         {
@@ -119,6 +173,19 @@ public sealed partial class GitHubPullRequestGateway
             return Block(postStarted ? "github_pull_request_creation_unconfirmed" : "github_pull_request_lookup_failed");
         }
     }
+
+    private async Task<long> ReadAccountAsync(CancellationToken token)
+    {
+        var me = await InvokeAsync(["api", "--hostname", "github.com", "--method", "GET", "user"], token);
+        if (me.ExitCode != 0 || me.Truncated) return 0;
+        using var account = Parse(me.Output);
+        return TryProperty(account.RootElement, "id", out var id) && id.ValueKind == JsonValueKind.Number &&
+            id.TryGetInt64(out var accountId) && accountId > 0 ? accountId : 0;
+    }
+
+    private static bool MatchesUser(JsonElement obj, long accountId) =>
+        TryProperty(obj, "user", out var user) && TryProperty(user, "id", out var id) &&
+        id.ValueKind == JsonValueKind.Number && id.TryGetInt64(out var author) && author == accountId;
 
     private static EngineeringPullRequestResult? Validate(JsonElement value, string branch, string sha)
     {

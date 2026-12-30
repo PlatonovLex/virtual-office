@@ -20,7 +20,7 @@ public sealed partial class OfficeStore
         return Write((connection, tx) =>
         {
             var task = FindTask(connection, tx, taskId);
-            if (task.ProjectId is not null)
+            if (task.ProjectId is not null || IsQaCard(connection, tx, taskId))
                 throw Conflict("Инженерная задача не может исполняться в текстовой очереди или DEMO.");
             if (IsOwnerChatTask(connection, tx, taskId)) throw Conflict("Личные сообщения отправляются только из чата.");
             if (IsTeamWorkTask(connection, tx, taskId)) throw Conflict("Совместная проработка не исполняется в обычной очереди.");
@@ -184,6 +184,8 @@ public sealed partial class OfficeStore
                 AND NOT EXISTS(SELECT 1 FROM engineering_document_runs d WHERE d.work_item_id=work_items.id)
                 AND NOT EXISTS(SELECT 1 FROM engineering_document_reviews d WHERE d.work_item_id=work_items.id)
                 AND NOT EXISTS(SELECT 1 FROM engineering_pr_reviews d WHERE d.work_item_id=work_items.id)
+                AND NOT EXISTS(SELECT 1 FROM engineering_code_reviews d WHERE d.work_item_id=work_items.id)
+                AND NOT EXISTS(SELECT 1 FROM engineering_code_rounds d WHERE d.work_item_id=work_items.id)
                 AND NOT EXISTS(SELECT 1 FROM engineering_pr_review_retries d WHERE d.prior_work_item_id=work_items.id)
                 AND NOT EXISTS(SELECT 1 FROM engineering_document_revisions d WHERE d.victor_work_item_id=work_items.id OR d.steve_work_item_id=work_items.id)
                 AND NOT EXISTS(SELECT 1 FROM engineering_revision_author_retries d WHERE d.previous_victor_work_item_id=work_items.id)

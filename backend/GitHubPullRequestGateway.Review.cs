@@ -69,12 +69,21 @@ public sealed partial class GitHubPullRequestGateway
 
     private sealed record PriorReview(long Id, string Commit, string Marker, string Body);
 
+    // Both workflows share the same GitHub COMMENT transport and marker rules.
+    // Only the evidence preceding that transport differs between documents and code.
+    private sealed record ReviewTarget(int PrNumber, string PrUrl, string CommitSha, int FileCount, long? AccountId = null,
+        int CommitCount = 1)
+    {
+        public static implicit operator ReviewTarget(EngineeringDocumentPublicationView document) =>
+            new(document.PrNumber!.Value, document.PrUrl!, document.CommitSha!, 1);
+    }
+
     // Each review is the immutable expected COMMENT reconstructed from persisted
     // evidence, not a hint obtained from a model or an arbitrary GitHub marker.
-    private static PriorReview[]? RevisionReviews(EngineeringTaskView task, EngineeringDocumentPublicationView publication,
+    private static PriorReview[]? RevisionReviews(EngineeringTaskView task, string? head,
         IReadOnlyList<EngineeringPriorReviewEvidence>? history, bool includesHead)
     {
-        if (history is null || history.Count < 1 || history.Count > (includesHead ? 7 : 6)) return null;
+        if (!LowerHex(head, 40) || history is null || history.Count < 1 || history.Count > (includesHead ? 7 : 6)) return null;
         var reviews = new List<PriorReview>();
         var ids = new HashSet<long>();
         var commits = new HashSet<string>(StringComparer.Ordinal);
@@ -87,7 +96,7 @@ public sealed partial class GitHubPullRequestGateway
                 marker != ReviewMarkerPrefix + entry.RunId + " -->" || !markers.Add(marker)) return null;
             reviews.Add(new(entry.ReviewId, entry.CommitSha, marker, entry.Body));
         }
-        if (includesHead ? reviews[^1].Commit != publication.CommitSha : commits.Contains(publication.CommitSha!))
+        if (includesHead ? reviews[^1].Commit != head : commits.Contains(head!))
             return null;
         return reviews.ToArray();
     }
@@ -96,7 +105,7 @@ public sealed partial class GitHubPullRequestGateway
         EngineeringTaskView task, EngineeringDocumentPublicationView newPublication, string newContent, string body,
         IReadOnlyList<EngineeringPriorReviewEvidence> history, CancellationToken ct)
     {
-        var prior = RevisionReviews(task, newPublication, history, includesHead: false);
+        var prior = RevisionReviews(task, newPublication.CommitSha, history, includesHead: false);
         return prior is null ? Task.FromResult(ReviewCommentBlock("github_prior_review_identity")) :
             PostReviewCommentCoreAsync(project, task, newPublication, newContent, body, prior, ct);
     }
@@ -107,7 +116,7 @@ public sealed partial class GitHubPullRequestGateway
         EngineeringDocumentPublicationView oldPublication, string oldContent, IReadOnlyList<EngineeringPriorReviewEvidence> history,
         CancellationToken ct)
     {
-        var prior = RevisionReviews(task, oldPublication, history, includesHead: true);
+        var prior = RevisionReviews(task, oldPublication.CommitSha, history, includesHead: true);
         if (!Available || prior is null || !ReviewIdentity(project, task, oldPublication, oldContent, out var bytes, out var blobSha)) return false;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(90));
@@ -158,27 +167,37 @@ public sealed partial class GitHubPullRequestGateway
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(90));
         var token = timeout.Token;
-        var postStarted = false;
         try
         {
             var snapshot = await ReadReviewCoreAsync(task, publication, expectedDocument, bytes, blobSha, token);
             if (!snapshot.Success) return ReviewCommentBlock(snapshot.Error ?? "github_review_read_failed");
+            return await PublishVerifiedCommentAsync(task, publication, prior, marker, body, token);
+        }
+        catch (OperationCanceledException)
+        {
+            return ReviewCommentBlock(ct.IsCancellationRequested ? "github_cancelled" : "github_review_comment_timeout");
+        }
+        catch (Exception error) when (SafeFailure(error)) { return ReviewCommentBlock("github_review_lookup_failed"); }
+    }
 
-            var endpoint = PullEndpoint(publication) + "/reviews";
-            var (historyError, existing) = await VerifyReviewHistoryAsync(publication, prior, marker, body, token);
-            if (historyError is not null) return ReviewCommentBlock(historyError);
-            // Metadata may have changed after the file verification while listing reviews.
-            if (!await VerifyReviewPullAsync(task, publication, token))
-                return ReviewCommentBlock("github_review_revision_changed");
-
-            if (existing is not null)
-            {
-                return await VerifyReviewCommentAsync(endpoint, existing, publication, body, token)
-                    ? existing : ReviewCommentBlock("github_review_conflict");
-            }
-
-            token.ThrowIfCancellationRequested();
-            postStarted = true;
+    private async Task<EngineeringPrReviewCommentResult> PublishVerifiedCommentAsync(EngineeringTaskView task,
+        ReviewTarget publication, IReadOnlyList<PriorReview> prior, string marker, string body, CancellationToken token)
+    {
+        var endpoint = PullEndpoint(publication) + "/reviews";
+        var (historyError, existing) = await VerifyReviewHistoryAsync(publication, prior, marker, body, token);
+        if (historyError is not null) return ReviewCommentBlock(historyError);
+        // Metadata may have changed after the file verification while listing reviews.
+        if (!await VerifyReviewPullAsync(task, publication, token))
+            return ReviewCommentBlock("github_review_revision_changed");
+        if (existing is not null)
+        {
+            return await VerifyReviewCommentAsync(endpoint, existing, publication, body, token) &&
+                (publication.AccountId is null || await VerifyReviewPullAsync(task, publication, token))
+                ? existing : ReviewCommentBlock("github_review_conflict");
+        }
+        token.ThrowIfCancellationRequested();
+        try
+        {
             var posted = await InvokeAsync(["api", "--hostname", "github.com", "--method", "POST", endpoint,
                 "--raw-field", "event=COMMENT", "--raw-field", "commit_id=" + publication.CommitSha,
                 "--raw-field", "body=" + body], token);
@@ -190,19 +209,14 @@ public sealed partial class GitHubPullRequestGateway
                 return ReviewCommentBlock("github_review_comment_unconfirmed");
             return accepted;
         }
-        catch (OperationCanceledException)
+        catch (Exception error) when (error is OperationCanceledException || SafeFailure(error))
         {
-            return ReviewCommentBlock(postStarted ? "github_review_comment_unconfirmed" :
-                ct.IsCancellationRequested ? "github_cancelled" : "github_review_comment_timeout");
-        }
-        catch (Exception error) when (SafeFailure(error))
-        {
-            return ReviewCommentBlock(postStarted ? "github_review_comment_unconfirmed" : "github_review_lookup_failed");
+            return ReviewCommentBlock("github_review_comment_unconfirmed");
         }
     }
 
     private async Task<(string? Error, EngineeringPrReviewCommentResult? Existing)> VerifyReviewHistoryAsync(
-        EngineeringDocumentPublicationView publication, IReadOnlyList<PriorReview> prior, string? marker, string? body, CancellationToken token)
+        ReviewTarget publication, IReadOnlyList<PriorReview> prior, string? marker, string? body, CancellationToken token)
     {
         var endpoint = PullEndpoint(publication) + "/reviews";
         // A full page cannot demonstrate completeness. No --paginate: fail closed.
@@ -270,33 +284,39 @@ public sealed partial class GitHubPullRequestGateway
                 !IntEquals(list[0], "deletions", 0) || HasProperty(list[0], "previous_filename"))
                 return ReviewReadBlock("github_review_files_mismatch");
         }
-        var content = await InvokeAsync(["api", "--hostname", "github.com", "--method", "GET",
-            RepoEndpoint + "/contents/" + EngineeringDocumentGateway.DocumentPath,
-            "--raw-field", "ref=" + publication.CommitSha], token);
-        if (content.ExitCode != 0 || content.Truncated) return ReviewReadBlock("github_review_content_failed");
-        using (var json = Parse(content.Output))
-        {
-            var file = json.RootElement;
-            if (!StringEquals(file, "path", EngineeringDocumentGateway.DocumentPath) ||
-                !StringEquals(file, "type", "file") || !StringEquals(file, "encoding", "base64") ||
-                !StringEquals(file, "sha", blobSha) || !IntEquals(file, "size", expectedBytes.Length) ||
-                !TryProperty(file, "content", out var encoded) || encoded.ValueKind != JsonValueKind.String)
-                return ReviewReadBlock("github_review_content_mismatch");
-            var base64 = encoded.GetString()!;
-            // A 20000-UTF-16-unit document is at most 60000 UTF-8 bytes. Permit its base64
-            // plus GitHub's wrapped lines, while bounding decoded allocation and stdout.
-            if (base64.Length > 90_000) return ReviewReadBlock("github_review_content_mismatch");
-            byte[] remote;
-            try { remote = Convert.FromBase64String(base64); }
-            catch (FormatException) { return ReviewReadBlock("github_review_content_mismatch"); }
-            if (!remote.AsSpan().SequenceEqual(expectedBytes)) return ReviewReadBlock("github_review_content_mismatch");
-        }
+        var error = await VerifyRemoteFileAsync(EngineeringDocumentGateway.DocumentPath, publication.CommitSha!, expectedBytes, blobSha, token);
+        if (error is not null) return ReviewReadBlock(error);
         if (!await VerifyReviewPullAsync(task, publication, token))
             return ReviewReadBlock("github_review_revision_changed");
         return new(true, document, null);
     }
 
-    private async Task<bool> VerifyReviewPullAsync(EngineeringTaskView task, EngineeringDocumentPublicationView publication,
+    private async Task<string?> VerifyRemoteFileAsync(string path, string commit, byte[] expectedBytes, string blobSha, CancellationToken token)
+    {
+        var content = await InvokeAsync(["api", "--hostname", "github.com", "--method", "GET",
+            RepoEndpoint + "/contents/" + path, "--raw-field", "ref=" + commit], token);
+        if (content.ExitCode != 0 || content.Truncated) return "github_review_content_failed";
+        using (var json = Parse(content.Output))
+        {
+            var file = json.RootElement;
+            if (!StringEquals(file, "path", path) || HasProperty(file, "submodule_git_url") || HasProperty(file, "target") ||
+                !StringEquals(file, "type", "file") || !StringEquals(file, "encoding", "base64") ||
+                !StringEquals(file, "sha", blobSha) || !IntEquals(file, "size", expectedBytes.Length) ||
+                !TryProperty(file, "content", out var encoded) || encoded.ValueKind != JsonValueKind.String)
+                return "github_review_content_mismatch";
+            var base64 = encoded.GetString()!;
+            // A 20000-UTF-16-unit document is at most 60000 UTF-8 bytes. Permit its base64
+            // plus GitHub's wrapped lines, while bounding decoded allocation and stdout.
+            if (base64.Length > 90_000) return "github_review_content_mismatch";
+            byte[] remote;
+            try { remote = Convert.FromBase64String(base64); }
+            catch (FormatException) { return "github_review_content_mismatch"; }
+            if (!remote.AsSpan().SequenceEqual(expectedBytes)) return "github_review_content_mismatch";
+        }
+        return null;
+    }
+
+    private async Task<bool> VerifyReviewPullAsync(EngineeringTaskView task, ReviewTarget publication,
         CancellationToken ct)
     {
         var result = await InvokeAsync(["api", "--hostname", "github.com", "--method", "GET", PullEndpoint(publication)], ct);
@@ -307,11 +327,13 @@ public sealed partial class GitHubPullRequestGateway
         return valid is not null && valid.Number == publication.PrNumber && valid.Url == publication.PrUrl &&
             TryProperty(value, "draft", out var draft) && draft.ValueKind == JsonValueKind.False &&
             TryProperty(value, "base", out var @base) && StringEquals(@base, "sha", task.BaseCommit!) &&
-            IntEquals(value, "changed_files", 1);
+            IntEquals(value, "changed_files", publication.FileCount) &&
+            (publication.AccountId is null ||
+                IntEquals(value, "commits", publication.CommitCount) && MatchesUser(value, publication.AccountId.Value));
     }
 
     private async Task<bool> VerifyReviewCommentAsync(string endpoint, EngineeringPrReviewCommentResult evidence,
-        EngineeringDocumentPublicationView publication, string body, CancellationToken ct)
+        ReviewTarget publication, string body, CancellationToken ct)
     {
         var result = await InvokeAsync(["api", "--hostname", "github.com", "--method", "GET",
             endpoint + "/" + evidence.ReviewId!.Value.ToString(CultureInfo.InvariantCulture)], ct);
@@ -321,17 +343,18 @@ public sealed partial class GitHubPullRequestGateway
     }
 
     private static EngineeringPrReviewCommentResult? ValidateReviewComment(JsonElement review,
-        EngineeringDocumentPublicationView publication, string body)
+        ReviewTarget publication, string body)
     {
         if (!StringEquals(review, "state", "COMMENTED") || !StringEquals(review, "commit_id", publication.CommitSha!) ||
+            publication.AccountId is long account && !MatchesUser(review, account) ||
             !StringEquals(review, "body", body) || !TryProperty(review, "id", out var idElement) ||
             idElement.ValueKind != JsonValueKind.Number || !idElement.TryGetInt64(out var id) || id <= 0) return null;
         var url = publication.PrUrl + "#pullrequestreview-" + id.ToString(CultureInfo.InvariantCulture);
         return StringEquals(review, "html_url", url) ? new(true, id, url, null) : null;
     }
 
-    private static string PullEndpoint(EngineeringDocumentPublicationView publication) =>
-        PullsEndpoint + "/" + publication.PrNumber!.Value.ToString(CultureInfo.InvariantCulture);
+    private static string PullEndpoint(ReviewTarget publication) =>
+        PullsEndpoint + "/" + publication.PrNumber.ToString(CultureInfo.InvariantCulture);
 
     private static bool ReviewIdentity(EngineeringProject project, EngineeringTaskView task,
         EngineeringDocumentPublicationView publication, string expectedDocument, out byte[] bytes, out string blobSha)
@@ -352,9 +375,14 @@ public sealed partial class GitHubPullRequestGateway
             sha256 != publication.DocumentSha256) return false;
         // GitHub's Git SHA-1 blob identity is not the separate Office SHA-256 of raw bytes.
         // Both remote files and contents must refer to this exact blob (incl. line endings).
-        var header = Encoding.ASCII.GetBytes("blob " + bytes.Length.ToString(CultureInfo.InvariantCulture) + "\0");
-        blobSha = Convert.ToHexStringLower(SHA1.HashData([.. header, .. bytes]));
+        blobSha = ReviewBlobSha(bytes);
         return true;
+    }
+
+    private static string ReviewBlobSha(byte[] bytes)
+    {
+        var header = Encoding.ASCII.GetBytes("blob " + bytes.Length.ToString(CultureInfo.InvariantCulture) + "\0");
+        return Convert.ToHexStringLower(SHA1.HashData([.. header, .. bytes]));
     }
 
     private static bool ReviewBody(string body, out string marker)

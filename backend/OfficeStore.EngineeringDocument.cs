@@ -45,7 +45,7 @@ public sealed partial class OfficeStore
         FindEngineeringDocument(connection, tx, taskId) ?? throw Conflict("Инженерное предложение ещё не создано.");
 
     private static bool IsEngineeringDocumentWork(SqliteConnection connection, SqliteTransaction tx, string workItemId) =>
-        Scalar(connection, tx, "SELECT task_id FROM engineering_code_runs WHERE work_item_id=$work UNION ALL SELECT task_id FROM engineering_document_runs WHERE work_item_id=$work UNION ALL SELECT task_id FROM engineering_document_reviews WHERE work_item_id=$work UNION ALL SELECT task_id FROM engineering_pr_reviews WHERE work_item_id=$work UNION ALL SELECT task_id FROM engineering_pr_review_retries WHERE prior_work_item_id=$work UNION ALL SELECT task_id FROM engineering_document_revisions WHERE victor_work_item_id=$work OR steve_work_item_id=$work UNION ALL SELECT task_id FROM engineering_revision_author_retries WHERE previous_victor_work_item_id=$work LIMIT 1", ("$work", workItemId)) is not null;
+        Scalar(connection, tx, "SELECT task_id FROM engineering_code_qa WHERE work_item_id=$work UNION ALL SELECT task_id FROM engineering_code_runs WHERE work_item_id=$work UNION ALL SELECT task_id FROM engineering_document_runs WHERE work_item_id=$work UNION ALL SELECT task_id FROM engineering_document_reviews WHERE work_item_id=$work UNION ALL SELECT task_id FROM engineering_pr_reviews WHERE work_item_id=$work UNION ALL SELECT task_id FROM engineering_code_reviews WHERE work_item_id=$work UNION ALL SELECT task_id FROM engineering_code_rounds WHERE work_item_id=$work UNION ALL SELECT task_id FROM engineering_pr_review_retries WHERE prior_work_item_id=$work UNION ALL SELECT task_id FROM engineering_document_revisions WHERE victor_work_item_id=$work OR steve_work_item_id=$work UNION ALL SELECT task_id FROM engineering_revision_author_retries WHERE previous_victor_work_item_id=$work LIMIT 1", ("$work", workItemId)) is not null;
 
     private static EngineeringDocumentRow? ExistingEngineeringDocument(SqliteConnection connection, SqliteTransaction tx,
         string taskId, string clientId, string expectedWorkspaceId)
@@ -243,6 +243,7 @@ public sealed partial class OfficeStore
 
     private static void BlockEngineeringDocumentForWork(SqliteConnection connection, SqliteTransaction tx, string workItemId, string error)
     {
+        BlockCodeQaForWork(connection, tx, workItemId, error);
         BlockEngineeringCodeForWork(connection, tx, workItemId, error);
         BlockEngineeringRevisionForWork(connection, tx, workItemId, error);
         BlockEngineeringReviewForWork(connection, tx, workItemId, error);
