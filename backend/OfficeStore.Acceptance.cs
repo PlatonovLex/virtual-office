@@ -80,7 +80,7 @@ public sealed partial class OfficeStore
             pr.CommitSha==q.CommitSha && pr.PrNumber==q.PrNumber && PrReviewRunConfirmed(db,tx,row) &&
             MatchesCodeReview(db,tx,pr) && FindTask(db,tx,q.TaskId).Status=="review" &&
             Scalar(db,tx,"""
-                SELECT 1 FROM agent_runs r JOIN engineering_code_qa q ON q.run_id=r.id AND q.work_item_id=r.work_item_id
+                SELECT 1 FROM agent_runs r JOIN engineering_qa_current q ON q.run_id=r.id AND q.work_item_id=r.work_item_id
                 WHERE r.id=$run AND r.task_id=q.card_id AND r.agent_id='luis' AND r.runtime_id=$runtime AND r.status='succeeded'
                 """,("$run",q.RunId),("$runtime",RuntimeBindings.LuisCodex)) is not null;
     }

@@ -1320,6 +1320,12 @@ const engineeringTaskUI = (() => {
           row('Проверяемый SHA',q.commitSha));
         if (q.changedHead) panel.append(row('Обнаружен другой SHA',q.changedHead));
         if (!stale && q.status === 'queued') panel.append(el('p','context-muted','Перед запросом Луису офис проверяет SHA и результаты тестов. Для новых задач нужен успешный office-verify.'));
+        if (q.previousReport?.decision === 'inconclusive' && q.previousReport.commitSha === q.commitSha) {
+          const history = el('details','engineering-history');
+          history.append(el('summary','','Первое заключение Луиса · не хватило данных'));
+          for (const line of q.previousReport.checks) history.append(el('p','',line));
+          panel.append(history);
+        }
         if (q.evidence) panel.append(el('p','context-muted',(q.evidence.startsWith('PASS GitHub Actions') ? 'Проверка CI · ' : 'Изолированный тест · ') + q.evidence));
         if (q.report) {
           panel.append(el('strong','',(stale ? 'На прежнем SHA · ' : '') + qaStates[q.status] + ' · заключение передано Стиву'));

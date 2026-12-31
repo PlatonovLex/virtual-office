@@ -81,7 +81,7 @@ var recovery = Seed("foxy"); var publishing = Seed("victor");
 var a = Seed("victor"); var b = Seed("foxy"); var rejected = Seed("victor"); var interrupted = Seed("victor"); var partial = Seed("foxy");
 using (var store = OpenStore())
 {
-    using (var migration = OpenDb()) Check((string?)Scalar(migration,"SELECT value FROM settings WHERE key='schema_version'") == "30", "additive V23 to V30 migration");
+    using (var migration = OpenDb()) Check((string?)Scalar(migration,"SELECT value FROM settings WHERE key='schema_version'") == "31", "additive V23 to V31 migration");
     Check(View(store,a) is null, "new task initially has no code run");
     var first = Start(store,a);
     Check(first.Run is { AgentId: "victor", RuntimeId:"codex-cli-victor-v1" } && first.View is { Status:"proposing", AuthorId:"victor", ReviewerId:"foxy" }, "immutable Victor/Foxy author/reviewer and claimed native run");
@@ -372,6 +372,52 @@ using (var store = OpenStore())
             Check(Complete(store,TakeStage(employee,stage),Verdict(current.CommitSha,decision)).Status=="succeeded","accepted "+employee);
         return MergeCandidate();
     }
+    var timedOut=Seed("foxy");
+    var originalRun=Start(store,timedOut).Run!;
+    Call(store,"CompleteRun",originalRun.Id,new AgentExecutionResult("timeout","No proposal"));
+    var extra=FreshQa(110,'5');
+    void Link(string sha)=>Call(store,"LinkReviewedHandoff",project,timedOut.Task,originalRun.Id,extra.TaskId,sha);
+    Reject(409,()=>Link(extra.CommitSha),"unrelated card is not a handoff");
+    using(var fixtureDb=OpenDb())
+        Exec(fixtureDb,"UPDATE tasks SET description=$text WHERE id=$id",
+            ("$text",$"Реализация по карточке {timedOut.Task}. Synthetic."),("$id",extra.TaskId));
+    Reject(409,()=>Link(baseCommit),"handoff needs reviewed commit");
+    Link(extra.CommitSha);
+    Check(store.GetEngineeringTask(timedOut.Task).TaskStatus=="review","linked task waits for merge");
+    Reject(409,()=>store.ChangeStatus(timedOut.Task,"done"),"link cannot bypass merge");
+    Reject(409,()=>Link(extra.CommitSha),"one link only");
+    var firstLuis=TakeQa(extra);
+    var unsure=Answer(extra.CommitSha).Replace("passed","inconclusive");
+    Check(Complete(store,firstLuis,unsure).Status=="succeeded" && Call(store,"PendingAcceptance") is null,
+        "inconclusive QA never starts acceptance");
+    var initial=store.Snapshot().Tasks.Single(t=>t.Id==extra.CardId).CodeQa!;
+    var buildProof=$"PASS GitHub Actions · office-verify · {extra.CommitSha} · job 123 · PR #110";
+    object? Supplement(CodeQaView q,string evidence)=>Call(store,"ClaimQaSupplement",project,q,"verified diff",evidence);
+    Reject(409,()=>Supplement(initial,initial.Evidence!),"no repeated evidence");
+    Reject(409,()=>Supplement(initial with {RunId=null},buildProof),"exact previous Luis run required");
+    Reject(409,()=>Supplement(initial with {CommitSha=baseCommit},buildProof),"same reviewed SHA only");
+    Reject(409,()=>Supplement(View(store,automatic)!.Qa!.Single(),buildProof.Replace(extra.CommitSha,autoQa.CommitSha)),"defect is final");
+    var followup=Supplement(initial,buildProof)!;
+    var nextLuis=(RuntimeRunView)followup.GetType().GetProperty("Run")!.GetValue(followup)!;
+    Reject(409,()=>Supplement(initial,buildProof),"concurrent supplement blocked");
+    Check(nextLuis.Id!=firstLuis.Id && Complete(store,nextLuis,Answer(extra.CommitSha)).Status=="succeeded" &&
+        NextStage() is {PreviousReport.Decision:"inconclusive",Report.Decision:"passed"} secondReport &&
+        secondReport.PreviousRunId==firstLuis.Id && secondReport.RunId==nextLuis.Id && secondReport.Evidence==buildProof,"two independent, preserved reports");
+    Reject(409,()=>Supplement(initial,buildProof),"supplement not replayable");
+    using(var audit=OpenDb())
+    {
+        SqlReject(audit,"UPDATE engineering_qa_supplements SET report=NULL","supplement immutable");
+        SqlReject(audit,"DELETE FROM engineering_qa_supplements","supplement retained");
+        SqlReject(audit,"UPDATE engineering_code_qa SET report=NULL WHERE status='inconclusive'","original report immutable");
+    }
+    foreach(var (person,n,stageDecision) in new[]{("steve",1,"approve"),("kitty",2,"approve"),("sam",3,"ready")})
+        Check(Complete(store,TakeStage(person,n),Verdict(extra.CommitSha,stageDecision)).Status=="succeeded","supplement reviewed by "+person);
+    var accepted=MergeCandidate();
+    Check((bool)Call(store,"ReserveMerge",project,accepted)! &&
+        (bool)Call(store,"ConfirmMerge",project,accepted,new string('1',40))!,"supplement must pass regular merge guards");
+    Check(store.GetEngineeringTask(timedOut.Task).TaskStatus=="done" &&
+        View(store,timedOut)!.Status=="blocked" && store.RuntimeRuns().Single(r=>r.Id==originalRun.Id).Status=="timeout",
+        "merge closes the original card while retaining failed attempt");
     var merged=FinishTeam(101,'4');
     Check((bool)Call(store,"WaitMerge",merged,"waiting for CI")! && !(bool)Call(store,"WaitMerge",merged,"waiting for CI")!,
         "send blocker to Steve once");
@@ -452,7 +498,9 @@ using (var restarted = OpenStore())
     Check(restarted.Snapshot().Tasks.Any(t=>t.CodeQa is {PrNumber:98, Acceptance:[{Status:"blocked"}]}) &&
         Call(restarted,"PendingAcceptance")==null,"restart interrupts acceptance without replay");
     Check(restarted.Snapshot().Tasks.Count(t=>t.CodeQa is {PrNumber:94, Status:"blocked",Report:null})==1 &&
-        Call(restarted,"PendingCodeQa") is null && restarted.RuntimeRuns().Count(r=>r.AgentId=="luis")==10,
+        Call(restarted,"PendingCodeQa") is null && restarted.RuntimeRuns().Count(r=>r.AgentId=="luis")==12 &&
+        restarted.Snapshot().Tasks.Single(t=>t.CodeQa?.PrNumber==110).CodeQa is
+            {Status:"passed", PreviousReport.Decision:"inconclusive", Merge.Status:"merged"},
         "restart interrupts QA without duplicate assignment or request");
     Check(View(restarted,a)!.Qa!.Single() is { ChangedHead:not null, Report.Decision:"passed" },"historic QA preserved after restart");
     Check(View(restarted,recovery)?.Review is {Status:"commented",ReviewId:23} && View(restarted,recovery)!.Rounds![0].PriorReview.ReviewId==17 && Call(restarted,"PendingCodeReview") is null,"confirmed review survives restart");

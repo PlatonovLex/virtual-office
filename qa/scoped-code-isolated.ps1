@@ -35,7 +35,7 @@ function Start-Office([string]$phase) {
     $deadline=(Get-Date).AddSeconds(30)
     do {
         $script:server.Refresh(); if ($script:server.HasExited) { throw "QA API exited: $run" }
-        try { $h=Invoke-RestMethod "$base/api/health" -TimeoutSec 1; if ($h.status -eq 'ok' -and $h.pid -eq $script:server.Id -and $h.build -eq 'V8.25') { return } } catch {}
+        try { $h=Invoke-RestMethod "$base/api/health" -TimeoutSec 1; if ($h.status -eq 'ok' -and $h.pid -eq $script:server.Id -and $h.build -eq 'V8.26') { return } } catch {}
         Start-Sleep -Milliseconds 100
     } while ((Get-Date) -lt $deadline)
     throw 'QA API identity/version not verified.'
@@ -88,7 +88,7 @@ try {
     Set-TestEnv 'VirtualOffice__Engineering__AllowScopedCodeEngineering' 'true'
     Start-Office 'propose-apply'; Phase 'propose-apply'; Stop-Office
     Start-Office 'restart'; Phase 'restart'; Stop-Office
-    Write-Output 'PASS scoped code V8.25 API synthetic peers, local apply, rejection, restart; prepared fixtures, no clone/real provider/remote writes.'
+    Write-Output 'PASS scoped code V8.26 API synthetic peers, local apply, rejection, restart; prepared fixtures, no clone/real provider/remote writes.'
 } finally {
     Stop-Office
     foreach ($key in $saved.Keys) { [Environment]::SetEnvironmentVariable($key,$saved[$key],'Process') }

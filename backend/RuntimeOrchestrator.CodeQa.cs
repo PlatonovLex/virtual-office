@@ -27,14 +27,19 @@ public sealed partial class RuntimeOrchestrator
         if (_store.ObserveQaHead(qa,head)) await NotifyAsync();
     }
 
-    internal async Task DispatchCodeQaAsync(IServiceProvider services, CodeQaView qa, CancellationToken stop, bool acceptance=false)
+    internal async Task DispatchCodeQaAsync(IServiceProvider services, CodeQaView qa, CancellationToken stop, bool acceptance=false, bool supplement=false)
     {
         void Wait(string reason)
         {
+            if (supplement) throw new OfficeApiException(409,reason);
             if (acceptance) _store.WaitAcceptance(qa,reason);
             else _store.WaitCodeQa(qa,reason);
         }
-        if (!await _dispatch.WaitAsync(0, stop)) return;
+        if (!await _dispatch.WaitAsync(0, stop))
+        {
+            if (supplement) throw new OfficeApiException(409,"Офис занят.");
+            return;
+        }
         ClaimedRun? claim = null;
         try
         {
@@ -49,7 +54,9 @@ public sealed partial class RuntimeOrchestrator
             var pr = code.Review!;
             var evidence = acceptance ? qa.Evidence : code.TaskId==OfficeStore.UsagePilot
                 ? await QaChecksAsync(code, services.GetRequiredService<IConfiguration>()["VirtualOffice:QaNode"], stop)
-                : await CiEvidenceAsync(github,qa.CommitSha,stop);
+                : await CiEvidenceAsync(github,qa,stop,supplement);
+            if (supplement && (evidence is null || evidence == qa.Evidence))
+                throw new OfficeApiException(409,"Нет новых подтверждённых результатов для этого SHA.");
             if (!acceptance && code.TaskId!=OfficeStore.UsagePilot && evidence is null)
             {
                 _store.AwaitQaChecks(qa);
@@ -69,7 +76,8 @@ public sealed partial class RuntimeOrchestrator
             lock (_control)
             {
                 if (_draining || stop.IsCancellationRequested) return;
-                claim = acceptance ? _store.ClaimAcceptance(project,qa,diff) : _store.ClaimCodeQa(project, qa, diff, evidence);
+                claim = acceptance ? _store.ClaimAcceptance(project,qa,diff) :
+                    supplement ? _store.ClaimQaSupplement(project,qa,diff,evidence) : _store.ClaimCodeQa(project,qa,diff,evidence);
             }
             if (claim is null) return;
             await ExecuteClaimedAsync(claim, CancellationToken.None, async token =>
@@ -78,11 +86,15 @@ public sealed partial class RuntimeOrchestrator
                 if (latest?.Review is null || latest.Review.RunId != pr.RunId || latest.Publication != code.Publication ||
                     latest.ProposalSha256 != code.ProposalSha256) return false;
                 var after = await github.ReadQaSnapshotAsync(project, _store.GetEngineeringTask(qa.TaskId), latest, history, token);
-                return after.Success && after.Content == diff && (code.TaskId==OfficeStore.UsagePilot ||
-                    await github.PassedOfficeChecksAsync(qa.CommitSha,token));
+                if (!after.Success || after.Content!=diff) return false;
+                if (code.TaskId==OfficeStore.UsagePilot) return true;
+                if (evidence.Contains(" · job ",StringComparison.Ordinal))
+                    return await CiEvidenceAsync(github,qa,token,true)==evidence;
+                return await github.PassedOfficeChecksAsync(qa.CommitSha,token);
             });
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested && claim is null) { }
+        catch (OfficeApiException) when (supplement && claim is null) { throw; }
         catch (Exception)
         {
             if (claim is not null) _store.CancelRun(claim.Run.Id);
@@ -92,15 +104,16 @@ public sealed partial class RuntimeOrchestrator
         finally { _dispatch.Release(); await NotifyAsync(); }
     }
 
-    private static async Task<string?> CiEvidenceAsync(GitHubPullRequestGateway github, string sha, CancellationToken stop)
+    private static async Task<string?> CiEvidenceAsync(GitHubPullRequestGateway github, CodeQaView qa, CancellationToken stop, bool requireLog)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stop);
-        timeout.CancelAfter(TimeSpan.FromSeconds(25));
+        timeout.CancelAfter(TimeSpan.FromSeconds(45));
         try
         {
-            return await github.PassedOfficeChecksAsync(sha,timeout.Token)
-                ? $"PASS GitHub Actions · office-verify · {sha}. Подтверждён только итог CI. По diff проверь, покрыты ли требования тестами. Если данных мало, выбери inconclusive."
-                : null;
+            if (!await github.PassedOfficeChecksAsync(qa.CommitSha,timeout.Token)) return null;
+            var build=await github.ReadBuildEvidenceAsync(qa,timeout.Token);
+            if (requireLog || build is not null) return build;
+            return $"PASS GitHub Actions · office-verify · {qa.CommitSha}. Подтверждён только итог CI. По diff проверь, покрыты ли требования тестами. Если данных мало, выбери inconclusive.";
         }
         catch (Exception) when (!stop.IsCancellationRequested) { return null; }
     }

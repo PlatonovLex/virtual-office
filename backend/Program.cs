@@ -118,7 +118,7 @@ else
     app.MapGet("/", () => Results.Ok(new { name = "Virtual Office", mode = "demo", office = "/api/office" }));
 }
 
-app.MapGet("/api/health", () => Results.Ok(new { status = "ok", mode = "demo", build = "V8.25", managedInstance, pid = Environment.ProcessId }));
+app.MapGet("/api/health", () => Results.Ok(new { status = "ok", mode = "demo", build = "V8.26", managedInstance, pid = Environment.ProcessId }));
 app.MapGet("/api/office", () => store.Snapshot());
 app.MapGet("/api/usage", (string? period) => store.ReportUsage(period));
 // The bounded discussion is launched only by an explicit local JSON POST.
@@ -187,6 +187,36 @@ app.MapPost("/api/engineering/tasks/{id}/code/acceptance", async (string id, Que
     var qa = store.QueueAcceptance(id, request.ExpectedCommit);
     await Notify(hub, app.Logger);
     return Results.Ok(qa);
+});
+app.MapPost("/api/engineering/tasks/{id}/code/handoff", async (string id, JsonElement request, HttpContext context,
+    EngineeringProjectRegistry projects, IHubContext<OfficeHub> hub) =>
+{
+    RequireLocalLiveRequest(context);
+    var fields=ReadEngineeringFields(request,"failedRunId","successorId","expectedCommit");
+    if (!IsEngineeringHex(id,32) || !IsEngineeringHex(fields["expectedCommit"],40) ||
+        !IsEngineeringHex(fields["failedRunId"],32) || !IsEngineeringHex(fields["successorId"],32))
+        throw new OfficeApiException(400,"Нужны исходный запуск, новая задача и SHA.");
+    var project=projects.Get(store.GetEngineeringTask(id).ProjectId);
+    store.LinkReviewedHandoff(project,id,fields["failedRunId"],fields["successorId"],fields["expectedCommit"]);
+    await Notify(hub,app.Logger);
+    return Results.Ok(store.GetEngineeringTask(id));
+});
+app.MapPost("/api/engineering/tasks/{id}/code/qa/supplement", async (string id, JsonElement request, HttpContext context) =>
+{
+    RequireLocalLiveRequest(context);
+    var fields=ReadEngineeringFields(request,"expectedCommit","previousRunId");
+    if (!IsEngineeringHex(id,32) || !IsEngineeringHex(fields["expectedCommit"],40) ||
+        !IsEngineeringHex(fields["previousRunId"],32)) throw new OfficeApiException(400,"Нужны SHA и предыдущий запуск QA.");
+    var current=store.GetEngineeringCode(id);
+    var qa=current?.Qa?.SingleOrDefault(q=>q.CommitSha==fields["expectedCommit"]);
+    if (qa is not {Status:"inconclusive",ChangedHead:null,PreviousRunId:null,Report.Decision:"inconclusive"} ||
+        qa.RunId!=fields["previousRunId"] || current?.Publication?.CommitSha!=qa.CommitSha ||
+        current.Review?.CommitSha!=qa.CommitSha || id==OfficeStore.UsagePilot)
+        throw new OfficeApiException(409,"Нет незавершённого заключения для дополнения.");
+    await runtime.DispatchCodeQaAsync(context.RequestServices,qa,context.RequestAborted,supplement:true);
+    var result=store.GetEngineeringCode(id)!.Qa!.Single(q=>q.CardId==qa.CardId);
+    if (result.PreviousRunId!=qa.RunId) throw new OfficeApiException(409,"Дополнение не запущено.");
+    return Results.Ok(result);
 });
 app.MapPost("/api/engineering/tasks/{id}/code/qa", async (string id, QueueQaRequest request, GitHubPullRequestGateway github, IHubContext<OfficeHub> hub) =>
 {
