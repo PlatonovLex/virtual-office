@@ -46,6 +46,18 @@ public sealed partial class GitHubPullRequestGateway
         return StringEquals(statuses,"sha",sha) && (IntEquals(statuses,"total_count",0) || StringEquals(statuses,"state","success"));
     }
 
+    internal async Task<bool> MainReadyAsync(string? head,CancellationToken ct)
+    {
+        if(!Available || head is null || !LowerHex(head,40)) return false;
+        try
+        {
+            var remote=await ReadMergeDataAsync(RepoEndpoint+"/git/ref/heads/main",ct);
+            return StringEquals(remote,"ref","refs/heads/main") && TryProperty(remote,"object",out var obj) &&
+                StringEquals(obj,"type","commit") && StringEquals(obj,"sha",head) && await StrictMainAsync(ct);
+        }
+        catch(Exception) when(!ct.IsCancellationRequested) { return false; }
+    }
+
     private async Task<bool> StrictMainAsync(CancellationToken ct)
     {
         var rules = await ReadMergeDataAsync(RepoEndpoint+"/branches/main/protection",ct);

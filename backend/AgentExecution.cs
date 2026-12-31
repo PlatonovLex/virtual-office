@@ -7,7 +7,7 @@ public sealed record AgentExecutionRequest(string RunId, int Attempt, AgentView 
     AgentContextView Context, string? SessionRef, bool IsConsultation = false, bool IsOwnerChat = false,
     bool IsProductPlanning = false, string? EngineeringDocumentContext = null, string? EngineeringReviewContext = null,
     EngineeringPrReviewIdentity? EngineeringPrReview = null, bool IsEngineeringRevision = false,
-    string? EngineeringCodeContext = null, CodeQaRequest? CodeQa = null, AcceptanceRequest? Acceptance = null);
+    string? EngineeringCodeContext = null, CodeQaRequest? CodeQa = null, AcceptanceRequest? Acceptance = null, BacklogPrompt? Backlog = null);
 
 /// <summary>Only service-verified, task-scoped source snapshots cross the model boundary.
 /// The adapter is not a file editor, test runner, shell or publisher.</summary>

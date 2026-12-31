@@ -1105,3 +1105,22 @@ WHEN OLD.qa_card_id<>NEW.qa_card_id OR OLD.status='merged'
 BEGIN SELECT RAISE(ABORT,'Invalid merge transition'); END;
 CREATE TRIGGER IF NOT EXISTS merge_keep BEFORE DELETE ON engineering_code_merges
 BEGIN SELECT RAISE(ABORT,'Merge evidence is immutable'); END;
+
+-- V32: one explicit, restart-safe authorization for one backlog slice.
+CREATE TABLE IF NOT EXISTS backlog_cycles (
+    id TEXT PRIMARY KEY,
+    active INTEGER NOT NULL CHECK(active IN (0,1)),
+    revision INTEGER NOT NULL,
+    parent_id TEXT REFERENCES tasks(id),
+    task_id TEXT REFERENCES tasks(id),
+    snapshot TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS backlog_single_active ON backlog_cycles(active) WHERE active=1;
+CREATE TABLE IF NOT EXISTS backlog_decisions (
+    cycle_id TEXT NOT NULL REFERENCES backlog_cycles(id),
+    employee TEXT NOT NULL CHECK(employee IN ('sam','steve')),
+    card_id TEXT UNIQUE NOT NULL REFERENCES tasks(id),
+    run_id TEXT UNIQUE NOT NULL REFERENCES agent_runs(id),
+    candidates TEXT NOT NULL,
+    PRIMARY KEY(cycle_id, employee)
+);

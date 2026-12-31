@@ -8,13 +8,13 @@ public sealed partial class GitHubPullRequestGateway
     // Keep all untrusted runner output out of prompts and storage. Only fixed markers
     // from the build step may cross this boundary, never arbitrary log excerpts.
     internal const string AllowlistSignal = "PASS engineering publication allowlist contract";
-    internal static bool HasBuildSignal(string log, DateTimeOffset start, DateTimeOffset end)
+    internal static bool HasBuildSignal(string log, DateTimeOffset start, DateTimeOffset end, string signal=AllowlistSignal)
     {
         if (end < start) return false;
         foreach (var line in log.Split('\n'))
         {
             var space = line.IndexOf(' ');
-            if (space < 19 || space > 35 || line[(space+1)..].TrimEnd('\r') != AllowlistSignal) continue;
+            if (space < 19 || space > 35 || line[(space+1)..].TrimEnd('\r') != signal) continue;
             if (DateTimeOffset.TryParseExact(line[..space],"yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'",
                 CultureInfo.InvariantCulture,DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,out var time)
                 && time >= start && time < end.AddSeconds(1)) return true;
@@ -22,7 +22,7 @@ public sealed partial class GitHubPullRequestGateway
         return false;
     }
 
-    internal async Task<string?> ReadBuildEvidenceAsync(CodeQaView qa, CancellationToken ct)
+    internal async Task<string?> ReadBuildEvidenceAsync(CodeQaView qa, CancellationToken ct, string signal=AllowlistSignal)
     {
         if (!_codeEnabled || !Available || !LowerHex(qa.CommitSha,40) || qa.PrNumber<1 || !LowerHex(qa.TaskId,32)) return null;
         static long Id(JsonElement data,string name) =>
@@ -52,9 +52,9 @@ public sealed partial class GitHubPullRequestGateway
             !TryProperty(run,"pull_requests",out var prs) || prs.ValueKind!=JsonValueKind.Array ||
             !prs.EnumerateArray().Any(p=>IntEquals(p,"number",qa.PrNumber))) return null;
         var logs=await InvokeAsync(["api","--hostname","github.com","--method","GET",jobPath+"/logs","--allow-escape-sequences"],ct);
-        if (logs.ExitCode!=0 || logs.Truncated || !HasBuildSignal(logs.Output,start,end)) return null;
+        if (logs.ExitCode!=0 || logs.Truncated || !HasBuildSignal(logs.Output,start,end,signal)) return null;
         return $"PASS GitHub Actions · office-verify · {qa.CommitSha} · job {jobId} · PR #{qa.PrNumber}. " +
-            $"Build API and run offline contracts · success. Строка stdout из лога GitHub за время этого шага: {AllowlistSignal}\n"+
+            $"Build API and run offline contracts · success. Строка stdout из лога GitHub за время этого шага: {signal}\n"+
             $"https://github.com/{Repository}/actions/runs/{runId}/job/{jobId}";
     }
 }

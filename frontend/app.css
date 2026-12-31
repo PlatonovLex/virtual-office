@@ -274,3 +274,9 @@ body:has(.employee-dialog[open]){overflow:hidden}
 .product-revision-entry .team-result-badge{justify-self:start}
 .product-task-list{list-style:none;display:grid;gap:7px;padding:0;margin:0}
 .product-task-list li{display:grid;gap:4px;padding:10px 12px;border:1px solid #dce7da;border-radius:8px;min-width:0;background:#fcfefa;overflow-wrap:anywhere}
+.backlog-body{padding:20px 24px;display:grid;gap:12px;font-size:14px;line-height:1.55;overflow-wrap:anywhere}
+.backlog-body form{border-top:1px solid var(--line);padding-top:14px}
+.backlog-body label{margin:14px 0}
+.backlog-body p:empty,.backlog-body strong:empty{display:none}
+.backlog-body a{color:var(--green)}
+#backlog-error{color:#a55146}

@@ -1,0 +1,184 @@
+using Microsoft.Data.Sqlite;
+using System.Text.Json;
+
+namespace VirtualOffice.Api;
+
+public sealed partial class OfficeStore
+{
+    private static bool BacklogManaged(SqliteConnection db, SqliteTransaction tx, string id) =>
+        Scalar(db,tx,"""
+            SELECT 1 FROM backlog_cycles WHERE active=1 AND (parent_id=$id OR task_id=$id)
+            UNION ALL SELECT 1 FROM backlog_decisions WHERE card_id=$id LIMIT 1
+            """,("$id",id)) is not null;
+
+    private static TaskView[] BacklogCandidates(SqliteConnection db, SqliteTransaction tx)
+    {
+        // Only real PM decomposition records. Do not infer permission from a title, priority or assignee.
+        using var cmd=Command(db,tx,"""
+            SELECT t.id FROM tasks t LEFT JOIN engineering_tasks e ON e.task_id=t.id
+            WHERE t.status='backlog' AND (e.task_id IS NULL OR (e.project_id='virtual-office' AND e.state='not_prepared'))
+              AND t.id IN (SELECT task_id FROM product_revision_tasks UNION SELECT task_id FROM product_workflow_tasks)
+              AND NOT EXISTS(SELECT 1 FROM work_items w WHERE w.task_id=t.id)
+              AND NOT EXISTS(SELECT 1 FROM backlog_cycles b WHERE b.parent_id=t.id AND b.task_id IS NOT NULL)
+            ORDER BY CASE t.priority WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END,t.rowid LIMIT 8
+            """);
+        using var r=cmd.ExecuteReader();
+        var ids=new List<string>();
+        while(r.Read()) ids.Add(r.GetString(0));
+        r.Close();
+        return ids.Select(id=>FindTask(db,tx,id)).ToArray();
+    }
+
+    internal BacklogCycle? LatestBacklog()
+    {
+        lock (_gate)
+        {
+            using var db=Open();
+            using var tx=db.BeginTransaction(deferred:true);
+            return Scalar(db,tx,"SELECT snapshot FROM backlog_cycles ORDER BY rowid DESC LIMIT 1") is string json
+                ? JsonSerializer.Deserialize<BacklogCycle>(json) : null;
+        }
+    }
+
+    internal BacklogCycle StartBacklog(string clientId) => Write((db,tx) =>
+    {
+        var id=NormalizeEngineeringClientId(clientId);
+        if (Scalar(db,tx,"SELECT snapshot FROM backlog_cycles WHERE id=$id",("$id",id)) is string prior)
+            return JsonSerializer.Deserialize<BacklogCycle>(prior)!;
+        if (Scalar(db,tx,"SELECT 1 FROM backlog_cycles WHERE active=1") is not null)
+            throw Conflict("Офис уже выполняет задачу бэклога.");
+        if (BacklogCandidates(db,tx).Length==0) throw Conflict("Нет свободных задач из декомпозиции Сэма.");
+        if (!Enumerable.Range(1,3).All(i=>BoundForAcceptance(db,tx,i)) || !LuisBound(db,tx))
+            throw Conflict("Проверьте привязки команды.");
+        var cycle=new BacklogCycle(id,"select","Сэм выбирает задачу из бэклога.",Now());
+        Execute(db,tx,"INSERT INTO backlog_cycles(id,active,revision,snapshot) VALUES($id,1,0,$state)",
+            ("$id",id),("$state",JsonSerializer.Serialize(cycle)));
+        Event(db,tx,"backlog.started",null,"sam",null,cycle.Note,"manual");
+        return cycle;
+    });
+
+    private static BacklogCycle SaveCycle(SqliteConnection db,SqliteTransaction tx,BacklogCycle state)
+    {
+        var next=state with { Revision=state.Revision+1,UpdatedAt=Now() };
+        using var cmd=Command(db,tx,"""
+            UPDATE backlog_cycles SET snapshot=$json,active=$active,revision=revision+1,parent_id=$parent,task_id=$task
+            WHERE id=$id AND active=1 AND revision=$rev
+            """,("$json",JsonSerializer.Serialize(next)),("$active",next.Active?1:0),("$parent",next.ParentId),
+            ("$task",next.TaskId),("$id",next.Id),("$rev",state.Revision));
+        if(cmd.ExecuteNonQuery()!=1) throw Conflict("Этап бэклога изменился.");
+        Event(db,tx,"backlog."+next.Phase,null,next.Phase=="blocked" ? "steve" : "sam",
+            next.TaskId ?? next.ParentId,next.Note,"manual");
+        if(next.Phase=="blocked")
+        {
+            var ticket=InsertTask(db,tx,Guid.NewGuid().ToString("N"),"Разобрать блокировку цикла "+next.Id[..8],
+                $"Цикл {next.Id} · задача {next.TaskId ?? next.ParentId ?? "выбор"}\n{next.Note}","steve","high");
+            Event(db,tx,"task.assigned","sam","steve",ticket.Id,ticket.Title,"manual");
+        }
+        return next;
+    }
+
+    internal BacklogCycle RecordBacklog(BacklogCycle state) => Write((db,tx)=>SaveCycle(db,tx,state));
+
+    internal ClaimedRun? ClaimBacklog(BacklogCycle cycle) => Write<ClaimedRun?>((db,tx) =>
+    {
+        var sam=cycle.Phase=="select";
+        var employee=sam ? "sam" : "steve";
+        if ((!sam && cycle.Phase!="plan") || Scalar(db,tx,"""
+              SELECT 1 FROM backlog_cycles WHERE id=$id AND revision=$rev AND active=1
+              AND NOT EXISTS(SELECT 1 FROM backlog_decisions WHERE cycle_id=$id AND employee=$employee)
+              """,("$id",cycle.Id),("$rev",cycle.Revision),("$employee",employee)) is null) return null;
+        if(!BoundForAcceptance(db,tx,sam?3:1) || IsTeamContextProtected(db,tx,employee) ||
+           Scalar(db,tx,"SELECT 1 FROM work_items WHERE assignee_id=$id AND status='running'",("$id",employee)) is not null)
+            throw Conflict("Планировщик занят.");
+        var candidates=BacklogCandidates(db,tx).Where(t=>sam || t.Id==cycle.ParentId).ToArray();
+        if(candidates.Length==0) throw Conflict("Бэклог изменился.");
+        if(!sam)
+        {
+            var prior=(string)Scalar(db,tx,"SELECT candidates FROM backlog_decisions WHERE cycle_id=$id AND employee='sam'",("$id",cycle.Id))!;
+            if(!JsonSerializer.Deserialize<TaskView[]>(prior)!.Contains(candidates.Single()))
+                throw Conflict("Задача изменилась после выбора Сэма.");
+        }
+        var card=InsertTask(db,tx,Guid.NewGuid().ToString("N"),sam?"Выбор из бэклога":"Критерии подзадачи",
+            cycle.Note,employee,"high");
+        card=UpdateStatus(db,tx,card.Id,"in_progress",employee,"manual");
+        var (agent,run)=LeaseReviewCard(db,tx,card,true);
+        Execute(db,tx,"""
+            INSERT INTO backlog_decisions(cycle_id,employee,card_id,run_id,candidates) VALUES($id,$agent,$card,$run,$candidates)
+            """,("$id",cycle.Id),("$agent",employee),("$card",card.Id),("$run",run.Id),("$candidates",JsonSerializer.Serialize(candidates)));
+        Event(db,tx,"backlog.planning",employee,null,cycle.ParentId,card.Title,RuntimeBindings.Origin(run.RuntimeId));
+        return new(run,new(run.Id,1,agent,card,ReadContext(db,tx,employee),run.SessionRef,
+            Backlog:BacklogPrompt.For(employee,candidates,cycle.Reason)));
+    });
+
+    internal BacklogCycle FinishBacklogPlan(BacklogCycle state,EngineeringProject project) => Write((db,tx) =>
+    {
+        var sam=state.Phase=="select";
+        var emp=sam?"sam":"steve";
+        using var cmd=Command(db,tx,"SELECT run_id,candidates FROM backlog_decisions WHERE cycle_id=$id AND employee=$emp",
+            ("$id",state.Id),("$emp",emp));
+        using var row=cmd.ExecuteReader();
+        if(!row.Read()) throw Conflict("Решение не запрошено.");
+        var runId=row.GetString(0);
+        var candidates=JsonSerializer.Deserialize<TaskView[]>(row.GetString(1))!;
+        row.Close();
+        var run=FindRun(db,tx,runId);
+        if(run.Status=="running") return state;
+        BacklogCycle Stop(string reason) => SaveCycle(db,tx,state with { Phase="blocked",Note=reason });
+        if(run.Status!="succeeded" || run.Output is null || run.AgentId!=emp ||
+           run.RuntimeId!=RuntimeBindings.RuntimeIdForEmployee(emp) || !BoundForAcceptance(db,tx,sam?3:1))
+            return Stop($"Нет подтверждённого решения {emp} ({run.Status}). Повтора нет.");
+        static string? Field(JsonElement data,string key,int max) =>
+            data.TryGetProperty(key,out var f) && f.ValueKind==JsonValueKind.String && f.GetString()?.Trim() is {Length:>0} v &&
+            v.Length<=max && !v.Any(c=>char.IsControl(c) && c is not ('\r' or '\n' or '\t'))
+                ? v.ReplaceLineEndings(" ").Replace('\t',' ') : null;
+        JsonElement data;
+        try { data=JsonSerializer.Deserialize<JsonElement>(run.Output); }
+        catch(JsonException) { return Stop("Ошибка формата решения "+emp); }
+        if(data.ValueKind!=JsonValueKind.Object || data.EnumerateObject().Count()!=(sam?2:3))
+            return Stop("Нет однозначного решения "+emp);
+        var n=1;
+        if(sam && (!data.TryGetProperty("number",out var choice) || choice.ValueKind!=JsonValueKind.Number ||
+                   !choice.TryGetInt32(out n) || n<1 || n>candidates.Length)) return Stop("Сэм не выбрал доступную задачу.");
+        var parent=candidates[n-1];
+        if(!BacklogCandidates(db,tx).Contains(parent) || (!sam && parent.Id!=state.ParentId) ||
+           (parent.ProjectId is not null && ReadEngineeringTask(db,tx,parent.Id).Fingerprint!=ProjectFingerprint(project)))
+            return Stop("Исходная карточка или проект изменились. Решение устарело.");
+        BacklogCycle next;
+        if(sam)
+        {
+            if(Field(data,"reason",500) is not string reason) return Stop("Не подтверждено обоснование Сэма.");
+            next=state with {Phase="plan",ParentId=parent.Id,ParentTitle=parent.Title,Reason=reason,Retries=0,
+                Note="Сэм выбрал «"+parent.Title+"». "+reason};
+        }
+        else
+        {
+            var name=Field(data,"contract",60);
+            if(!BacklogPrompt.ValidName(name) || Field(data,"title",120) is not string title ||
+               Field(data,"criteria",950) is not string criteria) return Stop("Стив не подтвердил допустимый объём и критерии.");
+            var description=BacklogPrompt.Assignment(parent.Id,name!,criteria);
+            if(description.Length>3900 || !EngineeringCodeGateway.TryCodeBytes(title,out _,out _) || !EngineeringCodeGateway.TryCodeBytes(description,out _,out _))
+                return Stop("Описание не прошло проверку объёма или содержимого.");
+            UpdateStatus(db,tx,parent.Id,"in_progress",emp,"claude-code");
+            var child=BindEngineeringTask(db,tx,InsertTask(db,tx,Guid.NewGuid().ToString("N"),title,
+                description,"victor",parent.Priority),project);
+            Event(db,tx,"task.assigned",emp,child.AssigneeId,child.Id,child.Title,"claude-code");
+            next=state with { Phase="delivery",TaskId=child.Id,Contract=name,Retries=0,Note="Стив передал Виктору задачу «"+title+"»." };
+        }
+        UpdateStatus(db,tx,run.TaskId,"review",emp,"claude-code");
+        UpdateStatus(db,tx,run.TaskId,"done",emp,"claude-code");
+        return SaveCycle(db,tx,next);
+    });
+
+    internal BacklogCycle TransferBacklog(BacklogCycle state,EngineeringProject project) => Write((db,tx) =>
+    {
+        var parent=FindTask(db,tx,state.TaskId!);
+        var code=RequireEngineeringCode(db,tx,parent.Id).View;
+        if(state.FirstTaskId is not null || code is not {Status:"blocked", AuthorId:"victor", Changes:null, AppliedAt:null, Publication:null}
+            || FindRun(db,tx,code.RunId) is not { Status:"timeout",Output:null } || parent.Status!="in_progress")
+            throw Conflict("Передача разрешена только после тайм-аута без изменений.");
+        var child=BindEngineeringTask(db,tx,InsertTask(db,tx,Guid.NewGuid().ToString("N"),parent.Title,
+            $"Реализация по карточке {parent.Id}.\n"+parent.Description,"foxy",parent.Priority),project);
+        return SaveCycle(db,tx,state with { TaskId=child.Id, FirstTaskId=parent.Id,Retries=0,
+            Note="Виктор не успел вернуть код. Фокси получила те же критерии и область в отдельной копии." });
+    });
+}

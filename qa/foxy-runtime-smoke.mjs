@@ -45,7 +45,7 @@ if(phase==='legacy-role') {
   console.log('PASS seeded legacy role in disposable DB only');
   process.exit(0);
 }
-const health=await get('/api/health'); assert.equal(health.build,'V8.26'); assert.equal(health.pid,Number(pid));
+const health=await get('/api/health'); assert.equal(health.build,'V8.27'); assert.equal(health.pid,Number(pid));
 if (phase==='missing-auth') {
   const r=await runtime();
   assert(prior.every(id=>availability(r,id)===true)); assert.equal(availability(r,foxy),false);

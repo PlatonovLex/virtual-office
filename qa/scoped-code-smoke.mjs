@@ -1,4 +1,4 @@
-// V8.26 isolated scoped-code acceptance. No production DB/source, actual provider or remote operation.
+// V8.27 isolated scoped-code acceptance. No production DB/source, actual provider or remote operation.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -38,8 +38,13 @@ if(phase==='source'){
     assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check,'ok');assert.equal(db.prepare('PRAGMA foreign_key_check').all().length,0);
   }finally{db.close();}save(s);console.log('FIXTURE: isolated prepared Git copies and offline ready rows; clone provisioning not exercised.');
 }else{
-  const health=await get('/api/health');assert.equal(health.build,'V8.26');assert.equal(health.pid,Number(backendPid));const s=load();checkSource(s);
+  const health=await get('/api/health');assert.equal(health.build,'V8.27');assert.equal(health.pid,Number(backendPid));const s=load();checkSource(s);
   if(phase==='tasks'){
+    assert.equal((await get('/api/engineering/backlog')).cycle,null);
+    await post('/api/engineering/backlog',{clientId:uuid(),paths:['backend/File.cs']},400);
+    await post('/api/engineering/backlog',{clientId:uuid()},403,{Origin:'https://qa.invalid','Sec-Fetch-Site':'cross-site'});
+    await post('/api/engineering/backlog',{clientId:uuid()},409);
+    assert.equal((await get('/api/engineering/backlog')).cycle,null);
     assert.equal((await get('/api/engineering/capabilities')).codeEngineering.available,false);
     for(const author of ['victor','foxy']){const slot=author==='victor'?'victor-codex':'foxy-claude';assert.equal((await post('/api/runtime/'+slot+'/bind',{agentId:author})).runtimeId,runtimes[author]);const c=await get('/api/agents/'+author+'/context');await post('/api/agents/'+author+'/context',{expectedRevision:c.revision,kind:'note',text:'PRIVATE-SCOPE-FIXTURE'});}
     s.tasks=[];for(const [author,label] of [['victor','success'],['foxy','success'],['victor','wrong-path'],['foxy','tamper']]){const t=await post('/api/tasks',{title:`Scoped QA [${label}]`,description:'Synthetic scoped code acceptance.',assigneeId:author,priority:'medium',projectId:'virtual-office'},201);s.tasks.push({id:hex(t.id),author,label,clientId:uuid()});}
@@ -61,6 +66,6 @@ if(phase==='source'){
   }else if(phase==='restart'){
     for(let i=0;i<s.tasks.length;i++){const t=s.tasks[i],result=s.results[i];assert.deepEqual((await get(code(t))).code,result);assert.deepEqual(await propose(t,body(t)),result);if(result.status==='applied'){assert.deepEqual(await apply(t,evidence(result)),result);applied(t,s);}assert.equal(git(ws(t),'rev-parse','HEAD'),s.commit);}
     assert.equal(logs().length,s.tasks.length);assert.notEqual(logs().find(l=>l.author==='victor').session,logs().find(l=>l.author==='foxy').session);checkSource(s);
-    const db=new DatabaseSync(dbPath,{readOnly:true});try{assert.equal(db.prepare("SELECT value FROM settings WHERE key='schema_version'").get().value,'31');assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check,'ok');assert.equal(db.prepare('PRAGMA foreign_key_check').all().length,0);}finally{db.close();}console.log('PASS durable scoped workflow, no duplicate native calls, independent sessions and SQLite V31 integrity.');
+    const db=new DatabaseSync(dbPath,{readOnly:true});try{assert.equal(db.prepare("SELECT value FROM settings WHERE key='schema_version'").get().value,'32');assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check,'ok');assert.equal(db.prepare('PRAGMA foreign_key_check').all().length,0);}finally{db.close();}console.log('PASS durable scoped workflow, no duplicate native calls, independent sessions and SQLite V32 integrity.');
   }else throw new Error('Unknown phase');
 }

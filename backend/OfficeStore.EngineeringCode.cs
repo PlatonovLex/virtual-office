@@ -139,6 +139,10 @@ public sealed partial class OfficeStore
                 if (!existing.View.Baselines.SequenceEqual(baselines)) throw Conflict("Снимок исходников изменился.");
                 return new EngineeringCodeStart(existing.View, null);
             }
+            if (Scalar(connection,tx,"SELECT snapshot FROM backlog_cycles WHERE task_id=$id AND active=1",("$id",taskId)) is string snapshot &&
+                (client!=taskId || baselines is not [{BeforeSha256:null, Content:null} baseline] ||
+                 baseline.Path!=JsonSerializer.Deserialize<BacklogCycle>(snapshot)!.Path))
+                throw Conflict("Циклу разрешён только один новый файл согласованного контракта.");
             var pair = ReserveEngineeringPair(connection, tx, engineering, peerReview: true);
             if (!EngineeringDocumentProjectMatches(project, engineering, fingerprint) ||
                 !CodeWorkspaceAuthorized(connection, tx, engineering, fingerprint, expectedWorkspaceId) ||

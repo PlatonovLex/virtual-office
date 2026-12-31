@@ -18,6 +18,12 @@
       <div class="metrics"><div class="metric"><span class="metric-icon people">✦</span><div><small>Команда</small><strong id="team-count">—</strong></div></div><div class="metric"><span class="metric-icon working">▸</span><div><small>Работают</small><strong id="working-count">—</strong></div></div><div class="metric"><span class="metric-icon resting">z</span><div><small>Свободны</small><strong id="idle-count">—</strong></div></div><div class="metric"><span class="metric-icon tasks">▤</span><div><small>Открытые задачи</small><strong id="task-count">—</strong></div></div></div>
       <section class="office-card">
         <div class="section-heading"><div><h2>План офиса</h2><p>Выберите сотрудника или доску задач.</p></div><button class="button secondary" id="open-board">▤ Доска задач</button></div>
+        <section class="team-work-summary" id="backlog-panel" hidden aria-label="Задача из бэклога">
+          <div class="team-work-summary-heading">
+            <div><strong id="backlog-heading">Задача из бэклога</strong><p role="status" id="backlog-state"></p></div>
+            <button class="button secondary" type="button" id="backlog-details">Подробнее</button>
+          </div>
+        </section>
         <div id="team-work-summary" class="team-work-summary" hidden><div class="team-work-summary-heading"><div><strong id="team-work-summary-title"></strong><p id="team-work-summary-status" role="status"></p></div><button id="team-work-open-results" class="button secondary" type="button">Ход работы</button></div><div id="team-work-route" class="team-work-route"></div></div>
         <div class="scene"><canvas id="office" width="800" height="460" role="img" aria-label="Светлый пиксельный офис. Сотрудников можно также выбрать в списке команды."></canvas></div>
         <div class="legend"><span><i class="dot idle"></i> Свободен / zzz</span><span><i class="dot working"></i> Работает</span><span><i class="dot talking"></i> Общается</span><span><i class="dot blocked"></i> Заблокирован / !</span></div>
@@ -206,6 +212,21 @@
       <p id="engineering-task-notice" class="context-muted" role="status"></p>
     </div>
   </dialog>
+  <dialog id="backlog-dialog" class="dialog engineering-dialog" aria-labelledby="backlog-label">
+    <div class="dialog-header"><h2 id="backlog-label">Задача из бэклога</h2><button class="button icon dialog-close" aria-label="Закрыть" type="button">×</button></div>
+    <div class="backlog-body">
+      <strong id="backlog-choice"></strong>
+      <p id="backlog-reason"></p>
+      <p id="backlog-note" role="status"></p>
+      <a id="backlog-pr" target="_blank" rel="noopener noreferrer" hidden></a>
+      <form id="backlog-form">
+        <p>Сэм выберет одну задачу из согласованного бэклога. Стив выделит подзадачу для одного нового регрессионного теста. Команда создаст публичный PR и проверит его. После успешного CI, ревью, QA и приёмки офис выполнит слияние в main.</p>
+        <label class="team-work-consent"><input type="checkbox" required id="backlog-allow"><span>Разрешаю этот цикл с реальными запросами AI, публикацией и слиянием. Возможна передача работы другому разработчику, до трёх доработок и одна дополнительная проверка Луиса.</span></label>
+        <button class="button primary" type="submit" id="backlog-start" disabled>Начать один цикл</button>
+      </form>
+      <p id="backlog-error" role="alert"></p>
+    </div>
+  </dialog>
   <dialog id="team-work-form-dialog" class="dialog engineering-dialog" aria-labelledby="team-work-title">
     <div class="dialog-header"><div><h2 id="team-work-title">Поручить команде</h2><p>Совместная техническая проработка со Стивом и Анной</p></div><button class="button icon dialog-close" aria-label="Закрыть" type="button">×</button></div>
     <div class="engineering-body">
@@ -261,6 +282,6 @@
   </dialog>
   <div id="toast" role="status" class="toast" hidden></div>
   <script src="app.js" defer></script>
-  <script src="engineering.js" defer></script><script src="engineering-task.js" defer></script><script src="engineering-task-bind.js" defer></script><script src="team-work.js" defer></script><script src="usage.js" defer></script>
+  <script src="engineering.js" defer></script><script src="engineering-task.js" defer></script><script src="engineering-task-bind.js" defer></script><script src="team-work.js" defer></script><script src="backlog.js" defer></script><script src="usage.js" defer></script>
 </body>
 </html>

@@ -81,7 +81,7 @@ var recovery = Seed("foxy"); var publishing = Seed("victor");
 var a = Seed("victor"); var b = Seed("foxy"); var rejected = Seed("victor"); var interrupted = Seed("victor"); var partial = Seed("foxy");
 using (var store = OpenStore())
 {
-    using (var migration = OpenDb()) Check((string?)Scalar(migration,"SELECT value FROM settings WHERE key='schema_version'") == "31", "additive V23 to V31 migration");
+    using (var migration = OpenDb()) Check((string?)Scalar(migration,"SELECT value FROM settings WHERE key='schema_version'") == "32", "additive V23 to V32 migration");
     Check(View(store,a) is null, "new task initially has no code run");
     var first = Start(store,a);
     Check(first.Run is { AgentId: "victor", RuntimeId:"codex-cli-victor-v1" } && first.View is { Status:"proposing", AuthorId:"victor", ReviewerId:"foxy" }, "immutable Victor/Foxy author/reviewer and claimed native run");
@@ -514,4 +514,65 @@ using (var restarted = OpenStore())
     using var c = OpenDb();
     Check((string?)Scalar(c,"PRAGMA integrity_check")=="ok" && Scalar(c,"PRAGMA foreign_key_check") is null,"integrity and foreign keys");
 }
+// One-shot permission. A manual card, demo card or hidden conversation cannot enter the PM list.
+var cycleId=Guid.NewGuid().ToString("N");
+var sourceId=Guid.NewGuid().ToString("N");
+BacklogCycle cycle;
+RuntimeRunView PlanRun(OfficeStore s,BacklogCycle state,string employee)
+{
+    var claim=Call(s,"ClaimBacklog",state)!;
+    var run=(RuntimeRunView)claim.GetType().GetProperty("Run")!.GetValue(claim)!;
+    var input=(AgentExecutionRequest)claim.GetType().GetProperty("Request")!.GetValue(claim)!;
+    Check(run.AgentId==employee && input.Backlog?.Employee==employee && !input.IsOwnerChat &&
+        input.Backlog.Text.Contains("Fixture backlog") && !input.Backlog.Text.Contains("Do not dispatch") &&
+        Call(s,"ClaimBacklog",state) is null,"one dedicated "+employee+" lease, PM data only");
+    return run;
+}
+using(var s=OpenStore())
+{
+    s.CreateTask(new("Do not dispatch","not a PM task","victor","high"));
+    Reject(409,()=>Call(s,"StartBacklog",cycleId),"no eligible tasks");
+    using(var proof=OpenDb()) Exec(proof,"""
+        INSERT INTO tasks VALUES($source,'Fixture backlog','test scope','backlog','anna','high','now','now');
+        INSERT INTO tasks VALUES($flow,'Epic','','review','steve','medium','now','now');
+        INSERT INTO team_workflows VALUES($flow,$flow,'completed',3,NULL,'now','now');
+        INSERT INTO product_workflows VALUES($flow,'planned',NULL,'now','now');
+        INSERT INTO product_workflow_tasks VALUES($flow,1,$source);
+        """,("$source",sourceId),("$flow",Guid.NewGuid().ToString("N")));
+    cycle=(BacklogCycle)Call(s,"StartBacklog",cycleId)!;
+    Check(cycle.Phase=="select" && cycle.Equals(Call(s,"StartBacklog",cycleId)),"same client returns same cycle");
+    Reject(409,()=>Call(s,"StartBacklog",Guid.NewGuid().ToString("N")),"single active cycle");
+    var pm=PlanRun(s,cycle,"sam");
+    Complete(s,pm,"""{"number":1,"reason":"eligible"}""");
+}
+using(var s=OpenStore())
+{
+    Check(cycle.Equals(Call(s,"LatestBacklog")) && Call(s,"ClaimBacklog",cycle)==null,"restart never resends a paid planning request");
+    var plan=(BacklogCycle)Call(s,"FinishBacklogPlan",cycle,project)!;
+    Check(plan.ParentId==sourceId && plan.Phase=="plan","decision linked to original specialist card");
+    Reject(409,()=>s.ChangeStatus(sourceId,"in_progress"),"parent reserved");
+    var lead=PlanRun(s,plan,"steve");
+    Complete(s,lead,"""{"contract":"IsolatedStoreContract","title":"Store regression","criteria":"Verify isolation"}""");
+    var delivery=(BacklogCycle)Call(s,"FinishBacklogPlan",plan,project)!;
+    Check(delivery.Phase=="delivery" && delivery.Path=="tests/EngineeringCodeStoreContract/IsolatedStoreContract.cs" &&
+        s.Snapshot().Tasks.Single(t=>t.Id==sourceId).Status=="in_progress","bounded slice leaves full task open");
+    Reject(409,()=>Call(s,"RecordBacklog",plan),"stale update rejected");
+    var id=delivery.TaskId!;
+    var ws=s.ReserveEngineeringWorkspace(id,project).Task.WorkspaceId!;
+    s.FinishEngineeringWorkspace(id,ws,true,"vo/task-"+id,baseCommit,null);
+    Reject(409,()=>Start(s,(id,ws,id),baselines),"no scope substitution");
+    Reject(409,()=>Start(s,(id,ws,id),[new(delivery.Path!,Hash("a"),"a")]),"new file only");
+    var proposalRun=Start(s,(id,ws,id),[new(delivery.Path!,null,null)]).Run!;
+    Reject(409,()=>Call(s,"TransferBacklog",delivery,project),"no transfer of active proposal");
+    Call(s,"CompleteRun",proposalRun.Id,new AgentExecutionResult("timeout","No proposal"));
+    var alternative=(BacklogCycle)Call(s,"TransferBacklog",delivery,project)!;
+    Check(alternative.FirstTaskId==id && alternative.Path==delivery.Path &&
+        s.GetEngineeringTask(alternative.TaskId!).AssigneeId=="foxy","timeout transfers same scope only once");
+    Reject(409,()=>Call(s,"TransferBacklog",delivery,project),"no duplicate successor");
+    var stopped=(BacklogCycle)Call(s,"RecordBacklog",alternative with { Phase="blocked",Note="Fixture stop" })!;
+    Check(!stopped.Active && stopped.Equals(Call(s,"StartBacklog",cycleId)) &&
+        s.Snapshot().Tasks.Any(t=>t.AssigneeId=="steve" && t.Description.Contains("Fixture stop")),"persistent escalation without replay");
+    Reject(409,()=>Call(s,"StartBacklog",Guid.NewGuid().ToString("N")),"no dispatch of parent or successor");
+}
+BacklogContracts.Run(root,schema,project);
 Console.WriteLine($"PASS {count} scoped code store assertions (disposable fixture only)");

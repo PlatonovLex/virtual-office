@@ -1,4 +1,4 @@
-// Isolated V8.26: product revision, V11-V22 migration and PM recovery, no actual providers.
+// Isolated V8.27: product revision, V11-V22 migration and PM recovery, no actual providers.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -49,7 +49,7 @@ const snapInitial=(db,id)=>json({
   runs:db.prepare('SELECT r.* FROM agent_runs r JOIN (SELECT run_id FROM team_workflow_steps WHERE workflow_id=? UNION SELECT run_id FROM product_workflow_steps WHERE workflow_id=?) s ON s.run_id=r.id ORDER BY r.id').all(id,id)
 });
 function dbCheck(db) {
-  assert.equal(db.prepare("SELECT value FROM settings WHERE key='schema_version'").get().value,'31');
+  assert.equal(db.prepare("SELECT value FROM settings WHERE key='schema_version'").get().value,'32');
   assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check,'ok');
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);
 }
@@ -250,7 +250,7 @@ if(phase==='downgrade') {
   } finally {db.close();}
   console.log('PASS prepared V13 legacy clipped Sam response; old rows and run preserved.');
 } else {
-const health=await get('/api/health'); assert.equal(health.build,'V8.26'); assert.equal(health.pid,Number(pid));
+const health=await get('/api/health'); assert.equal(health.build,'V8.27'); assert.equal(health.pid,Number(pid));
 assert.equal(availability(await runtime(),'codex-cli-victor-v1'),false,'Victor remains explicitly unavailable in the four-role fixture');
 if (phase==='seed') {
   const r=await runtime(); assert.equal(availability(r,kittyRuntime),true); assert.equal(availability(r,samRuntime),true);
