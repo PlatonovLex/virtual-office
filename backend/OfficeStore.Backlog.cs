@@ -110,7 +110,40 @@ public sealed partial class OfficeStore
             Backlog:BacklogPrompt.For(employee,candidates,cycle.Reason)));
     });
 
-    internal BacklogCycle FinishBacklogPlan(BacklogCycle state,EngineeringProject project) => Write((db,tx) =>
+    // V8.27 treated the PM's suggested prose length as an authorization boundary.
+    // Reconcile only that legacy stop, never an interrupted request, a refusal, or an edited ticket.
+    internal bool ReconcileBacklogDecision(BacklogCycle state,EngineeringProject project) => Write((db,tx) =>
+    {
+        if(state is not { Phase:"blocked", ParentId:null, TaskId:null, Note:"Не подтверждено обоснование Сэма." } ||
+           Scalar(db,tx,"SELECT snapshot FROM backlog_cycles ORDER BY rowid DESC LIMIT 1") is not string snapshot ||
+           JsonSerializer.Deserialize<BacklogCycle>(snapshot)!=state) return false;
+        var ticket=Scalar(db,tx,"""
+            SELECT t.id FROM tasks t JOIN backlog_decisions d ON d.cycle_id=$cycle AND d.employee='sam'
+            JOIN agent_runs r ON r.id=d.run_id AND r.task_id=d.card_id AND r.agent_id=d.employee
+            JOIN tasks p ON p.id=d.card_id AND p.status='in_progress'
+            WHERE t.status='backlog' AND t.assignee_id='steve' AND t.title=$title AND t.description=$body
+              AND r.status='succeeded' AND r.runtime_id=$runtime AND length(r.output)>500
+              AND NOT EXISTS(SELECT 1 FROM work_items w WHERE w.task_id=t.id)
+              AND NOT EXISTS(SELECT 1 FROM engineering_tasks e WHERE e.task_id=t.id)
+              AND NOT EXISTS(SELECT 1 FROM backlog_decisions WHERE cycle_id=$cycle AND employee='steve')
+              AND EXISTS(SELECT 1 FROM events e WHERE e.task_id=t.id AND e.type='task.assigned' AND e.from_agent_id='sam')
+            """,("$cycle",state.Id),("$title","Разобрать блокировку цикла "+state.Id[..8]),
+            ("$body",$"Цикл {state.Id} · задача выбор\n{state.Note}"),("$runtime",RuntimeBindings.SamClaude)) as string;
+        if(ticket is null) return false;
+        // Consume the original lease under the same transaction. Any failed revalidation
+        // rolls back the entire reconciliation, including the active flag.
+        Execute(db,tx,"UPDATE backlog_cycles SET active=1 WHERE id=$id AND active=0",("$id",state.Id));
+        var next=ApplyBacklogDecision(db,tx,state with {Phase="select"},project);
+        if(next.Phase!="plan" || next.Reason is not {Length:>500}) throw Conflict("Обоснование не восстановлено.");
+        foreach(var phase in new[]{"in_progress","review","done"}) UpdateStatus(db,tx,ticket,phase,null,"manual");
+        Event(db,tx,"backlog.reconciled",null,"steve",ticket,"Сохранённый ответ Сэма проверен без повторного запроса. Выбор восстановлен.","manual");
+        return true;
+    });
+
+    internal BacklogCycle FinishBacklogPlan(BacklogCycle state,EngineeringProject project) =>
+        Write((db,tx)=>ApplyBacklogDecision(db,tx,state,project));
+
+    private static BacklogCycle ApplyBacklogDecision(SqliteConnection db,SqliteTransaction tx,BacklogCycle state,EngineeringProject project)
     {
         var sam=state.Phase=="select";
         var emp=sam?"sam":"steve";
@@ -146,15 +179,15 @@ public sealed partial class OfficeStore
         BacklogCycle next;
         if(sam)
         {
-            if(Field(data,"reason",500) is not string reason) return Stop("Не подтверждено обоснование Сэма.");
+            if(Field(data,"reason",4000) is not string reason) return Stop("Не подтверждено обоснование Сэма.");
             next=state with {Phase="plan",ParentId=parent.Id,ParentTitle=parent.Title,Reason=reason,Retries=0,
                 Note="Сэм выбрал «"+parent.Title+"». "+reason};
         }
         else
         {
             var name=Field(data,"contract",60);
-            if(!BacklogPrompt.ValidName(name) || Field(data,"title",120) is not string title ||
-               Field(data,"criteria",950) is not string criteria) return Stop("Стив не подтвердил допустимый объём и критерии.");
+            if(!BacklogPrompt.ValidName(name) || Field(data,"title",200) is not string title ||
+               Field(data,"criteria",2000) is not string criteria) return Stop("Стив не подтвердил допустимый объём и критерии.");
             var description=BacklogPrompt.Assignment(parent.Id,name!,criteria);
             if(description.Length>3900 || !EngineeringCodeGateway.TryCodeBytes(title,out _,out _) || !EngineeringCodeGateway.TryCodeBytes(description,out _,out _))
                 return Stop("Описание не прошло проверку объёма или содержимого.");
@@ -167,7 +200,7 @@ public sealed partial class OfficeStore
         UpdateStatus(db,tx,run.TaskId,"review",emp,"claude-code");
         UpdateStatus(db,tx,run.TaskId,"done",emp,"claude-code");
         return SaveCycle(db,tx,next);
-    });
+    }
 
     internal BacklogCycle TransferBacklog(BacklogCycle state,EngineeringProject project) => Write((db,tx) =>
     {

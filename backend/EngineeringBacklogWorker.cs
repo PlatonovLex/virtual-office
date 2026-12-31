@@ -33,6 +33,14 @@ internal sealed class EngineeringBacklogWorker(IServiceProvider services,Runtime
 {
     protected override async Task ExecuteAsync(CancellationToken stop)
     {
+        // Only a previously authorized, still untouched cycle is eligible for this upgrade.
+        // Allow the managed host to complete readiness checks before resuming delivery.
+        if(store.LatestBacklog() is {Phase:"blocked",ParentId:null,TaskId:null} previous)
+        {
+            await Task.Delay(TimeSpan.FromMinutes(1),stop);
+            try { store.ReconcileBacklogDecision(previous,services.GetRequiredService<EngineeringProjectRegistry>().Get("virtual-office")); }
+            catch(Exception e) { logger.LogWarning("Saved backlog decision remains blocked ({Type})",e.GetType().Name); }
+        }
         using var timer=new PeriodicTimer(TimeSpan.FromSeconds(4));
         while(await timer.WaitForNextTickAsync(stop))
         {
