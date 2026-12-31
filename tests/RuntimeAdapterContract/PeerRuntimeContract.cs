@@ -62,6 +62,18 @@ internal static class PeerRuntimeContract
                 !Prompt(luis,qa).Contains("PRIVATE-HISTORY") && Prompt(luis,own).Contains("Луис") &&
                 (await victor.ExecuteAsync(vic with { CodeQa=qa.CodeQa },default)).Outcome=="failed" &&
                 (await luis.ExecuteAsync(qa with { IsOwnerChat=true },default)).Outcome=="failed","pinned QA, private history isolated");
+            var report = new CodeQaReport(qa.CodeQa!.CommitSha,"passed",["Verified coverage"],[]);
+            foreach(var stage in new[]{1,2,3})
+            {
+                var req = new AcceptanceRequest(stage,qa.CodeQa,"victor","LGTM",[],report,
+                    Enumerable.Repeat("approved",stage-1).ToArray());
+                var prompt=stage==2 ? Prompt(victor,vic with {Acceptance=req}) : Prompt(foxy,fox with {Acceptance=req});
+                Check(prompt.Contains("Verified coverage") && !prompt.Contains("PRIVATE-HISTORY") &&
+                    prompt.Contains(stage==3 ? "ready" : "changes_requested") &&
+                    (await victor.ExecuteAsync(vic with {Acceptance=req},default)).Outcome=="failed" &&
+                    (await foxy.ExecuteAsync(fox with {Acceptance=req},default)).Outcome=="failed",
+                    "acceptance excludes history and developer substitution, stage "+stage);
+            }
             var proposalPrompt = Prompt(foxy,foxyProposal); var revisionPrompt = Prompt(foxy,foxyRevision);
             Check(proposalPrompt.Contains("FOXY_ENGINEERING_DOCUMENT_PROPOSAL_V1") && proposalPrompt.Contains("GATEWAY-VERIFIED-CONTEXT") && !proposalPrompt.Contains("PRIVATE-HISTORY"), "Foxy proposal uses selected data only");
             Check(revisionPrompt.Contains("FOXY_ENGINEERING_DOCUMENT_REVISION_V1") && revisionPrompt.Contains("VERIFIED-FINDINGS") && !revisionPrompt.Contains("private-title") && !revisionPrompt.Contains("PRIVATE-HISTORY"), "Foxy correction receives verified previous document/findings only");

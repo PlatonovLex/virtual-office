@@ -20,7 +20,7 @@ public sealed partial class OfficeStore
         return Write((connection, tx) =>
         {
             var task = FindTask(connection, tx, taskId);
-            if (task.ProjectId is not null || IsQaCard(connection, tx, taskId))
+            if (task.ProjectId is not null || IsAcceptanceCard(connection,tx,taskId) || IsQaCard(connection, tx, taskId))
                 throw Conflict("Инженерная задача не может исполняться в текстовой очереди или DEMO.");
             if (IsOwnerChatTask(connection, tx, taskId)) throw Conflict("Личные сообщения отправляются только из чата.");
             if (IsTeamWorkTask(connection, tx, taskId)) throw Conflict("Совместная проработка не исполняется в обычной очереди.");

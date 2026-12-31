@@ -14,64 +14,95 @@ public sealed partial class RuntimeOrchestrator
         return new(reason is null, reason, _dispatch.CurrentCount == 0);
     }
 
+    internal TeamWorkCapability AcceptanceCapability(GitHubPullRequestGateway github)
+    {
+        var reason = !github.Available ? "GitHub недоступен для проверки SHA." :
+            _claudeAdapter is not ClaudeCodeRuntimeAdapter || _kittyCodexAdapter is not CodexCliRuntimeAdapter ||
+            _samClaudeAdapter is not ClaudeCodeRuntimeAdapter ? "Для приёмки нужны Claude Code Стива и Сэма и Codex Китти." : null;
+        return new(reason is null, reason, _dispatch.CurrentCount == 0);
+    }
+
     internal async Task ObserveQaHeadAsync(CodeQaView qa, string head)
     {
         if (_store.ObserveQaHead(qa,head)) await NotifyAsync();
     }
 
-    internal async Task DispatchCodeQaAsync(IServiceProvider services, CodeQaView qa, CancellationToken stop)
+    internal async Task DispatchCodeQaAsync(IServiceProvider services, CodeQaView qa, CancellationToken stop, bool acceptance=false)
     {
+        void Wait(string reason)
+        {
+            if (acceptance) _store.WaitAcceptance(qa,reason);
+            else _store.WaitCodeQa(qa,reason);
+        }
         if (!await _dispatch.WaitAsync(0, stop)) return;
         ClaimedRun? claim = null;
         try
         {
             lock (_control) if (_draining || stop.IsCancellationRequested) return;
             var github = services.GetRequiredService<GitHubPullRequestGateway>();
-            var capability = CodeQaCapability(github);
-            if (!capability.Available) { _store.WaitCodeQa(qa, capability.Reason!); return; }
+            var capability = acceptance ? AcceptanceCapability(github) : CodeQaCapability(github);
+            if (!capability.Available) { Wait(capability.Reason!); return; }
             var task = _store.GetEngineeringTask(qa.TaskId);
             var project = services.GetRequiredService<EngineeringProjectRegistry>().Get(task.ProjectId);
             var code = _store.GetEngineeringCode(qa.TaskId)!;
-            if (code.Review is not { Status: "commented", Decision: "approve", ReviewId: > 0, RunId: not null } pr ||
-                qa.CommitSha != pr.CommitSha || qa.PrNumber != pr.PrNumber ||
-                EngineeringPrReviewComment.Build(pr with { Status = "verdict_ready" }) is not string body)
-                throw new InvalidOperationException();
-            EngineeringPriorReviewEvidence[] history = [.. PriorCodeComments(code),
-                new(pr.ReviewId.Value, pr.CommitSha, pr.RunId, body)];
+            var history = ApprovedHistory(code,qa);
+            var pr = code.Review!;
+            var evidence = acceptance ? qa.Evidence : code.TaskId==OfficeStore.UsagePilot
+                ? await QaChecksAsync(code, services.GetRequiredService<IConfiguration>()["VirtualOffice:QaNode"], stop)
+                : await CiEvidenceAsync(github,qa.CommitSha,stop);
+            if (!acceptance && code.TaskId!=OfficeStore.UsagePilot && evidence is null)
+            {
+                _store.AwaitQaChecks(qa);
+                return;
+            }
             var before = await github.ReadQaSnapshotAsync(project, task, code, history, stop);
             if (!before.Success || before.Content is not string diff)
             {
-                _store.WaitCodeQa(qa, "GitHub не подтвердил SHA, файлы или историю ревью. Запрос не отправлен. " + SafePrReviewError(before.Error));
+                Wait("GitHub не подтвердил SHA, файлы или историю ревью. Запрос не отправлен. " + SafePrReviewError(before.Error));
                 return;
             }
-            var evidence = await QaChecksAsync(code, services.GetRequiredService<IConfiguration>()["VirtualOffice:QaNode"], stop);
             if (evidence is null)
             {
-                _store.WaitCodeQa(qa, "Нет разрешённого изолированного теста для этой версии usage.js или недоступен Node.js.");
+                Wait("Нет разрешённого изолированного теста для этой версии usage.js или недоступен Node.js.");
                 return;
             }
             lock (_control)
             {
                 if (_draining || stop.IsCancellationRequested) return;
-                claim = _store.ClaimCodeQa(project, qa, diff, evidence);
+                claim = acceptance ? _store.ClaimAcceptance(project,qa,diff) : _store.ClaimCodeQa(project, qa, diff, evidence);
             }
             if (claim is null) return;
             await ExecuteClaimedAsync(claim, CancellationToken.None, async token =>
             {
                 var latest = _store.GetEngineeringCode(qa.TaskId);
-                if (latest?.Review?.RunId != pr.RunId || latest.Publication != code.Publication ||
+                if (latest?.Review is null || latest.Review.RunId != pr.RunId || latest.Publication != code.Publication ||
                     latest.ProposalSha256 != code.ProposalSha256) return false;
                 var after = await github.ReadQaSnapshotAsync(project, _store.GetEngineeringTask(qa.TaskId), latest, history, token);
-                return after.Success && after.Content == diff;
+                return after.Success && after.Content == diff && (code.TaskId==OfficeStore.UsagePilot ||
+                    await github.PassedOfficeChecksAsync(qa.CommitSha,token));
             });
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested && claim is null) { }
         catch (Exception)
         {
             if (claim is not null) _store.CancelRun(claim.Run.Id);
-            else _store.WaitCodeQa(qa, "Не удалось подтвердить ревизию или запустить тестовую среду. Запрос AI не отправлен.");
+            else if (acceptance) Wait("Не удалось подтвердить ревизию или привязку сотрудника. Запрос AI не отправлен.");
+            else Wait("Не удалось подтвердить ревизию или запустить тестовую среду. Запрос AI не отправлен.");
         }
         finally { _dispatch.Release(); await NotifyAsync(); }
+    }
+
+    private static async Task<string?> CiEvidenceAsync(GitHubPullRequestGateway github, string sha, CancellationToken stop)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stop);
+        timeout.CancelAfter(TimeSpan.FromSeconds(25));
+        try
+        {
+            return await github.PassedOfficeChecksAsync(sha,timeout.Token)
+                ? $"PASS GitHub Actions · office-verify · {sha}. Подтверждён только итог CI. По diff проверь, покрыты ли требования тестами. Если данных мало, выбери inconclusive."
+                : null;
+        }
+        catch (Exception) when (!stop.IsCancellationRequested) { return null; }
     }
 
     // Never run arbitrary PR scripts. Only these audited bytes enter the isolated UI fixture.

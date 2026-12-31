@@ -279,6 +279,18 @@ public sealed partial class OfficeStore
                 outcome = "failed";
                 output = "Результат исправления или повторного ревью не прошёл проверку.";
             }
+            var acceptance = IsAcceptanceCard(connection,tx,run.TaskId);
+            AcceptanceResult? verdict = null;
+            if (acceptance)
+            {
+                if (outcome=="succeeded" && proposal is null && originalOutput==output)
+                    verdict = ParseAcceptance(connection,tx,run,output,sessionRef);
+                if (verdict is null)
+                {
+                    if (outcome=="succeeded") outcome="failed";
+                    output=$"Приёмка не подтверждена ({outcome}). Проверьте SHA, формат ответа и провайдера. Автоматического повтора нет.";
+                }
+            }
             var qa = IsQaCard(connection, tx, run.TaskId);
             CodeQaReport? report = null;
             if (qa)
@@ -337,7 +349,7 @@ public sealed partial class OfficeStore
             if(correctionParent is not null && codeChanges is not null)
                 output=$"Подготовлена доработка по замечаниям ревью. SHA-256 {CodeHash(codeRow!.View.Baselines,codeChanges)}. Ожидается проверка перед публикацией.";
             var ownerChat = IsOwnerChatWork(connection, tx, item.Id);
-            AppendContextEntry(connection, tx, run.AgentId, "checkpoint", output, ownerChat ? null : correctionParent ?? correction?.View.TaskId ?? engineeringReview?.View.TaskId ?? task.Id, origin, null);
+            AppendContextEntry(connection, tx, run.AgentId, "checkpoint", output, ownerChat ? null : verdict?.Qa.TaskId ?? correctionParent ?? correction?.View.TaskId ?? engineeringReview?.View.TaskId ?? task.Id, origin, null);
             if (sessionRef is not null)
                 Execute(connection, tx, """
                     INSERT INTO agent_runtime_sessions(agent_id,runtime_id,session_ref,updated_at)
@@ -364,14 +376,15 @@ public sealed partial class OfficeStore
             if (correction is not null && engineeringVerdict is not null)
                 SaveEngineeringRevisionVerdict(connection, tx, succeeded, correction, engineeringVerdict);
             if (report is not null) FinishQa(connection, tx, succeeded, report);
-            if (!qa && !engineeringDocument && !engineeringCode && engineeringReview is null && correction is null && !IsTeamWorkItem(connection, tx, item.Id))
+            if (verdict is not null) FinishAcceptance(connection,tx,succeeded,verdict);
+            if (!acceptance && !qa && !engineeringDocument && !engineeringCode && engineeringReview is null && correction is null && !IsTeamWorkItem(connection, tx, item.Id))
                 ProcessConsultationResult(connection, tx, succeeded, proposal, output);
             if (ownerChat)
                 Event(connection, tx, "chat.answered", run.AgentId, null, task.Id, "Сотрудник ответил владельцу.", origin);
             if (live || !AdvanceDemoWorkflow(connection, tx, item, run))
                 _ = UpdateWorkItem(connection, tx, item, "completed", item.Fence, null,
-                    qa ? "Заключение передано Стиву." : live ? $"{label}: текстовый результат сохранён; статус карточки не изменён." : "ДЕМО: сценарный шаг сохранён; статус карточки не изменён.", "work.completed",
-                    qa ? "Заключение QA сохранено." : $"{label}: исполнение завершено; не независимая приёмка.", origin);
+                    acceptance ? "Решение по PR сохранено." : qa ? "Заключение передано Стиву." : live ? $"{label}: текстовый результат сохранён; статус карточки не изменён." : "ДЕМО: сценарный шаг сохранён; статус карточки не изменён.", "work.completed",
+                    acceptance ? "Этап приёмки завершён." : qa ? "Заключение QA сохранено." : $"{label}: исполнение завершено; не независимая приёмка.", origin);
             return succeeded;
         });
     }

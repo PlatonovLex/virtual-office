@@ -118,7 +118,7 @@ else
     app.MapGet("/", () => Results.Ok(new { name = "Virtual Office", mode = "demo", office = "/api/office" }));
 }
 
-app.MapGet("/api/health", () => Results.Ok(new { status = "ok", mode = "demo", build = "V8.23", managedInstance, pid = Environment.ProcessId }));
+app.MapGet("/api/health", () => Results.Ok(new { status = "ok", mode = "demo", build = "V8.25", managedInstance, pid = Environment.ProcessId }));
 app.MapGet("/api/office", () => store.Snapshot());
 app.MapGet("/api/usage", (string? period) => store.ReportUsage(period));
 // The bounded discussion is launched only by an explicit local JSON POST.
@@ -172,6 +172,7 @@ app.MapGet("/api/engineering/capabilities", (EngineeringWorkspaceProvisioner wor
         codeEngineering = runtime.EngineeringCodeCapability(code),
         codePublication = runtime.CodePublicationCapability(code, github),
         codeQa = runtime.CodeQaCapability(github),
+        codeAcceptance = runtime.AcceptanceCapability(github),
         codeReview = runtime.CodePublicationCapability(code, github),
         documentEngineering = runtime.EngineeringDocumentCapability(documents),
         documentReview = runtime.EngineeringReviewCapability(documents),
@@ -179,6 +180,14 @@ app.MapGet("/api/engineering/capabilities", (EngineeringWorkspaceProvisioner wor
         documentPrReview = runtime.EngineeringPrReviewCapability(documents, github),
         documentRevision = runtime.EngineeringRevisionCapability(documents, github) }));
 app.MapGet("/api/engineering/tasks/{id}", (string id) => Results.Ok(store.GetEngineeringTask(id)));
+app.MapPost("/api/engineering/tasks/{id}/code/acceptance", async (string id, QueueQaRequest request, GitHubPullRequestGateway github, IHubContext<OfficeHub> hub) =>
+{
+    var cap = runtime.AcceptanceCapability(github);
+    if (!cap.Available) throw new OfficeApiException(409, cap.Reason!);
+    var qa = store.QueueAcceptance(id, request.ExpectedCommit);
+    await Notify(hub, app.Logger);
+    return Results.Ok(qa);
+});
 app.MapPost("/api/engineering/tasks/{id}/code/qa", async (string id, QueueQaRequest request, GitHubPullRequestGateway github, IHubContext<OfficeHub> hub) =>
 {
     var cap = runtime.CodeQaCapability(github);

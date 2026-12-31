@@ -20,7 +20,7 @@ const engineeringTaskUI = (() => {
   let projectGeneration = 0, generation = 0, selected = null, view = null, enabled = false;
   let documentCapability = null, documentView = null, documentFresh = false;
   let codeCapability = null, codePublicationCapability = null, codeView = null, codeFresh = false, codeApiSupported = false;
-  let codeQaCapability = null;
+  let codeQaCapability = null, acceptanceCapability = null;
   let codeReviewCapability = null, codeReviewPanel = null, codeReviewTimer = null;
   let codeFiles = [], codeHistory = [];
   const codeIntents = new Map();
@@ -772,7 +772,7 @@ const engineeringTaskUI = (() => {
         button.addEventListener('click',()=>launchRevision(id,current,doc,pub,prior,Number(rounds.value)));
         control.append(label,estimate,button); revisionPanel.append(control);
       } else if (!left && confirmedChanges(revisionView)) {
-        revisionPanel.append(el('p','engineering-error','Общий лимит доработок исчерпан. Требуется решение владельца.'));
+        revisionPanel.append(el('p','engineering-error','Общий лимит доработок исчерпан. Стив и Сэм разбирают препятствие.'));
       } else if (!attempt && !revisionCampaign && !revisionView) {
         revisionPanel.append(el('span','engineering-badge warn','Доработка пока недоступна'));
         if (typeof revisionCapability?.reason === 'string') revisionPanel.append(el('p','context-muted',revisionCapability.reason));
@@ -1055,8 +1055,27 @@ const engineeringTaskUI = (() => {
   const qaStates = {waiting:'Ожидает запуска',queued:'Проверяем ревизию',running:'Луис проверяет',passed:'QA пройдено',
     defect:'Найден дефект',blocked:'QA остановлено',inconclusive:'Недостаточно данных'};
   const currentQa = c => c?.qa?.find(q => q.commitSha === c.publication?.commitSha && q.prNumber === c.publication.pullRequestNumber);
+  const acceptanceLabels = {queued:'В очереди',waiting:'Ожидает запуска',running:'Идёт оценка',blocked:'Остановлено',
+    approve:'Одобрено',changes_requested:'Нужны изменения',ready:'Приёмка пройдена',hold:'Слияние отложено'};
+  const acceptanceRoles = ['Стив · техническая оценка','Китти · продуктовая приёмка','Сэм · итог команды'];
+  function validSteps(q) {
+    if (q.acceptance == null) return true;
+    return q.status === 'passed' && Array.isArray(q.acceptance) && q.acceptance.length <= 3 &&
+      q.acceptance.every((s,i) => s?.stage === i+1 && s.employee === ['steve','kitty','sam'][i] &&
+        Object.hasOwn(acceptanceLabels,s.status) && (!i || q.acceptance[i-1].status === 'approve') &&
+        (['queued','waiting'].includes(s.status) ? s.runId == null : safeRunId(s.runId)) &&
+        (['queued','waiting','running','blocked'].includes(s.status) ? s.summary == null :
+          (i === 2 ? ['ready','hold'] : ['approve','changes_requested']).includes(s.status) && reviewText(s.summary,1200)));
+  }
+  function validMerge(q) {
+    const m = q.merge;
+    if (m == null) return true;
+    return q.acceptance?.at(-1)?.status === 'ready' && ['observe','pending','submitted','merged'].includes(m.status) &&
+      (m.reason == null || reviewText(m.reason,500)) &&
+      (m.status === 'merged' ? !q.changedHead && codeCommit(m.mergeSha) && m.reason == null : m.mergeSha == null);
+  }
   function validQa(c,q) {
-    if (!q || !Object.hasOwn(qaStates,q.status) || !safeRunId(q.cardId) || q.taskId !== c.taskId ||
+    if (!q || !validSteps(q) || !validMerge(q) || !Object.hasOwn(qaStates,q.status) || !safeRunId(q.cardId) || q.taskId !== c.taskId ||
         !codeCommit(q.commitSha) || q.prNumber !== c.publication?.pullRequestNumber ||
         (q.changedHead != null && !codeCommit(q.changedHead)) ||
         (q.commitSha === c.publication.commitSha && (c.review?.status !== 'commented' || c.review?.decision !== 'approve'))) return false;
@@ -1086,6 +1105,11 @@ const engineeringTaskUI = (() => {
     codeCapability.busy !== true && codeFresh && documentFresh && !documentView && !busy());
   function canCodeAction(action) {
     if (!canCode()) return false;
+    if (action === 'acceptance') {
+      const q = currentQa(codeView), step = q?.acceptance?.at(-1);
+      return acceptanceCapability?.available === true && q?.status === 'passed' && !q.changedHead &&
+        view.taskStatus === 'review' && (!step || step.status === 'waiting');
+    }
     if (action === 'qa') return codeQaCapability?.available === true && currentQa(codeView)?.status === 'waiting' &&
       !currentQa(codeView).changedHead && view.taskStatus === 'review';
     if (action === 'propose') return !codeView && ['backlog','in_progress'].includes(view.taskStatus);
@@ -1105,7 +1129,7 @@ const engineeringTaskUI = (() => {
       codePublicationCapability?.available === true && codePublicationCapability.busy !== true;
   }
   function matchesCodeResult(result,id,action,payload) {
-    if (action === 'qa') return validQa(codeView,result) && result.commitSha === payload.expectedCommit;
+    if (action === 'qa' || action === 'acceptance') return validQa(codeView,result) && result.commitSha === payload.expectedCommit;
     if (!validCode(result,id) || result.workspaceId !== payload.expectedWorkspaceId) return false;
     if (action === 'propose') return result.clientId.replace(/-/g,'') === payload.clientId.replace(/-/g,'') &&
       JSON.stringify(result.baselines.map(f=>f.path)) === JSON.stringify(payload.paths);
@@ -1127,7 +1151,7 @@ const engineeringTaskUI = (() => {
     const key = action === 'correct' ? codeCorrectionKey(codeView) :
       action === 'review' || action === 'publish-and-review' ? codeReviewKey(codeView) : null;
     if (key) codeReviewRequests.add(key);
-    pending.add(id); render(action === 'qa' ? 'Передаём ревизию Луису…' : codeProgress[action]);
+    pending.add(id); render(action === 'acceptance' ? 'Запускаем приёмку…' : action === 'qa' ? 'Передаём ревизию Луису…' : codeProgress[action]);
     let message = '';
     try {
       const res = await fetch(taskPath(id) + '/code/' + action + (cycle ? '-cycle' : ''),{method:'POST',headers:{'Content-Type':'application/json'},
@@ -1159,7 +1183,9 @@ const engineeringTaskUI = (() => {
     codeReviewTimer = null;
   }
   function codeReviewActive(c) {
-    if (['running','queued'].includes(currentQa(c)?.status)) return true;
+    const qa = currentQa(c);
+    if (!qa?.changedHead && ['running','queued'].includes(qa?.acceptance?.at(-1)?.status)) return true;
+    if (['running','queued'].includes(qa?.status)) return true;
     const last = c.rounds?.at(-1);
     if (!last) return c.correctionEnabled && askedForChanges(c.review) ||
       !!c.review && !['commented','blocked'].includes(c.review.status);
@@ -1262,7 +1288,7 @@ const engineeringTaskUI = (() => {
       if (last.status === 'blocked')
         panel.append(el('p','context-muted','Автоматического повтора нет. Проверьте состояние ветки и PR.'));
       if (last.status === 'escalated')
-        panel.append(el('p','context-muted','Новые запросы AI остановлены. Слияние в main выполняется вручную.'));
+        panel.append(el('p','context-muted','Новые запросы AI остановлены. За слияние отвечает команда. После приёмки офис проверяет CI и правила main.'));
       codeHistory = rounds.map((round,i) => {
         const item = el('details','engineering-revision-round');
         item.open = codeHistory[i]?.open ?? false;
@@ -1285,7 +1311,7 @@ const engineeringTaskUI = (() => {
         'Задача возвращена ' + author[2] + ' на доработку. Замечания переданы автору.' :
         currentQa(codeView) ? 'В GitHub опубликован комментарий без формального одобрения PR.' :
         'Следующий шаг — проверка QA. В GitHub опубликован комментарий без формального одобрения PR.'),
-        el('p','context-muted','Слияние в main выполняется вручную.'));
+        el('p','context-muted','За слияние отвечает команда. После приёмки офис проверяет CI и правила main.'));
       for (const q of codeView.qa || []) {
         const stale = q !== currentQa(codeView) || q.changedHead;
         panel.append(el('h4','','Независимая проверка · Луис'),
@@ -1293,15 +1319,45 @@ const engineeringTaskUI = (() => {
             stale ? 'История · требуется новое ревью и QA' : qaStates[q.status]),
           row('Проверяемый SHA',q.commitSha));
         if (q.changedHead) panel.append(row('Обнаружен другой SHA',q.changedHead));
-        if (q.evidence) panel.append(el('p','context-muted','Изолированный тест · ' + q.evidence));
+        if (!stale && q.status === 'queued') panel.append(el('p','context-muted','Перед запросом Луису офис проверяет SHA и результаты тестов. Для новых задач нужен успешный office-verify.'));
+        if (q.evidence) panel.append(el('p','context-muted',(q.evidence.startsWith('PASS GitHub Actions') ? 'Проверка CI · ' : 'Изолированный тест · ') + q.evidence));
         if (q.report) {
           panel.append(el('strong','',(stale ? 'На прежнем SHA · ' : '') + qaStates[q.status] + ' · заключение передано Стиву'));
           for (const line of q.report.defects) panel.append(el('p','engineering-error',line));
           for (const line of q.report.checks) panel.append(el('p','',line));
         }
+        if (q.status === 'passed') {
+          const lastStep = q.acceptance?.at(-1);
+          for (const step of q.acceptance || []) {
+            panel.append(el('h4','',acceptanceRoles[step.stage-1]));
+            if (!stale) panel.append(el('span','engineering-badge ' + (['approve','ready'].includes(step.status) ? 'good' : 'warn'),
+              acceptanceLabels[step.status]));
+            if (step.summary) panel.append(el('p','engineering-pr-review-summary',step.summary));
+            if (!stale && step.error) panel.append(el('p','engineering-error',step.error));
+          }
+          if (!stale && (!lastStep || lastStep.status === 'waiting')) {
+            if (acceptanceCapability?.reason) panel.append(el('p','context-muted',acceptanceCapability.reason));
+            const count = 4 - (lastStep?.stage || 1);
+            const button = el('button','button secondary',(lastStep ? 'Продолжить' : 'Начать') + ' приёмку · ' +
+              (count === 1 ? '1 запрос AI' : 'до ' + count + ' запросов AI'));
+            button.type = 'button'; button.disabled = !canCodeAction('acceptance');
+            button.onclick = () => { if (currentQa(codeView) === q) void codeAction('acceptance',{expectedCommit:q.commitSha}); };
+            panel.append(button);
+          }
+          if (!stale && q.merge) {
+            panel.append(el('h4','','Слияние · main'));
+            if (q.merge.status === 'merged') {
+              panel.append(el('span','engineering-badge good','В main · задача завершена'),row('Коммит в main',q.merge.mergeSha));
+            } else {
+              panel.append(el('p','context-muted',q.merge.reason || (q.merge.status === 'pending' ?
+                'Офис проверяет готовность к слиянию.' : 'Офис ожидает подтверждения GitHub.')));
+            }
+          }
+        }
         if (!stale && q.error) panel.append(el('p','context-muted',q.error));
         if (!stale && q.status === 'waiting') {
           if (codeQaCapability?.reason) panel.append(el('p','context-muted',codeQaCapability.reason));
+          panel.append(el('p','context-muted','После успешного QA Стив, Китти и Сэм проведут приёмку. До 3 дополнительных запросов AI.'));
           const button = el('button','button secondary','Запустить QA · 1 запрос Codex');
           button.type = 'button'; button.disabled = !canCodeAction('qa');
           button.onclick = () => { if (currentQa(codeView) === q) void codeAction('qa',{expectedCommit:q.commitSha}); };
@@ -1312,7 +1368,7 @@ const engineeringTaskUI = (() => {
         if (codeReviewRequests.has(codeCorrectionKey(codeView))) {
           panel.append(el('p','context-muted','Запрос на доработку отправлен. Обновите состояние, чтобы проверить результат.'));
         } else {
-          panel.append(el('p','context-muted','До трёх раундов. Автор отправляет исправления в ветку PR, а коллега проверяет новый коммит и публикует комментарий. До 6 запросов AI. Если останутся замечания, их получит Стив. При положительном ревью возможен ещё один запрос Codex для QA.'),
+          panel.append(el('p','context-muted','До трёх раундов. Автор отправляет исправления в ветку PR, а коллега проверяет новый коммит и публикует комментарий. До 6 запросов AI. Если останутся замечания, их получит Стив. При положительном ревью возможен ещё один запрос Codex для QA. После успешного QA до 3 запросов AI на приёмку.'),
             codeButton('correct','Исправить и перепроверить'));
           if (!reviewerAvailable() || codeCapability.busy) panel.append(el('p','context-muted',
             codeReviewCapability?.reason || 'Доработка временно недоступна. Обновите состояние, когда офис освободится.'));
@@ -1327,7 +1383,7 @@ const engineeringTaskUI = (() => {
     const publication = codeView.publication;
     const reviewer = nameForms[codeView.reviewerId][2];
     const reviewCost = reviewerAvailable() ?
-      'Один запрос AI. После проверки офис опубликует комментарий в GitHub. После положительного ревью Луису передаётся QA на этом SHA, до одного дополнительного запроса Codex. Слияние в main выполняется вручную.' :
+      'Один запрос AI. После проверки офис опубликует комментарий в GitHub. После положительного ревью Луису передаётся QA на этом SHA, до одного дополнительного запроса Codex. После успешного QA Стив, Китти и Сэм проведут приёмку, до 3 запросов AI. За слияние отвечает команда. После приёмки офис проверяет CI и правила main.' :
       codeReviewCapability?.reason || 'Ревью временно недоступно. Обновите состояние, когда офис освободится.';
     const reviewButton = (action,label) => {
       panel.append(el('p','context-muted',reviewCost));
@@ -1528,6 +1584,7 @@ const engineeringTaskUI = (() => {
         codePublicationCapability=capability.codePublication;
         codeReviewCapability=capability.codeReview;
         codeQaCapability=capability.codeQa;
+        acceptanceCapability=capability.codeAcceptance;
         const result=await get(taskPath(id)+'/code');
         if (current!==generation || !dialog.open || selected!==id) return;
         if (!Object.hasOwn(result,'code') || (result.code!==null && !validCode(result.code,id))) throw new Error('Invalid code state');

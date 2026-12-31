@@ -26,8 +26,15 @@
     const date = new Intl.DateTimeFormat('ru-RU', { timeZone: report.timeZone, day: 'numeric', month: 'long', year: 'numeric' });
     range.textContent = `${date.format(new Date(report.from))} — ${date.format(new Date(Date.parse(report.to) - 1))} · ${report.timeZone}`;
     let all = 0, known = 0, tokens = 0;
-    const elements = report.rows.map(row => {
-      all += row.runCount; known += row.knownRunCount; tokens += row.totalTokens ?? 0;
+    for (const row of report.rows) { all += row.runCount; known += row.knownRunCount; tokens += row.totalTokens ?? 0; }
+    const sortedRows = [...report.rows].sort((a, b) => {
+      const aKnown = a.totalTokens != null;
+      const bKnown = b.totalTokens != null;
+      if (aKnown !== bKnown) return aKnown ? -1 : 1;
+      if (aKnown && bKnown) return b.totalTokens - a.totalTokens;
+      return 0;
+    });
+    const elements = sortedRows.map(row => {
       const tr = document.createElement('tr');
       const identity = document.createElement('td');
       identity.append(node('strong', row.name), node('small', providers[row.runtimeId] ?? row.runtimeId, 'context-muted'));

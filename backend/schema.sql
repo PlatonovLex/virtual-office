@@ -125,6 +125,7 @@ CREATE TABLE IF NOT EXISTS agent_runs (
     CHECK(session_ref IS NULL OR length(session_ref) <= 500)
 );
 CREATE INDEX IF NOT EXISTS ix_agent_runs_agent ON agent_runs(agent_id, created_at);
+CREATE INDEX IF NOT EXISTS ix_agent_runs_session ON agent_runs(agent_id,runtime_id,session_ref);
 CREATE UNIQUE INDEX IF NOT EXISTS ux_agent_runs_running_work ON agent_runs(work_item_id) WHERE status='running';
 
 -- V13: local per-invocation budget is not a provider quota. Keep the legacy
@@ -972,3 +973,67 @@ WHEN OLD.task_id<>NEW.task_id OR OLD.commit_sha<>NEW.commit_sha OR OLD.card_id<>
 BEGIN SELECT RAISE(ABORT,'QA evidence is immutable'); END;
 CREATE TRIGGER IF NOT EXISTS code_qa_keep BEFORE DELETE ON engineering_code_qa
 BEGIN SELECT RAISE(ABORT,'QA history is immutable'); END;
+
+-- The QA card uniquely identifies an immutable (source task, reviewed commit).
+CREATE TABLE IF NOT EXISTS engineering_code_acceptance (
+    qa_card_id TEXT NOT NULL REFERENCES engineering_code_qa(card_id),
+    stage INTEGER NOT NULL CHECK(stage IN (1,2,3)),
+    status TEXT NOT NULL CHECK(status IN ('queued','waiting','running','blocked','approve','changes_requested','ready','hold')),
+    card_id TEXT UNIQUE REFERENCES tasks(id),
+    work_item_id TEXT UNIQUE REFERENCES work_items(id),
+    run_id TEXT UNIQUE REFERENCES agent_runs(id),
+    summary TEXT,
+    error TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(qa_card_id,stage),
+    CHECK((status IN ('waiting','blocked'))=(error IS NOT NULL)),
+    CHECK((status IN ('approve','changes_requested','ready','hold'))=(summary IS NOT NULL)),
+    CHECK(summary IS NULL OR (stage=3)=(status IN ('ready','hold'))),
+    CHECK((status IN ('waiting','queued'))=(run_id IS NULL)),
+    CHECK((card_id IS NULL)=(run_id IS NULL) AND (work_item_id IS NULL)=(run_id IS NULL))
+);
+CREATE TRIGGER IF NOT EXISTS acceptance_order BEFORE INSERT ON engineering_code_acceptance
+WHEN NEW.status<>'queued' OR NOT EXISTS (
+    SELECT 1 FROM engineering_code_qa q WHERE q.card_id=NEW.qa_card_id AND q.status='passed' AND q.changed_head IS NULL)
+    OR (NEW.stage>1 AND NOT EXISTS (SELECT 1 FROM engineering_code_acceptance a
+        WHERE a.qa_card_id=NEW.qa_card_id AND a.stage=NEW.stage-1 AND a.status='approve'))
+BEGIN SELECT RAISE(ABORT,'Acceptance requires current QA and prior approval'); END;
+CREATE TRIGGER IF NOT EXISTS acceptance_once BEFORE UPDATE ON engineering_code_acceptance
+WHEN OLD.qa_card_id<>NEW.qa_card_id OR OLD.stage<>NEW.stage OR NOT (
+    (OLD.status='queued' AND NEW.status IN ('waiting','running')) OR
+    (OLD.status='waiting' AND NEW.status='queued') OR
+    (OLD.status='running' AND NEW.status IN ('blocked','approve','changes_requested','ready','hold')
+        AND OLD.run_id=NEW.run_id AND OLD.card_id=NEW.card_id AND OLD.work_item_id=NEW.work_item_id))
+    OR (NEW.status NOT IN ('waiting','blocked') AND EXISTS (
+        SELECT 1 FROM engineering_code_qa q WHERE q.card_id=NEW.qa_card_id AND q.changed_head IS NOT NULL))
+BEGIN SELECT RAISE(ABORT,'Invalid acceptance transition'); END;
+CREATE TRIGGER IF NOT EXISTS acceptance_keep BEFORE DELETE ON engineering_code_acceptance
+BEGIN SELECT RAISE(ABORT,'Acceptance history is immutable'); END;
+
+CREATE TABLE IF NOT EXISTS engineering_qa_ci_wait (
+    card_id TEXT PRIMARY KEY NOT NULL REFERENCES engineering_code_qa(card_id),
+    checked_at TEXT NOT NULL
+);
+
+-- Existing V29 decisions are observation-only. Only a new team decision can enqueue a PUT.
+CREATE TABLE IF NOT EXISTS engineering_code_merges (
+    qa_card_id TEXT PRIMARY KEY NOT NULL REFERENCES engineering_code_qa(card_id),
+    status TEXT NOT NULL CHECK(status IN ('observe','pending','submitted','merged')),
+    merge_sha TEXT,
+    reason TEXT,
+    updated_at TEXT NOT NULL,
+    CHECK((status='merged')=(merge_sha IS NOT NULL)),
+    CHECK(merge_sha IS NULL OR (length(merge_sha)=40 AND merge_sha NOT GLOB '*[^0-9a-f]*' AND reason IS NULL))
+);
+CREATE TRIGGER IF NOT EXISTS merge_ready BEFORE INSERT ON engineering_code_merges
+WHEN NEW.status NOT IN ('observe','pending') OR NOT EXISTS (
+    SELECT 1 FROM engineering_code_qa q JOIN engineering_code_acceptance a ON a.qa_card_id=q.card_id
+    WHERE q.card_id=NEW.qa_card_id AND q.status='passed' AND q.changed_head IS NULL AND a.stage=3 AND a.status='ready')
+BEGIN SELECT RAISE(ABORT,'Merge requires completed acceptance'); END;
+CREATE TRIGGER IF NOT EXISTS merge_once BEFORE UPDATE ON engineering_code_merges
+WHEN OLD.qa_card_id<>NEW.qa_card_id OR OLD.status='merged'
+    OR (NEW.status<>OLD.status AND NEW.status<>'merged' AND NOT (OLD.status='pending' AND NEW.status='submitted'))
+    OR EXISTS (SELECT 1 FROM engineering_code_qa WHERE card_id=OLD.qa_card_id AND changed_head IS NOT NULL)
+BEGIN SELECT RAISE(ABORT,'Invalid merge transition'); END;
+CREATE TRIGGER IF NOT EXISTS merge_keep BEFORE DELETE ON engineering_code_merges
+BEGIN SELECT RAISE(ABORT,'Merge evidence is immutable'); END;

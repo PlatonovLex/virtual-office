@@ -81,7 +81,7 @@ var recovery = Seed("foxy"); var publishing = Seed("victor");
 var a = Seed("victor"); var b = Seed("foxy"); var rejected = Seed("victor"); var interrupted = Seed("victor"); var partial = Seed("foxy");
 using (var store = OpenStore())
 {
-    using (var migration = OpenDb()) Check((string?)Scalar(migration,"SELECT value FROM settings WHERE key='schema_version'") == "28", "additive V23 to V28 migration");
+    using (var migration = OpenDb()) Check((string?)Scalar(migration,"SELECT value FROM settings WHERE key='schema_version'") == "30", "additive V23 to V30 migration");
     Check(View(store,a) is null, "new task initially has no code run");
     var first = Start(store,a);
     Check(first.Run is { AgentId: "victor", RuntimeId:"codex-cli-victor-v1" } && first.View is { Status:"proposing", AuthorId:"victor", ReviewerId:"foxy" }, "immutable Victor/Foxy author/reviewer and claimed native run");
@@ -270,9 +270,49 @@ using (var store = OpenStore())
         Complete(store,qaRun,Answer(waiting.CommitSha)).Status=="succeeded" && View(store,a)!.Qa!.Single().Status=="passed" &&
         store.Snapshot().Messages.Count(m=>m.FromAgentId=="luis" && m.ToAgentId=="steve" && m.TaskId==a.Task)==1 &&
         store.GetEngineeringTask(a.Task).TaskStatus=="review","one QA report to Steve, source still in review");
+    CodeQaView NextStage() => (CodeQaView)Call(store,"PendingAcceptance")!;
+    RuntimeRunView TakeStage(string employee, int stage)
+    {
+        var q=NextStage();
+        var claim=Call(store,"ClaimAcceptance",project,q,"verified diff")!;
+        var request=(AgentExecutionRequest)claim.GetType().GetProperty("Request")!.GetValue(claim)!;
+        var run=(RuntimeRunView)claim.GetType().GetProperty("Run")!.GetValue(claim)!;
+        Check(request.Agent.Id==employee && request.Acceptance?.Stage==stage &&
+            request.Acceptance.Source.CommitSha==q.CommitSha && request.Acceptance.Approvals.Length==stage-1 &&
+            store.Snapshot().Tasks.All(t=>t.Id!=run.TaskId),"one hidden acceptance task with prior evidence for "+employee);
+        Reject(409,()=>Call(store,"ClaimAcceptance",project,q,"verified diff"),"cannot double claim acceptance");
+        return run;
+    }
+    string Verdict(string commitSha,string decision) => JsonSerializer.Serialize(new {commitSha,decision,summary="Evaluated criteria."});
+    var pendingAcceptance=NextStage();
+    Reject(409,()=>Call(store,"ClaimAcceptance",project,pendingAcceptance,"diff"),"DEMO cannot accept");
+    Call(store,"WaitAcceptance",pendingAcceptance,"No binding");
+    Reject(409,()=>Call(store,"QueueAcceptance",a.Task,waiting.CommitSha),"no AI substitution");
+    Call(store,"BindLive","steve","claude-code-sonnet-v1");
+    Call(store,"BindLive","kitty","codex-cli-kitty-v1");
+    Call(store,"BindLive","sam","claude-code-sam-sonnet-v1");
+    Call(store,"QueueAcceptance",a.Task,waiting.CommitSha);
+    Call(store,"QueueAcceptance",a.Task,waiting.CommitSha);
+    foreach (var (employee,stage,status) in new[]{("steve",1,"approve"),("kitty",2,"approve"),("sam",3,"ready")})
+    {
+        var stageRun=TakeStage(employee,stage);
+        Check(Complete(store,stageRun,Verdict(waiting.CommitSha,status)).Status=="succeeded" &&
+            Complete(store,stageRun,Verdict(waiting.CommitSha,status)).Status=="succeeded" &&
+            View(store,a)!.Qa!.Single().Acceptance!.Last().Stage==Math.Min(stage+1,3),"single decision by "+employee);
+    }
+    Check(((CodeQaView)Call(store,"QueueAcceptance",a.Task,waiting.CommitSha)!).Acceptance is
+        [{Status:"approve"},{Status:"approve"},{Status:"ready"}] && Call(store,"PendingAcceptance")==null &&
+        store.GetEngineeringTask(a.Task).TaskStatus=="review","PM ready is idempotent and never merges");
+    using(var proof=OpenDb()) SqlReject(proof,"UPDATE engineering_code_acceptance SET status='queued' WHERE stage=3","terminal PM decision immutable");
+    CodeQaView MergeCandidate() => ((CodeQaView[])Call(store,"PendingMerges")!).Single();
+    var candidate=MergeCandidate();
+    Check(candidate.Merge?.Status=="pending" && !(bool)Call(store,"ConfirmMerge",project,candidate,baseCommit)!,
+        "PM grants reviewable work only, base SHA not merge evidence");
     Check((bool)Call(store,"ObserveQaHead",queuedQa,baseCommit)! && !(bool)Call(store,"ObserveQaHead",queuedQa,baseCommit)! &&
         View(store,a)!.Qa!.Single() is { ChangedHead:not null, Report.Decision:"passed" },"changed SHA invalidates current QA and preserves history");
     Reject(409,()=>Call(store,"QueueCodeQa",a.Task,waiting.CommitSha),"stale acceptance never reused");
+    Check(!(bool)Call(store,"ReserveMerge",project,candidate)! &&
+        !(bool)Call(store,"ConfirmMerge",project,candidate,new string('6',40))!,"stale team decision cannot merge or close");
     var automatic=Seed("foxy");
     var automatedRun=Start(store,automatic).Run!;
     Complete(store,automatedRun,proposal);
@@ -323,6 +363,53 @@ using (var store = OpenStore())
         Confirm(Post(View(store,fixture)!),number+500);
         return View(store,fixture)!.Qa!.Single();
     }
+    Reject(409,()=>Call(store,"QueueAcceptance",a.Task,waiting.CommitSha),"stale QA cannot grant acceptance");
+    CodeQaView FinishTeam(int number,char sha)
+    {
+        var current=FreshQa(number,sha);
+        Complete(store,TakeQa(current),Answer(current.CommitSha));
+        foreach(var (employee,stage,decision) in new[]{("steve",1,"approve"),("kitty",2,"approve"),("sam",3,"ready")})
+            Check(Complete(store,TakeStage(employee,stage),Verdict(current.CommitSha,decision)).Status=="succeeded","accepted "+employee);
+        return MergeCandidate();
+    }
+    var merged=FinishTeam(101,'4');
+    Check((bool)Call(store,"WaitMerge",merged,"waiting for CI")! && !(bool)Call(store,"WaitMerge",merged,"waiting for CI")!,
+        "send blocker to Steve once");
+    Check((bool)Call(store,"ReserveMerge",project,merged)! && !(bool)Call(store,"ReserveMerge",project,merged)! &&
+        store.GetEngineeringTask(merged.TaskId).TaskStatus=="review","one reservation even under replay");
+    var mergeSha=new string('6',40);
+    Check((bool)Call(store,"ConfirmMerge",project,merged,mergeSha)! && !(bool)Call(store,"ConfirmMerge",project,merged,mergeSha)! &&
+        store.GetEngineeringTask(merged.TaskId).TaskStatus=="done" &&
+        store.Snapshot().Tasks.Single(t=>t.Id==merged.CardId) is {Status:"done",CodeQa.Merge.Status:"merged"} &&
+        store.Snapshot().Messages.Count(m=>m.FromAgentId=="sam" && m.ToAgentId=="kitty" && m.TaskId==merged.TaskId)==1 &&
+        !(bool)Call(store,"ObserveQaHead",merged,baseCommit)!,"confirmed result closes source and QA and informs Kitty once");
+    var sent=FinishTeam(102,'3');
+    Check((bool)Call(store,"ReserveMerge",project,sent)!,"simulate lost merge response");
+    using(var proof=OpenDb())
+    {
+        SqlReject(proof,"UPDATE engineering_code_merges SET status='pending' WHERE status='submitted'","no retry after PUT");
+        SqlReject(proof,"DELETE FROM engineering_code_merges","retain merge evidence");
+    }
+    var denied=FreshQa(95,'f');
+    Call(store,"AwaitQaChecks",denied);
+    Check(Call(store,"PendingCodeQa") is null,"CI wait throttles preflight without invoking Luis");
+    Complete(store,TakeQa(denied),Answer(denied.CommitSha));
+    Check(Complete(store,TakeStage("steve",1),Verdict(denied.CommitSha,"changes_requested")).Status=="succeeded" &&
+        Call(store,"PendingAcceptance")==null && store.Snapshot().Messages.Any(m=>m.TaskId==denied.TaskId && m.ToAgentId=="sam" && m.FromAgentId=="steve"),
+        "technical rejection stops product acceptance and informs Sam");
+    var staleQa=FreshQa(96,'9');
+    Complete(store,TakeQa(staleQa),Answer(staleQa.CommitSha));
+    var staleStage=TakeStage("steve",1);
+    Call(store,"ObserveQaHead",staleQa,baseCommit);
+    Check(Complete(store,staleStage,Verdict(staleQa.CommitSha,"approve")).Status=="failed" &&
+        Call(store,"PendingAcceptance")==null,"changed head while running blocks approval");
+    var invalidQa=FreshQa(97,'8');
+    Complete(store,TakeQa(invalidQa),Answer(invalidQa.CommitSha));
+    Check(Complete(store,TakeStage("steve",1),Verdict(invalidQa.CommitSha,"ready")).Status=="failed" &&
+        Call(store,"PendingAcceptance")==null,"Steve cannot issue PM decision");
+    var unfinished=FreshQa(98,'7');
+    Complete(store,TakeQa(unfinished),Answer(unfinished.CommitSha));
+    TakeStage("steve",1);
     var wrong=FreshQa(93,'b');
     Check(Complete(store,TakeQa(wrong),Answer(baseCommit)).Status=="failed" &&
         store.Snapshot().Tasks.Single(t=>t.Id==wrong.CardId).CodeQa is { Status:"blocked",Report:null },
@@ -358,8 +445,14 @@ using (var store = OpenStore())
 }
 using (var restarted = OpenStore())
 {
+    var submitted=((CodeQaView[])Call(restarted,"PendingMerges")!).Single();
+    Check(submitted.Merge?.Status=="submitted" && !(bool)Call(restarted,"ReserveMerge",project,submitted)! &&
+        (bool)Call(restarted,"ConfirmMerge",project,submitted,new string('2',40))! &&
+        ((CodeQaView[])Call(restarted,"PendingMerges")!).Length==0,"restart reconciles by readback only");
+    Check(restarted.Snapshot().Tasks.Any(t=>t.CodeQa is {PrNumber:98, Acceptance:[{Status:"blocked"}]}) &&
+        Call(restarted,"PendingAcceptance")==null,"restart interrupts acceptance without replay");
     Check(restarted.Snapshot().Tasks.Count(t=>t.CodeQa is {PrNumber:94, Status:"blocked",Report:null})==1 &&
-        Call(restarted,"PendingCodeQa") is null && restarted.RuntimeRuns().Count(r=>r.AgentId=="luis")==4,
+        Call(restarted,"PendingCodeQa") is null && restarted.RuntimeRuns().Count(r=>r.AgentId=="luis")==10,
         "restart interrupts QA without duplicate assignment or request");
     Check(View(restarted,a)!.Qa!.Single() is { ChangedHead:not null, Report.Decision:"passed" },"historic QA preserved after restart");
     Check(View(restarted,recovery)?.Review is {Status:"commented",ReviewId:23} && View(restarted,recovery)!.Rounds![0].PriorReview.ReviewId==17 && Call(restarted,"PendingCodeReview") is null,"confirmed review survives restart");

@@ -66,7 +66,7 @@ public sealed class CodexCliRuntimeAdapter : IAgentExecutionAdapter
         EngineeringDocumentGateway.TryDocumentBytes(request.EngineeringReviewContext, out _, out _);
 
     internal int ExecutionTimeoutSeconds(AgentExecutionRequest request) =>
-        request.CodeQa is not null ? RevisionModelSeconds :
+        request.Acceptance is not null || request.CodeQa is not null ? RevisionModelSeconds :
         CodeProposalProtocol.ValidRequest(request, _employeeId, Id) ? CodeProposalProtocol.ModelSeconds :
         request.IsEngineeringRevision && request.EngineeringDocumentContext is not null && _employeeId == RuntimeBindings.VictorEmployee ||
         ValidReviewRequest(request) ? RevisionModelSeconds : EngineeringPrReviewTiming.LegacyModelSeconds;
@@ -81,7 +81,7 @@ public sealed class CodexCliRuntimeAdapter : IAgentExecutionAdapter
         var scopedCode = request.EngineeringCodeContext is not null;
         if (scopedCode && !CodeProposalProtocol.ValidRequest(request, _employeeId, Id))
             return new("failed", "Invalid scoped code request for this Codex developer.");
-        if (request.IsProductPlanning || !OwnIdentity(request))
+        if (request.IsProductPlanning || !OwnIdentity(request) || request.Acceptance?.Valid(request,Id)==false)
             return new("failed", "Несовместимая привязка задачи, сотрудника или контекста Codex.");
         var engineeringReview = request.EngineeringPrReview is not null || request.EngineeringReviewContext is not null;
         if (engineeringReview && !ValidReviewRequest(request))
@@ -139,7 +139,7 @@ public sealed class CodexCliRuntimeAdapter : IAgentExecutionAdapter
             await Task.WhenAll(stdout, stderr, process.WaitForExitAsync(timeout.Token));
             var outputStream = await stdout;
             var errorStream = await stderr;
-            var result = request.CodeQa is not null ? ParseEngineeringDocument(outputStream, errorStream, process.ExitCode, request.SessionRef) :
+            var result = request.Acceptance is not null || request.CodeQa is not null ? ParseEngineeringDocument(outputStream, errorStream, process.ExitCode, request.SessionRef) :
                 scopedCode ? ParseScopedCode(outputStream, errorStream, process.ExitCode, request.SessionRef, request.EngineeringCodeContext!) :
                 request.EngineeringPrReview is { IsCodeReview: true } ? ParseCodeReview(outputStream, errorStream, process.ExitCode, request.SessionRef) :
                 engineeringReview ? ParseEngineeringReview(outputStream, errorStream, process.ExitCode, request.SessionRef) : engineeringDocument
@@ -176,6 +176,7 @@ public sealed class CodexCliRuntimeAdapter : IAgentExecutionAdapter
 
     internal static string BuildPrompt(AgentExecutionRequest r)
     {
+        if (r.Acceptance is { } acceptance) return acceptance.Prompt();
         if (r.CodeQa is { } qa) return qa.Prompt();
         if (r.EngineeringPrReview is { IsCodeReview: true }) return CodeReviewProtocol.BuildPrompt(r);
         if (r.EngineeringCodeContext is not null) return CodeProposalProtocol.BuildPrompt(r);
@@ -222,6 +223,7 @@ public sealed class CodexCliRuntimeAdapter : IAgentExecutionAdapter
             .AppendLine(r.IsConsultation ? "Это адресная консультация или согласованный этап работы; ответ будет передан оркестратором. Не запрашивай вложенную консультацию. Строго соблюдай формат ответа из задачи."
                                              : kitty || victor ? RuntimeSlotPaths.ConsultationInstruction(r.Agent.Id) : "Ответь по задаче; не создавай действия или задания автоматически.")
             .AppendLine(r.IsOwnerChat ? "Это личная переписка с владельцем. Отвечай ему как коллеге естественно и по существу. На приветствие или короткий вопрос не нужен формальный отчёт. Не выдумывай выполненную работу." : "")
+            .AppendLine(kitty && r.IsOwnerChat ? "Ты ведёшь продуктовый диалог с Лёшей. Обсуждай ценность и приоритет новых функций, варианты и критерии успеха. Решение о новой функции принимает Лёша. Не перекладывай на него ревью, CI, Git, слияние или закрытие задач. Стив отвечает за техническую готовность, Сэм координирует поставку. Различай предложение, принятую функцию, подтверждённое слияние и развёртывание. Не обещай запуск работ без подтверждения сервиса." : "")
             .AppendLine(r.IsOwnerChat ? "Новое сообщение владельца:" : "Задача:").AppendLine(r.IsOwnerChat ? "" : r.Task.Title).AppendLine(r.Task.Description)
             .AppendLine(luis ? "Контекст Луиса (DEMO исключено):" : victor ? "Контекст Виктора (DEMO исключено):" : kitty ? "Контекст Китти (DEMO исключено):" : "Контекст Анны (DEMO исключено):");
         var remaining = 16000;

@@ -138,8 +138,11 @@ if (args.FirstOrDefault() == "exec")
     }
     Emit(new { type = "item.completed", item = new { id = "m1", type = "agent_message",
         text = responseText } });
-    Emit(new { type = "turn.completed", usage = new { input_tokens = 11, cached_input_tokens = 4,
-        output_tokens = 5, reasoning_output_tokens = 2 } });
+    // The native CLI returns cumulative session counters, including on resume.
+    var turns = File.ReadLines(Path.Combine(AppContext.BaseDirectory,"codex-fixture.ndjson"))
+        .Count(line => line.Contains(thread,StringComparison.Ordinal));
+    Emit(new { type = "turn.completed", usage = new { input_tokens = 11*turns, cached_input_tokens = 4*turns,
+        output_tokens = 5*turns, reasoning_output_tokens = 2*turns } });
     return 0;
 }
 string? Value(string key)

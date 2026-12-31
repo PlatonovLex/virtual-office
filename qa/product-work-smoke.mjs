@@ -1,4 +1,4 @@
-// Isolated V8.23: four fixed roles, product review, bounded decomposition, no actual providers.
+// Isolated V8.25: four fixed roles, product review, bounded decomposition, no actual providers.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -34,7 +34,7 @@ const bind=(route,agent,s=200)=>post('/api/runtime/'+route+'/bind',{agentId:agen
 const availability=(r,id)=>r.providers.find(p=>p.id===id)?.available;
 async function note(agent,text) { const c=await get('/api/agents/'+agent+'/context'); await post('/api/agents/'+agent+'/context',{expectedRevision:c.revision,kind:'note',text}); }
 async function chat(agent,text) { return post('/api/chat/'+agent,{clientTurnId:randomUUID(),text}); }
-const health=await get('/api/health'); assert.equal(health.build,'V8.23'); assert.equal(health.pid,Number(pid));
+const health=await get('/api/health'); assert.equal(health.build,'V8.25'); assert.equal(health.pid,Number(pid));
 assert.equal(availability(await runtime(),'codex-cli-victor-v1'),false,'Victor remains explicitly unavailable in the four-role fixture');
 
 if (phase==='missing-auth') {
@@ -174,6 +174,6 @@ if (phase==='missing-auth') {
   const snapshots=await office(); assert(snapshots.ownerChatTurns.some(x=>x.id===saved.kittyChat)); assert(snapshots.ownerChatTurns.some(x=>x.id===saved.samChat));
   assert.deepEqual(snapshots.tasks.map(t=>t.id).sort(),crash.beforeTasks,'Crash cannot create PM backlog tasks');
   const db=new DatabaseSync(dbPath,{readOnly:true});
-  try { assert.equal(db.prepare("SELECT value FROM settings WHERE key='schema_version'").get().value,'28'); assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check,'ok'); assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]); } finally { db.close(); }
+  try { assert.equal(db.prepare("SELECT value FROM settings WHERE key='schema_version'").get().value,'30'); assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check,'ok'); assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]); } finally { db.close(); }
   console.log('PASS durable product results and backlog survive restart; interrupted PM blocked, no partial cards or replay; SQLite integrity/FK clean.');
 } else assert.fail('Unknown test phase: '+phase);

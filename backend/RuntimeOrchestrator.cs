@@ -625,6 +625,8 @@ public sealed partial class RuntimeOrchestrator : BackgroundService
     internal static int ExecutionDeadlineSeconds(ClaimedRun claim, IAgentExecutionAdapter? adapter)
     {
         if (!RuntimeBindings.IsLive(claim.Run.RuntimeId)) return 5;
+        if (claim.Request.Acceptance is not null)
+            return CodeProposalProtocol.ModelSeconds + EngineeringPrReviewTiming.OuterGraceSeconds;
         if (claim.Request.CodeQa is not null && adapter is CodexCliRuntimeAdapter luis && luis.Id == RuntimeBindings.LuisCodex)
             return luis.ExecutionTimeoutSeconds(claim.Request) + EngineeringPrReviewTiming.OuterGraceSeconds;
         if (claim.Run.RuntimeId == RuntimeBindings.VictorCodex && claim.Run.AgentId == RuntimeBindings.VictorEmployee &&
@@ -687,7 +689,7 @@ public sealed partial class RuntimeOrchestrator : BackgroundService
             try
             {
                 using var fence = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetime.ApplicationStopping);
-                fence.CancelAfter(TimeSpan.FromSeconds(claim.Request.CodeQa is not null || claim.Request.EngineeringPrReview?.IsCodeReview == true || claim.Request.EngineeringCodeContext is not null
+                fence.CancelAfter(TimeSpan.FromSeconds(claim.Request.Acceptance is not null || claim.Request.CodeQa is not null || claim.Request.EngineeringPrReview?.IsCodeReview == true || claim.Request.EngineeringCodeContext is not null
                     ? 60 : EngineeringPrReviewTiming.VerificationSeconds));
                 verified = await verifyBeforeCompletion(fence.Token);
             }

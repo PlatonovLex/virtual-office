@@ -1130,13 +1130,13 @@ console.log('PASS scoped recovery and PR UI: one explicit POST per stage, safe G
   assert.equal(tags(details,'b').length,0);assert.equal(links().length,1);
   await tick({...verdict,status:'posting'});assert.match(details.textContent,/Публикуется комментарий/);
   assert.doesNotMatch(details.textContent,/возвращена Фокси/);
-  await tick(posted);assert.match(details.textContent,/Задача возвращена Фокси.*вручную/);
+  await tick(posted);assert.match(details.textContent,/Задача возвращена Фокси.*За слияние отвечает команда/);
   assert.equal(links()[1].href,posted.reviewUrl);assert.equal(links()[1].rel,'noopener noreferrer');assert.equal(links()[1].target,'_blank');
   assert.equal(reviewTimers.size,0);assert.equal(posts().length,startCount+1);
   await openSource(state(posted),developing);
   assert.equal(links().length,2);assert.equal(request(),undefined);assert.equal(combined(),undefined);
   assert.equal(publishOnly(),undefined);assert.match(details.textContent,/Задача возвращена Фокси/);
-  await openSource(state(approval));assert.match(details.textContent,/Замечаний нет.*проверка QA.*вручную/);
+  await openSource(state(approval));assert.match(details.textContent,/Замечаний нет.*проверка QA.*За слияние отвечает команда/);
   await openSource(state(blocked));assert.match(details.textContent,/Ревью остановлено.*Ревизия PR изменилась/);
   assert.equal(links().length,1);assert.equal(request(),undefined);assert.equal(reviewTimers.size,0);
   await openSource(applied,developing);
@@ -1271,7 +1271,21 @@ console.log('PASS scoped recovery and PR UI: one explicit POST per stage, safe G
   await openSource({...clean,qa:[qa]});
   assert.match(details.textContent,/QA пройдено.*передано Стиву.*Проверка покрытия/);
   assert.doesNotMatch(details.textContent,/Автоматические тесты не запускаются/);
-  await openSource({...clean,qa:[{...qa,changedHead:'7'.repeat(40)}]});
+  const steps=['steve','kitty','sam'].map((employee,i)=>({stage:i+1,employee,status:i===2?'ready':'approve',
+    runId:String(i+1).repeat(32),summary:'Этап '+(i+1)}));
+  await openSource({...clean,qa:[{...qa,acceptance:[{...steps[0],status:'running',summary:null}]}]});
+  assert.equal(reviewTimers.size,1);
+  await pollState({...clean,qa:[{...qa,acceptance:steps}]});
+  assert.match(details.textContent,/Стив · техническая оценка.*Китти · продуктовая приёмка.*Сэм · итог команды.*Приёмка пройдена/);
+  assert.equal(reviewTimers.size,0);
+  await openSource({...clean,qa:[{...qa,acceptance:steps,merge:{status:'pending',reason:'Ждём CI'}}]});
+  assert.match(details.textContent,/Ждём CI/);
+  assert.doesNotMatch(details.textContent,/В main · задача завершена/);
+  await openSource({...clean,qa:[{...qa,acceptance:steps,merge:{status:'merged',mergeSha:'9'.repeat(40)}}]});
+  assert.match(details.textContent,/В main · задача завершена.*Коммит в main.*99999999/);
+  assert.doesNotMatch(details.textContent,/решению владельца|выполняется вручную/);
+  await openSource({...clean,qa:[{...qa,acceptance:steps,changedHead:'7'.repeat(40)}]});
+  assert.doesNotMatch(details.textContent,/Приёмка пройдена|Начать приёмку/);
   assert.match(details.textContent,/История.*требуется новое ревью и QA/);
   await openSource({...clean,qa:[{...qa,status:'defect',report:{...qa.report,decision:'defect',defects:['Ошибка сортировки']}}]});
   assert.match(details.textContent,/Найден дефект.*Ошибка сортировки/);

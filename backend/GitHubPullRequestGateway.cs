@@ -13,7 +13,7 @@ public sealed record EngineeringPullRequestResult(bool Success, int? Number, str
 
 /// <summary>
 /// Narrow GitHub publication adapter. Uses the installed, independently authenticated gh CLI as
-/// the transport; never reads or exposes its token, accepts model commands, merges, or approves.
+/// the transport; never reads or exposes its token, accepts model commands or approves PRs.
 /// Only one fixed same-repository PR per reserved task branch is permitted by this slice.
 /// </summary>
 public sealed partial class GitHubPullRequestGateway
@@ -187,11 +187,11 @@ public sealed partial class GitHubPullRequestGateway
         TryProperty(obj, "user", out var user) && TryProperty(user, "id", out var id) &&
         id.ValueKind == JsonValueKind.Number && id.TryGetInt64(out var author) && author == accountId;
 
-    private static EngineeringPullRequestResult? Validate(JsonElement value, string branch, string sha)
+    private static EngineeringPullRequestResult? Validate(JsonElement value, string branch, string sha, bool merged=false)
     {
         if (!TryProperty(value, "number", out var numberValue) || numberValue.ValueKind != JsonValueKind.Number ||
             !numberValue.TryGetInt32(out var number) || number <= 0 ||
-            !StringEquals(value, "state", "open") || !FalseOrMissing(value, "draft") || !TryProperty(value, "head", out var head) ||
+            !StringEquals(value, "state", merged ? "closed" : "open") || !FalseOrMissing(value, "draft") || !TryProperty(value, "head", out var head) ||
             !TryProperty(value, "base", out var @base) || !StringEquals(head, "ref", branch) ||
             !StringEquals(head, "sha", sha) || !StringEquals(@base, "ref", "main") ||
             !TryProperty(head, "repo", out var headRepo) || !TryProperty(@base, "repo", out var baseRepo) ||

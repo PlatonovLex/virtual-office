@@ -129,7 +129,7 @@ if (phase==='downgrade-v9') {
   assert.equal(pidArg,'offline');
   const sql=openDb();
   try {
-    assert.equal(sql.prepare("SELECT value FROM settings WHERE key='schema_version'").get().value,'28');
+    assert.equal(sql.prepare("SELECT value FROM settings WHERE key='schema_version'").get().value,'30');
     for (const table of ['engineering_document_publications','engineering_document_reviews','engineering_document_runs','agent_run_product_outputs','agent_run_failure_kinds','product_revision_tasks','product_revision_steps','product_revision_rounds','product_workflow_tasks','product_workflow_steps','product_workflows']) {
       assert.equal(sql.prepare(`SELECT COUNT(*) n FROM ${table}`).get().n,0);
       sql.exec(`DROP TABLE ${table}`);
@@ -160,7 +160,19 @@ if (phase==='seed-boundaries') {
     // future adapter accidentally writes telemetry for simulation.
     seedRun(sql,{agent:'steve',ms:Date.now(),usage:[0,0,0,0,null,0]});
     seedRun(sql,{agent:'luis',ms:Date.now(),usage:[8000,8000,null,null,null,16000]});
-    checkIntegrity(sql);save({...load(),boundaryRows:realRows(sql)});
+    const deltas={};
+    for (const period of periodNames) {
+      const session=randomUUID(), [start]=dates(period);
+      const sample=(offset,n,delta)=>{
+        const usage=x=>x===null?null:[x*11,x*5,x*4,null,x*2,x*16];
+        const run=seedRun(sql,{agent:'anna',ms:start+offset*1000,usage:usage(n)});
+        sql.prepare('UPDATE agent_runs SET session_ref=? WHERE id=?').run(session,run);
+        deltas[run]=usage(delta)??sqlFields.map(()=>null);
+      };
+      sample(-1,8,8);sample(0,10,2);sample(1,10,0);sample(2,1,null);sample(3,4,3);
+      sample(4,null,null);sample(5,12,null);sample(6,13,1);
+    }
+    checkIntegrity(sql);save({...load(),boundaryRows:realRows(sql),deltas});
     console.log('PASS disposable boundary fixture seeded: start included, end excluded, failed billed and zero known');
   } finally { sql.close(); }
   process.exit(0);
@@ -182,7 +194,7 @@ if (phase==='overflow-seed') {
 
 const health=await get('/api/health');
 assert.equal(health.pid,Number(pidArg),'Refuse testing unidentified API');assert.equal(health.status,'ok');
-assert.equal(health.build,'V8.23');
+assert.equal(health.build,'V8.25');
 assert.equal((await get('/api/runtime')).providers.find(p=>p.id==='codex-cli-victor-v1')?.available,false,'Victor is unavailable in the token fixture');
 if(phase==='setup') {
   const initial=counts();
@@ -210,7 +222,7 @@ if(phase==='setup') {
 } else if(phase==='live-fixture') {
   const w=load(),sql=openDb(true);
   try {
-    assert.equal(sql.prepare("SELECT value FROM settings WHERE key='schema_version'").get().value,'28');
+    assert.equal(sql.prepare("SELECT value FROM settings WHERE key='schema_version'").get().value,'30');
     assert.deepEqual({...sql.prepare('SELECT * FROM agent_runs WHERE id=?').get(w.historical)},w.baseline);
     assert.equal(tokenRow(sql,w.historical),null,'Do not invent usage for pre-V10 real runs');
     await checkReport('day',realRows(sql),{defaultPeriod:true});
@@ -266,9 +278,12 @@ if(phase==='setup') {
   const w=load(),sql=openDb(true);
   try {
     assert.deepEqual(realRows(sql),w.boundaryRows,'All usage records and real history survived backend restart unchanged');
-    for(const period of periodNames) await checkReport(period,w.boundaryRows);
-    const day=await checkReport('day',w.boundaryRows,{defaultPeriod:true});
-    assert.deepEqual(await checkReport('day',w.boundaryRows),day);
+    const expected=w.boundaryRows.map(r=>w.deltas[r.id]?
+      {...r,...Object.fromEntries(sqlFields.map((name,i)=>[name,w.deltas[r.id][i]]))}:r);
+    for(const period of periodNames) await checkReport(period,expected);
+    const day=await checkReport('day',expected,{defaultPeriod:true});
+    assert.deepEqual(await checkReport('day',expected),day);
+    console.log('PASS cumulative Codex across day/week/month boundaries, resets, gaps and zero deltas');
     assert.deepEqual(counts(),w.settledCounts,'Restart/report must not invoke providers');
     checkIntegrity(sql);
   } finally { sql.close(); }

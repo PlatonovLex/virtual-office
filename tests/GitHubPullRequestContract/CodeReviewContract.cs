@@ -179,6 +179,61 @@ internal static class CodeReviewContract
         await RunRoundsAsync(project, task, code, read, history, post, verify);
     }
 
+    private static async Task MergeContract(EngineeringProject project, EngineeringTaskView task, EngineeringCodeView source,
+        EngineeringPriorReviewEvidence[] prior, Step[] snapshot, Step metadata)
+    {
+        var head=source.Publication!.CommitSha!;
+        var sha=new string('9',40);
+        var code=source with { Review=new(task.TaskId,task.WorkspaceId!,source.RunId,source.ProposalSha256!,
+            head,2,Url,"commented",prior[0].RunId,"approve","ok",[],null,prior[0].ReviewId,CommentUrl,"","") };
+        var ready=new CodeQaView(task.TaskId,new string('8',32),head,2,"passed",new string('7',32),"PASS test",
+            new(head,"passed",["checked"],[]),null,null,"",[
+                new(1,"steve","approve","s","ok",null,""),new(2,"kitty","approve","k","ok",null,""),
+                new(3,"sam","ready","p","ok",null,"")],new("pending",null,null,""));
+        var open=metadata.Response.Output[..^1]+",\"merged\":false,\"mergeable\":true,\"mergeable_state\":\"clean\",\"merge_commit_sha\":\""+sha+"\"}";
+        var closed=open.Replace("\"open\"","\"closed\"").Replace("\"merged\":false","\"merged\":true,\"merged_at\":\"2026-12-31T12:30:00Z\"");
+        var get=StepFor("GET",Pull,open);
+        var merged=StepFor("GET",Pull,closed);
+        var check=StepFor("GET",Api+"/commits/"+head+"/check-runs",JsonSerializer.Serialize(new {
+            total_count=1,check_runs=new[]{new {head_sha=head,name="office-verify",app=new {slug="github-actions"},status="completed",conclusion="success"}}}),"per_page=100");
+        var status=StepFor("GET",Api+"/commits/"+head+"/status",JsonSerializer.Serialize(new {sha=head,total_count=0}));
+        var rules=StepFor("GET",Api+"/branches/main/protection","{\"required_status_checks\":{\"strict\":true,\"contexts\":[\"office-verify\"]},\"enforce_admins\":{\"enabled\":true}}");
+        var put=StepFor("PUT",Pull+"/merge","{\"merged\":true}","sha="+head,"merge_method=merge");
+        Step[] preflight=[get,check,status,rules,..snapshot,get];
+        async Task<MergeObservation> Run(Step[] responses,CodeQaView input,int writes=0,bool reserve=true)
+        {
+            var f=Fixture(responses);
+            int count=0;
+            var result=await f.Gateway.ReconcileMergeAsync(project,task,code,input,prior,()=>{ count++;return reserve; },default);
+            Check(f.Calls.Count==responses.Length && f.Calls.Count(c=>c[4]=="PUT")==writes &&
+                count==(reserve?writes:1),"bounded SHA-pinned merge requests");
+            return result;
+        }
+        Check((await Run([..preflight,put,merged],ready,1)).MergeSha==sha,"one PUT and independent GET");
+        var extra=snapshot[..^2];
+        extra[^1]=extra[^1] with {Response=new(0,extra[^1].Response.Output[..^1]+",{\"id\":765,\"body\":\"fix\",\"state\":\"CHANGES_REQUESTED\"}]",false)};
+        Check((await Run([get,check,status,rules,..extra],ready)).MergeSha==null,"unresolved external objection stops merge");
+        Check((await Run([..preflight,put,get],ready,1)).MergeSha==null,"PUT success alone cannot finish a task");
+        Check((await Run(preflight,ready,0,false)).MergeSha==null,"lost reservation prevents write");
+        foreach(var state in new[]{"submitted","observe"})
+        {
+            var old=ready with {Merge=new(state,null,null,"")};
+            Check((await Run([get],old)).MergeSha==null && (await Run([merged],old)).MergeSha==sha,"readback only "+state);
+        }
+        foreach(var bad in new[]{closed.Replace(head,new string('7',40)),closed.Replace("main","other"),closed.Replace(Repo,"foreign/repo"),
+            closed.Replace("\"merged\":true","\"merged\":false"),closed.Replace("\"merged_at\"","\"unknown\""),
+            open.Replace("\"draft\":false","\"draft\":true"),open.Replace(task.BaseCommit!,new string('2',40))})
+            Check((await Run([StepFor("GET",Pull,bad)],ready)).MergeSha==null,"reject foreign or unconfirmed PR");
+        foreach(var bad in new[]{check.Response.Output.Replace("success","failure"),check.Response.Output.Replace(head,sha),
+            check.Response.Output.Replace("github-actions","other"),check.Response.Output.Replace("office-verify","ignored"),
+            check.Response.Output.Replace("\"total_count\":1","\"total_count\":2")})
+            Check((await Run([get,check with {Response=new(0,bad,false)}],ready)).Reason==WaitingForChecks,"CI blocks before PUT");
+        Check((await Run([get,check,status,rules with {Response=new(0,"{}",false)}],ready)).Reason==WaitingForProtection,"no bypass");
+        Check((await Run([],ready with { ChangedHead=sha })).MergeSha==null &&
+            (await Run([],ready with { Acceptance=[] })).MergeSha==null,"no merge for stale or incomplete team evidence");
+        Console.WriteLine("PASS protected main, exact head and CI, one reserved merge, existing merge reconciliation and rejection cases");
+    }
+
     private static async Task RunRoundsAsync(EngineeringProject project, EngineeringTaskView task, EngineeringCodeView code,
         Step[] first, Step list, Step post, Step verify)
     {
@@ -229,6 +284,10 @@ internal static class CodeReviewContract
             var historyList = Replace(list, "[" + string.Join(',', responses) + "]");
             var comments = prior.Select((p, i) => StepFor("GET", Reviews + "/" + p.ReviewId, responses[i])).ToArray();
             Step[] read = [.. files, historyList, .. comments, metadata];
+            if (count==1 && reviewed)
+            {
+                await MergeContract(project,task,code,prior,read,metadata);
+            }
             var input = reviewed ? progress : task;
             var good = Fixture(read);
             var snapshot = await good.Gateway.ReadCodeRoundAsync(project, input, code, prior, default);

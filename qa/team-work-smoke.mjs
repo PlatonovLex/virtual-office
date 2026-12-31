@@ -1,4 +1,4 @@
-// V8.23 integration: run only against the identity-verified isolated API and
+// V8.25 integration: run only against the identity-verified isolated API and
 // freshly compiled fake native CLI. This never proves live AI acceptance.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -192,7 +192,7 @@ if (phase === 'migration-v8' || phase === 'migration-product-review-v9') {
   const { DatabaseSync } = await import('node:sqlite');
   const sql = new DatabaseSync(db);
   try {
-    assert.equal(sql.prepare("SELECT value FROM settings WHERE key='schema_version'").get().value, '28');
+    assert.equal(sql.prepare("SELECT value FROM settings WHERE key='schema_version'").get().value, '30');
     for (const table of ['engineering_document_publications','engineering_document_reviews','engineering_document_runs','agent_run_product_outputs','agent_run_failure_kinds','product_revision_tasks','product_revision_steps','product_revision_rounds','product_workflow_tasks','product_workflow_steps','product_workflows']) {
       assert.equal(sql.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n,0);
       sql.exec(`DROP TABLE ${table}`);
@@ -225,7 +225,7 @@ if (phase === 'migration-v8' || phase === 'migration-product-review-v9') {
 const health = await get('/api/health');
 assert.equal(health.pid, Number(pidArg), 'Do not test an unidentified API');
 assert.equal(health.status, 'ok');
-assert.equal(health.build, 'V8.23');
+assert.equal(health.build, 'V8.25');
 assert.equal((await runtime()).providers.find(p=>p.id==='codex-cli-victor-v1')?.available,false,'Victor is unavailable in the two-provider fixture');
 
 if (phase === 'disabled') {
@@ -389,7 +389,7 @@ if (phase === 'disabled') {
       assertSqlClean(sql);
       assert.deepEqual(reviewWitness(sql,previous.success.id),previous.v9ReviewWitness,
         'Historical run/step/work/message evidence changed on product review migration');
-      assert.equal(sql.prepare("SELECT value FROM settings WHERE key='schema_version'").get().value,'28');
+      assert.equal(sql.prepare("SELECT value FROM settings WHERE key='schema_version'").get().value,'30');
     } finally { sql.close(); }
   }
   assert.equal((await get(endpoint)).length,3);
@@ -411,7 +411,7 @@ if (phase === 'disabled') {
   const {DatabaseSync} = await import('node:sqlite');
   const sql = new DatabaseSync(db,{readOnly:true});
   try {
-    assert.equal(sql.prepare("SELECT value FROM settings WHERE key='schema_version'").get().value,'28');
+    assert.equal(sql.prepare("SELECT value FROM settings WHERE key='schema_version'").get().value,'30');
     assertSqlClean(sql);
     assert.deepEqual(oldTables(sql),before.v8Snapshot,'Existing V8 rows changed on additive migration');
     assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM team_workflows').get().n,0);

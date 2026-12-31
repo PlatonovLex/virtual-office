@@ -244,6 +244,9 @@ public sealed partial class GitHubPullRequestGateway
                         return ("github_prior_review_conflict", null);
                     continue;
                 }
+                if (marker is null && prior.Count>0 && prior[^1].Commit==publication.CommitSha &&
+                    StringEquals(review,"state","CHANGES_REQUESTED"))
+                    return ("github_prior_review_conflict",null);
                 if (reviewBody.ValueKind == JsonValueKind.Null) continue;
                 var text = reviewBody.GetString()!;
                 if (!text.Contains(ReviewMarkerPrefix, StringComparison.Ordinal)) continue;

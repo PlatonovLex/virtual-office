@@ -8,6 +8,7 @@ internal sealed class EngineeringPrReviewWorker(IServiceProvider services, Runti
         using var timer = new PeriodicTimer(TimeSpan.FromSeconds(3));
         var errorReported = false;
         var nextQaCheck = DateTimeOffset.MinValue;
+        var nextMergeCheck = DateTimeOffset.MinValue;
         while (await timer.WaitForNextTickAsync(stoppingToken))
         {
             try
@@ -20,6 +21,15 @@ internal sealed class EngineeringPrReviewWorker(IServiceProvider services, Runti
                         services.GetRequiredService<EngineeringCodeGateway>(), services.GetRequiredService<GitHubPullRequestGateway>(), stoppingToken);
                 if (store.PendingCodeQa() is { } qa)
                     await runtime.DispatchCodeQaAsync(services, qa, stoppingToken);
+                if (store.PendingAcceptance() is { } acceptance)
+                    await runtime.DispatchCodeQaAsync(services, acceptance, stoppingToken, acceptance:true);
+                if (DateTimeOffset.UtcNow >= nextMergeCheck)
+                {
+                    var merges = store.PendingMerges();
+                    nextMergeCheck = DateTimeOffset.UtcNow.AddSeconds(merges.Length==0 ? 5 : 60);
+                    foreach (var item in merges)
+                        await runtime.DispatchMergeAsync(services,item,stoppingToken);
+                }
                 if (DateTimeOffset.UtcNow >= nextQaCheck)
                 {
                     nextQaCheck = DateTimeOffset.UtcNow.AddMinutes(5);

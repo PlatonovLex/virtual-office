@@ -88,7 +88,7 @@ public sealed partial class OfficeStore : IDisposable
             }
             // Runtime execution is authoritative even if the board status remains backlog/review.
             using (var cmd = Command(connection, tx, """
-                SELECT r.agent_id,COALESCE(f.task_id,pf.task_id,rf.task_id,ca.task_id,cr.task_id,pr.task_id,dr.task_id,er.task_id,r.task_id) FROM agent_runs r JOIN work_items w ON w.id=r.work_item_id
+                SELECT r.agent_id,COALESCE(f.task_id,pf.task_id,rf.task_id,ca.task_id,aq.task_id,cr.task_id,pr.task_id,dr.task_id,er.task_id,r.task_id) FROM agent_runs r JOIN work_items w ON w.id=r.work_item_id
                 LEFT JOIN team_workflow_steps s ON s.work_item_id=w.id
                 LEFT JOIN team_workflows f ON f.id=s.workflow_id
                 LEFT JOIN product_workflow_steps ps ON ps.work_item_id=w.id
@@ -98,6 +98,8 @@ public sealed partial class OfficeStore : IDisposable
                 LEFT JOIN team_workflows rf ON rf.id=rr.workflow_id
                 LEFT JOIN engineering_document_reviews dr ON dr.work_item_id=w.id
                 LEFT JOIN engineering_pr_reviews pr ON pr.work_item_id=w.id
+                LEFT JOIN engineering_code_acceptance ac ON ac.work_item_id=w.id
+                LEFT JOIN engineering_code_qa aq ON aq.card_id=ac.qa_card_id
                 LEFT JOIN engineering_code_reviews cr ON cr.work_item_id=w.id
                 LEFT JOIN engineering_code_rounds ca ON ca.work_item_id=w.id
                 LEFT JOIN engineering_document_revisions er ON er.victor_work_item_id=w.id OR er.steve_work_item_id=w.id
@@ -225,6 +227,7 @@ public sealed partial class OfficeStore : IDisposable
             if (IsOwnerChatTask(connection, tx, id)) throw Conflict("Личный разговор не является карточкой доски.");
             if (IsTeamWorkTask(connection, tx, id)) throw Conflict("Статус совместной проработки управляется её фактическими этапами.");
             var task = FindTask(connection, tx, id);
+            if (IsAcceptanceCard(connection,tx,id)) throw Conflict("Статус этапа приёмки управляется офисом.");
             if (IsQaCard(connection, tx, id) && task.Status != target) throw Conflict("Статус QA зависит от заключения Луиса.");
             if (task.ProjectId is not null && task.Status != target &&
                 (target is "review" or "done" || FindEngineeringDocument(connection, tx, id) is not null ||
@@ -344,7 +347,7 @@ public sealed partial class OfficeStore : IDisposable
                 """);
             Execute(connection, tx, schema);
         }
-        Execute(connection, tx, "INSERT OR IGNORE INTO settings(key,value) VALUES('schema_version','28')");
+        Execute(connection, tx, "INSERT OR IGNORE INTO settings(key,value) VALUES('schema_version','30')");
         var version = Scalar(connection, tx, "SELECT value FROM settings WHERE key='schema_version'") as string;
         if (version is "1" or "2" or "3" or "4" or "5")
         {
@@ -372,9 +375,9 @@ public sealed partial class OfficeStore : IDisposable
             // Renamed tables carried original index names until removed; restore indexes now.
             Execute(connection, tx, schema);
         }
-        else if (version is not ("6" or "7" or "8" or "9" or "10" or "11" or "12" or "13" or "14" or "15" or "16" or "17" or "18" or "19" or "20" or "21" or "22" or "23" or "24" or "25" or "26" or "27" or "28"))
+        else if (version is not ("6" or "7" or "8" or "9" or "10" or "11" or "12" or "13" or "14" or "15" or "16" or "17" or "18" or "19" or "20" or "21" or "22" or "23" or "24" or "25" or "26" or "27" or "28" or "29" or "30"))
             throw new InvalidOperationException("Unsupported office schema version.");
-        Execute(connection, tx, "UPDATE settings SET value='28' WHERE key='schema_version'");
+        Execute(connection, tx, "UPDATE settings SET value='30' WHERE key='schema_version'");
 
         Execute(connection, tx, "INSERT OR IGNORE INTO settings(key,value) VALUES('demo_step','0')");
         SeedAgent(connection, tx, "kitty", "Китти", "Product Owner",
@@ -430,6 +433,13 @@ public sealed partial class OfficeStore : IDisposable
         RecoverCodeReviews(connection, tx);
         RecoverCodeRounds(connection, tx);
         BackfillCodeQa(connection, tx);
+        Execute(connection,tx,"""
+            INSERT INTO engineering_code_merges(qa_card_id,status,updated_at)
+            SELECT q.card_id,'observe',$now FROM engineering_code_qa q
+            JOIN engineering_code_acceptance a ON a.qa_card_id=q.card_id AND a.stage=3 AND a.status='ready'
+            WHERE q.changed_head IS NULL AND NOT EXISTS(
+                SELECT 1 FROM engineering_code_merges m WHERE m.qa_card_id=q.card_id)
+            """,("$now",Now()));
         RecoverEngineeringRevisions(connection, tx);
         RecoverTeamWorkflows(connection, tx);
         RecoverProductWorkflows(connection, tx);
@@ -465,7 +475,11 @@ public sealed partial class OfficeStore : IDisposable
     {
         var task = FindTask(connection, tx, id);
         if (target == task.Status) return task;
-        if (task.ProjectId is not null && target == "done")
+        if (task.ProjectId is not null && target == "done" &&
+            Scalar(connection,tx,"""
+                SELECT 1 FROM engineering_code_qa q JOIN engineering_code_merges m ON m.qa_card_id=q.card_id
+                WHERE q.task_id=$id AND q.changed_head IS NULL AND m.status='merged'
+                """,("$id",id)) is null)
             throw Conflict("Инженерную задачу нельзя завершить без инженерных проверок.");
         if (!CanTransition(task.Status, target)) throw Bad($"Недопустимый переход {task.Status} → {target}.");
         var now = Now();
@@ -525,6 +539,7 @@ public sealed partial class OfficeStore : IDisposable
                 AND NOT EXISTS(SELECT 1 FROM product_revision_steps s WHERE s.task_id=t.id)
                 AND NOT EXISTS(SELECT 1 FROM engineering_document_reviews d WHERE d.review_task_id=t.id)
                 AND NOT EXISTS(SELECT 1 FROM engineering_pr_reviews d WHERE d.review_task_id=t.id)
+                AND NOT EXISTS(SELECT 1 FROM engineering_code_acceptance d WHERE d.card_id=t.id)
                 AND NOT EXISTS(SELECT 1 FROM engineering_code_reviews d WHERE d.review_task_id=t.id)
                   AND NOT EXISTS(SELECT 1 FROM engineering_code_rounds d WHERE d.author_task_id=t.id)
                 AND NOT EXISTS(SELECT 1 FROM engineering_pr_review_retries d WHERE d.prior_review_task_id=t.id)
