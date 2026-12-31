@@ -33,7 +33,7 @@ public sealed record BacklogPrompt(string Employee, string Text)
         Исходная карточка остаётся открытой. Не проверять фактический Git, сеть или ОС через имитацию.
         """;
     internal const string Api = """
-        Тестовый хост предоставляет чистую временную SQLite, демо-адаптер и проект project.Id="virtual-office".
+        Тестовый хост даёт временную SQLite, демо-адаптер и project.Id="virtual-office".
         Доступный API (using VirtualOffice.Api):
         store.CreateTask(new CreateTaskRequest("title","description","victor","high",project.Id),project) -> TaskView с Id.
         store.ReserveEngineeringWorkspace(taskId,project) -> EngineeringWorkspaceReservation(Created:bool, Task:EngineeringTaskView).
@@ -54,13 +54,13 @@ public sealed record BacklogPrompt(string Employee, string Text)
         var role = employee=="sam" ? """
             Ты Сэм, PM. Выбери одну наиболее важную готовую задачу из массива по приоритету, зависимостям и проверяемости.
             Уточнения владельца имеют приоритет, MVP без Docker. GitHub, защита main, CI и allowlist уже работают.
-            Передай Стиву номер (number, начиная с 1) и обоснование на русском до 500 символов.
+            Передай Стиву номер (number, начиная с 1) и краткое обоснование на русском в двух предложениях.
             {"number":1,"reason":"почему именно этот инкремент"}
             """ : """
             Ты Стив, техлид. Сформулируй небольшое техническое задание Виктору для выбранной Сэмом задачи.
             Выдели конкретный полезный регрессионный сценарий на доступном API, включая негативные проверки.
             Назови новый класс по-английски (PascalCase, только латинские буквы, окончание Contract, 10–60 символов).
-            title до 120, criteria до 950 символов на русском. Не дублируй API и условия хоста, их передаст сервис.
+            title до 100, criteria до 650 символов на русском. Не дублируй API и условия хоста, их передаст сервис.
             {"contract":"ExampleContract","title":"краткое название проверки","criteria":"критерии приёмки подзадачи"}
             """;
         return new(employee, string.Join("\n", role, Scope, Api,

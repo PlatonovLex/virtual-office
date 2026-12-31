@@ -543,12 +543,20 @@ using(var s=OpenStore())
     Check(cycle.Phase=="select" && cycle.Equals(Call(s,"StartBacklog",cycleId)),"same client returns same cycle");
     Reject(409,()=>Call(s,"StartBacklog",Guid.NewGuid().ToString("N")),"single active cycle");
     var pm=PlanRun(s,cycle,"sam");
-    Complete(s,pm,"""{"number":1,"reason":"eligible"}""");
+    Complete(s,pm,JsonSerializer.Serialize(new {number=1,reason=new string('я',520)}));
+    cycle=(BacklogCycle)Call(s,"RecordBacklog",cycle with {Phase="blocked",Note="Не подтверждено обоснование Сэма."})!;
 }
 using(var s=OpenStore())
 {
     Check(cycle.Equals(Call(s,"LatestBacklog")) && Call(s,"ClaimBacklog",cycle)==null,"restart never resends a paid planning request");
-    var plan=(BacklogCycle)Call(s,"FinishBacklogPlan",cycle,project)!;
+    var countBefore=s.RuntimeRuns().Length;
+    Check(!(bool)Call(s,"ReconcileBacklogDecision",cycle with {Note="other failure"},project)!,"unrelated stop is not eligible");
+    Check((bool)Call(s,"ReconcileBacklogDecision",cycle,project)! && !(bool)Call(s,"ReconcileBacklogDecision",cycle,project)!,
+        "reconcile an untouched legacy ticket once");
+    var plan=(BacklogCycle)Call(s,"LatestBacklog")!;
+    Check(s.RuntimeRuns().Length==countBefore && plan.Reason?.Length==520 &&
+        s.Snapshot().Tasks.Any(t=>t.AssigneeId=="steve" && t.Description.Contains(cycle.Note) && t.Status=="done"),
+        "no replay, truncation or stale ticket");
     Check(plan.ParentId==sourceId && plan.Phase=="plan","decision linked to original specialist card");
     Reject(409,()=>s.ChangeStatus(sourceId,"in_progress"),"parent reserved");
     var lead=PlanRun(s,plan,"steve");
