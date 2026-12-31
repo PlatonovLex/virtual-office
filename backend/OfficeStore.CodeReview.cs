@@ -24,6 +24,10 @@ public sealed partial class OfficeStore
             r.IsDBNull(9) ? [] : JsonSerializer.Deserialize<string[]>(r.GetString(9)) ?? [], NullableString(r, 10),
             reviewId, reviewId is null ? null : url + "#pullrequestreview-" + reviewId.Value.ToString(CultureInfo.InvariantCulture),
             r.GetString(12), r.GetString(13), AuthorId: pair.AuthorId, ReviewerId: pair.ReviewerId);
+        if(number is null or 0 && Scalar(db,tx,
+            "SELECT run_id FROM backlog_review_retries WHERE task_id=$id AND commit_sha=$sha",
+            ("$id",id),("$sha",pr.CommitSha)) is string previous)
+            pr=pr with {PreviousRunId=previous,RetryCount=1};
         return new(new(id, pr.WorkspaceId, pr.DocumentRunId, pr.DocumentSha256, pr.RunId, pr.Status, pr.Decision,
             pr.Summary, pr.Findings, pr.Error, pr.CreatedAt, pr.UpdatedAt), NullableString(r, 14), NullableString(r, 15), pr, true);
     }

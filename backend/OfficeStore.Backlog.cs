@@ -202,6 +202,57 @@ public sealed partial class OfficeStore
         return SaveCycle(db,tx,next);
     }
 
+    // Re-queue the existing SHA only. The regular dispatcher checks the remote PR before
+    // requesting a fresh independent verdict. There is no reuse of rejected review text.
+    internal bool RetryBacklogReview(BacklogCycle state,EngineeringProject project) => Write((db,tx) =>
+    {
+        if(state.Phase is not ("delivery" or "blocked") || state.TaskId is not string id ||
+           Scalar(db,tx,"SELECT snapshot FROM backlog_cycles ORDER BY rowid DESC LIMIT 1") is not string json ||
+           JsonSerializer.Deserialize<BacklogCycle>(json)!=state ||
+           Scalar(db,tx,"SELECT 1 FROM backlog_review_retries WHERE cycle_id=$id",("$id",state.Id)) is not null)
+            return false;
+        var code=RequireEngineeringCode(db,tx,id).View;
+        if(!code.CorrectionEnabled || code.Rounds is {Length:>0} ||
+           code.Review is not { Status:"blocked",RunId:string runId,Decision:null,ReviewId:null } pr ||
+           pr.PrNumber!=state.PrNumber || code.Qa is {Length:>0} ||
+           FindRun(db,tx,runId) is not {Status:"failed",Output:null,Fence:1,Attempt:1} failed ||
+           failed.AgentId!=pr.ReviewerId || failed.Error!=pr.Error || failed.RuntimeId!=RuntimeBindings.RuntimeIdForEmployee(pr.ReviewerId))
+            return false;
+        CheckCodeReview(db,tx,project,pr);
+        string? ticket=null;
+        if(!state.Active)
+        {
+            if(state.Note!=pr.Error) return false;
+            ticket=Scalar(db,tx,"""
+                SELECT t.id FROM tasks t WHERE t.assignee_id='steve' AND t.status='backlog' AND t.title=$title AND t.description=$body
+                  AND NOT EXISTS(SELECT 1 FROM work_items w WHERE w.task_id=t.id)
+                  AND NOT EXISTS(SELECT 1 FROM engineering_tasks e WHERE e.task_id=t.id)
+                  AND EXISTS(SELECT 1 FROM events e WHERE e.task_id=t.id AND e.type='task.assigned' AND e.from_agent_id='sam')
+                """,("$title","Разобрать блокировку цикла "+state.Id[..8]),
+                ("$body",$"Цикл {state.Id} · задача {id}\n{state.Note}")) as string;
+            if(ticket is null) return false;
+            Execute(db,tx,"UPDATE backlog_cycles SET active=1 WHERE id=$id AND active=0",("$id",state.Id));
+        }
+        Execute(db,tx,"""
+            INSERT INTO backlog_review_retries(cycle_id,task_id,commit_sha,card_id,run_id,work_item_id,created_at)
+            VALUES($cycle,$id,$sha,$card,$run,$work,$now)
+            """,("$cycle",state.Id),("$id",id),("$sha",pr.CommitSha),("$card",failed.TaskId),
+            ("$run",runId),("$work",failed.WorkItemId),("$now",Now()));
+        using var update=Command(db,tx,"""
+            UPDATE engineering_code_reviews SET status='queued',review_task_id=NULL,run_id=NULL,work_item_id=NULL,
+                error=NULL,updated_at=$now WHERE task_id=$id AND commit_sha=$sha AND run_id=$run AND status='blocked'
+            """,("$id",id),("$sha",pr.CommitSha),("$run",runId),("$now",Now()));
+        if(update.ExecuteNonQuery()!=1) throw Conflict("Состояние ревью изменилось.");
+        if(ticket is not null)
+        {
+            foreach(var phase in new[]{"in_progress","review","done"}) UpdateStatus(db,tx,ticket,phase,null,"manual");
+            Event(db,tx,"backlog.review_requeued",null,pr.ReviewerId,ticket,"Сбой до решения. Назначено новое ревью без повторной публикации PR.","manual");
+        }
+        SaveCycle(db,tx,state with {Phase="delivery",Retries=0,
+            Note=$"PR #{pr.PrNumber} · {pr.CommitSha[..8]}. Первое ревью не подтверждено. Назначена одна повторная проверка того же SHA."});
+        return true;
+    });
+
     internal BacklogCycle TransferBacklog(BacklogCycle state,EngineeringProject project) => Write((db,tx) =>
     {
         var parent=FindTask(db,tx,state.TaskId!);

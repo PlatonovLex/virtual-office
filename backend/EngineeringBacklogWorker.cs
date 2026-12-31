@@ -35,10 +35,15 @@ internal sealed class EngineeringBacklogWorker(IServiceProvider services,Runtime
     {
         // Only a previously authorized, still untouched cycle is eligible for this upgrade.
         // Allow the managed host to complete readiness checks before resuming delivery.
-        if(store.LatestBacklog() is {Phase:"blocked",ParentId:null,TaskId:null} previous)
+        if(store.LatestBacklog() is {Phase:"blocked"} previous)
         {
             await Task.Delay(TimeSpan.FromMinutes(1),stop);
-            try { store.ReconcileBacklogDecision(previous,services.GetRequiredService<EngineeringProjectRegistry>().Get("virtual-office")); }
+            try
+            {
+                var project=services.GetRequiredService<EngineeringProjectRegistry>().Get("virtual-office");
+                if(previous.TaskId is null) store.ReconcileBacklogDecision(previous,project);
+                else store.RetryBacklogReview(previous,project);
+            }
             catch(Exception e) { logger.LogWarning("Saved backlog decision remains blocked ({Type})",e.GetType().Name); }
         }
         using var timer=new PeriodicTimer(TimeSpan.FromSeconds(4));
@@ -143,6 +148,7 @@ internal sealed class EngineeringBacklogWorker(IServiceProvider services,Runtime
         if(c.PrNumber!=pr)
             c=store.RecordBacklog(c with {PrNumber=pr,Note=$"PR #{pr} опубликован. Независимое ревью и CI.",Retries=0});
         var round=code.Rounds?.LastOrDefault();
+        if(code.Review?.Status=="blocked" && store.RetryBacklogReview(c,project)) return;
         if(round?.Status is "blocked" or "escalated" || code.Review?.Status=="blocked")
         { Block(c,round?.Error ?? code.Review?.Error ?? "Исчерпаны раунды исправлений."); return; }
         if(code.Review is not {Status:"commented",Decision:"approve"} review)

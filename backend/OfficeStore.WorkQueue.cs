@@ -185,6 +185,7 @@ public sealed partial class OfficeStore
                 AND NOT EXISTS(SELECT 1 FROM engineering_document_reviews d WHERE d.work_item_id=work_items.id)
                 AND NOT EXISTS(SELECT 1 FROM engineering_pr_reviews d WHERE d.work_item_id=work_items.id)
                 AND NOT EXISTS(SELECT 1 FROM engineering_code_reviews d WHERE d.work_item_id=work_items.id)
+                AND NOT EXISTS(SELECT 1 FROM backlog_review_retries d WHERE d.work_item_id=work_items.id)
                 AND NOT EXISTS(SELECT 1 FROM engineering_code_rounds d WHERE d.work_item_id=work_items.id)
                 AND NOT EXISTS(SELECT 1 FROM engineering_pr_review_retries d WHERE d.prior_work_item_id=work_items.id)
                 AND NOT EXISTS(SELECT 1 FROM engineering_document_revisions d WHERE d.victor_work_item_id=work_items.id OR d.steve_work_item_id=work_items.id)

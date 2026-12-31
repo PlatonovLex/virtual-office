@@ -928,9 +928,12 @@ CREATE TRIGGER IF NOT EXISTS engineering_code_review_fence BEFORE UPDATE ON engi
 WHEN OLD.auto_correct<>NEW.auto_correct OR OLD.round_number<>NEW.round_number OR OLD.task_id<>NEW.task_id OR OLD.workspace_id<>NEW.workspace_id OR OLD.code_run_id<>NEW.code_run_id
     OR OLD.commit_sha<>NEW.commit_sha OR OLD.pr_number<>NEW.pr_number OR OLD.proposal_sha256<>NEW.proposal_sha256
     OR OLD.created_at<>NEW.created_at
-    OR (OLD.status<>'queued' AND (OLD.review_task_id IS NOT NEW.review_task_id OR OLD.work_item_id IS NOT NEW.work_item_id OR OLD.run_id IS NOT NEW.run_id))
+    OR (OLD.status NOT IN ('queued','blocked') AND (OLD.review_task_id IS NOT NEW.review_task_id OR OLD.work_item_id IS NOT NEW.work_item_id OR OLD.run_id IS NOT NEW.run_id))
     OR (OLD.status<>'running' AND (OLD.decision IS NOT NEW.decision OR OLD.summary IS NOT NEW.summary OR OLD.findings_json IS NOT NEW.findings_json))
     OR NOT ((OLD.status='queued' AND NEW.status IN ('running','blocked'))
+        OR (OLD.status='blocked' AND NEW.status='queued' AND OLD.decision IS NULL AND OLD.review_id IS NULL
+            AND EXISTS(SELECT 1 FROM backlog_review_retries b WHERE b.task_id=OLD.task_id AND b.commit_sha=OLD.commit_sha
+                AND b.run_id=OLD.run_id AND b.card_id=OLD.review_task_id AND b.work_item_id=OLD.work_item_id))
         OR (OLD.status='running' AND NEW.status IN ('verdict_ready','blocked'))
         OR (OLD.status='verdict_ready' AND NEW.status IN ('posting','blocked'))
         OR (OLD.status='posting' AND NEW.status IN ('commented','blocked')))
@@ -1124,3 +1127,33 @@ CREATE TABLE IF NOT EXISTS backlog_decisions (
     candidates TEXT NOT NULL,
     PRIMARY KEY(cycle_id, employee)
 );
+
+-- V33: a single fresh review after a definitive pre-verdict failure in a backlog cycle.
+-- The previous execution, work item, card and SHA remain attributable and immutable.
+CREATE TABLE IF NOT EXISTS backlog_review_retries (
+    cycle_id TEXT PRIMARY KEY REFERENCES backlog_cycles(id),
+    task_id TEXT UNIQUE NOT NULL,
+    commit_sha TEXT NOT NULL,
+    card_id TEXT UNIQUE NOT NULL REFERENCES tasks(id),
+    run_id TEXT UNIQUE NOT NULL REFERENCES agent_runs(id),
+    work_item_id TEXT UNIQUE NOT NULL REFERENCES work_items(id),
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(task_id,commit_sha) REFERENCES engineering_code_reviews(task_id,commit_sha)
+);
+CREATE TRIGGER IF NOT EXISTS backlog_retry_grant BEFORE INSERT ON backlog_review_retries
+WHEN NOT EXISTS(
+    SELECT 1 FROM backlog_cycles b JOIN engineering_code_reviews r ON r.task_id=b.task_id
+    JOIN engineering_peer_assignments p ON p.task_id=r.task_id
+    JOIN agent_runs a ON a.id=r.run_id AND a.task_id=r.review_task_id AND a.work_item_id=r.work_item_id
+    JOIN work_items w ON w.id=r.work_item_id AND w.task_id=a.task_id AND w.assignee_id=a.agent_id
+    WHERE b.id=NEW.cycle_id AND b.active=1 AND r.task_id=NEW.task_id AND r.commit_sha=NEW.commit_sha
+      AND r.review_task_id=NEW.card_id AND r.run_id=NEW.run_id AND r.work_item_id=NEW.work_item_id
+      AND r.round_number=0 AND r.auto_correct=1 AND r.status='blocked' AND r.decision IS NULL AND r.review_id IS NULL
+      AND a.agent_id=p.reviewer_id AND a.runtime_id=p.reviewer_runtime_id
+      AND a.status='failed' AND a.output IS NULL AND w.status='blocked' AND w.fence=a.fence
+)
+BEGIN SELECT RAISE(ABORT,'Review retry not authorized'); END;
+CREATE TRIGGER IF NOT EXISTS backlog_retry_keep BEFORE DELETE ON backlog_review_retries
+BEGIN SELECT RAISE(ABORT,'Retain previous review attempt'); END;
+CREATE TRIGGER IF NOT EXISTS backlog_retry_immutable BEFORE UPDATE ON backlog_review_retries
+BEGIN SELECT RAISE(ABORT,'Immutable previous review attempt'); END;
