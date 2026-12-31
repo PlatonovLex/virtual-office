@@ -97,7 +97,7 @@ if(phase==='source') {
   }finally{db.close();}
   console.log('FIXTURE: independently committed native Git copies + offline reserved ready rows; provisioning not exercised.');
 } else {
-  const health=await get('/api/health');assert.equal(health.build,'V8.26');assert.equal(health.pid,Number(pid));
+  const health=await get('/api/health');assert.equal(health.build,'V8.27');assert.equal(health.pid,Number(pid));
   const s=load();
   if(phase==='disabled') {
     assert.equal((await get('/api/engineering/capabilities')).documentEngineering.available,false);

@@ -28,9 +28,14 @@ string Pull(string? branchOverride = null, string? shaOverride = null, string? h
     @base = new { @ref = baseRef, repo = new { full_name = baseRepository ?? repository } }
 });
 static CliResult Ok(string json) => new(0, json, false);
+Check(BacklogPrompt.ValidName("WorkspaceRestartContract") && !BacklogPrompt.ValidName("../EscapeContract") &&
+    !BacklogPrompt.ValidName("PrivateKeyContract"),"planner cannot select arbitrary files");
 var signalTime=DateTimeOffset.Parse("2026-12-31T18:41:38Z");
 var evidenceLine="2026-12-31T18:41:38.5631091Z PASS engineering publication allowlist contract";
 Check(HasBuildSignal(evidenceLine+"\r\n",signalTime,signalTime),"only the exact timed build marker");
+var backlogMarker="PASS backlog contract IsolatedStoreContract";
+Check(HasBuildSignal(evidenceLine.Replace(AllowlistSignal,backlogMarker),signalTime,signalTime,backlogMarker) &&
+    !HasBuildSignal(evidenceLine,signalTime,signalTime,backlogMarker),"a previous test cannot attest another task");
 foreach (var invalid in new[]{evidenceLine+" (example)", evidenceLine.Replace(" PASS"," echo PASS"),"PASS engineering publication allowlist contract"})
     Check(!HasBuildSignal(invalid,signalTime,signalTime),"ignore embedded and untimed log lines");
 Check(!HasBuildSignal(evidenceLine,signalTime.AddSeconds(1),signalTime.AddSeconds(2)),"reject signal from another step");

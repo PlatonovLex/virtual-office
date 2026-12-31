@@ -54,7 +54,7 @@ public sealed partial class RuntimeOrchestrator
             var pr = code.Review!;
             var evidence = acceptance ? qa.Evidence : code.TaskId==OfficeStore.UsagePilot
                 ? await QaChecksAsync(code, services.GetRequiredService<IConfiguration>()["VirtualOffice:QaNode"], stop)
-                : await CiEvidenceAsync(github,qa,stop,supplement);
+                : await CiEvidenceAsync(github,code,qa,stop,supplement);
             if (supplement && (evidence is null || evidence == qa.Evidence))
                 throw new OfficeApiException(409,"Нет новых подтверждённых результатов для этого SHA.");
             if (!acceptance && code.TaskId!=OfficeStore.UsagePilot && evidence is null)
@@ -89,7 +89,7 @@ public sealed partial class RuntimeOrchestrator
                 if (!after.Success || after.Content!=diff) return false;
                 if (code.TaskId==OfficeStore.UsagePilot) return true;
                 if (evidence.Contains(" · job ",StringComparison.Ordinal))
-                    return await CiEvidenceAsync(github,qa,token,true)==evidence;
+                    return await CiEvidenceAsync(github,code,qa,token,true)==evidence;
                 return await github.PassedOfficeChecksAsync(qa.CommitSha,token);
             });
         }
@@ -104,15 +104,25 @@ public sealed partial class RuntimeOrchestrator
         finally { _dispatch.Release(); await NotifyAsync(); }
     }
 
-    private static async Task<string?> CiEvidenceAsync(GitHubPullRequestGateway github, CodeQaView qa, CancellationToken stop, bool requireLog)
+    private static async Task<string?> CiEvidenceAsync(GitHubPullRequestGateway github, EngineeringCodeView code, CodeQaView qa, CancellationToken stop, bool requireLog)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stop);
         timeout.CancelAfter(TimeSpan.FromSeconds(45));
         try
         {
             if (!await github.PassedOfficeChecksAsync(qa.CommitSha,timeout.Token)) return null;
-            var build=await github.ReadBuildEvidenceAsync(qa,timeout.Token);
-            if (requireLog || build is not null) return build;
+            if(code.Changes is [var change])
+            {
+                var name=Path.GetFileNameWithoutExtension(change.Path);
+                if(BacklogPrompt.ValidName(name) && change.Path==BacklogPrompt.Directory+name+".cs")
+                    return await github.ReadBuildEvidenceAsync(qa,timeout.Token,"PASS backlog contract "+name);
+                if(change.Path==BacklogPrompt.Directory+"AllowlistContractTests.cs")
+                {
+                    var build=await github.ReadBuildEvidenceAsync(qa,timeout.Token);
+                    if(build is not null) return build;
+                }
+            }
+            if(requireLog) return null;
             return $"PASS GitHub Actions · office-verify · {qa.CommitSha}. Подтверждён только итог CI. По diff проверь, покрыты ли требования тестами. Если данных мало, выбери inconclusive.";
         }
         catch (Exception) when (!stop.IsCancellationRequested) { return null; }

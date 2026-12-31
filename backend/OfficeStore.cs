@@ -227,6 +227,7 @@ public sealed partial class OfficeStore : IDisposable
             if (IsOwnerChatTask(connection, tx, id)) throw Conflict("Личный разговор не является карточкой доски.");
             if (IsTeamWorkTask(connection, tx, id)) throw Conflict("Статус совместной проработки управляется её фактическими этапами.");
             var task = FindTask(connection, tx, id);
+            if (BacklogManaged(connection,tx,id)) throw Conflict("Задачей управляет цикл бэклога.");
             if (IsAcceptanceCard(connection,tx,id)) throw Conflict("Статус этапа приёмки управляется офисом.");
             if (IsQaCard(connection, tx, id) && task.Status != target) throw Conflict("Статус QA зависит от заключения Луиса.");
             if (task.ProjectId is not null && task.Status != target &&
@@ -347,7 +348,7 @@ public sealed partial class OfficeStore : IDisposable
                 """);
             Execute(connection, tx, schema);
         }
-        Execute(connection, tx, "INSERT OR IGNORE INTO settings(key,value) VALUES('schema_version','31')");
+        Execute(connection, tx, "INSERT OR IGNORE INTO settings(key,value) VALUES('schema_version','32')");
         var version = Scalar(connection, tx, "SELECT value FROM settings WHERE key='schema_version'") as string;
         if (version is "1" or "2" or "3" or "4" or "5")
         {
@@ -375,9 +376,9 @@ public sealed partial class OfficeStore : IDisposable
             // Renamed tables carried original index names until removed; restore indexes now.
             Execute(connection, tx, schema);
         }
-        else if (version is not ("6" or "7" or "8" or "9" or "10" or "11" or "12" or "13" or "14" or "15" or "16" or "17" or "18" or "19" or "20" or "21" or "22" or "23" or "24" or "25" or "26" or "27" or "28" or "29" or "30" or "31"))
+        else if (version is not ("6" or "7" or "8" or "9" or "10" or "11" or "12" or "13" or "14" or "15" or "16" or "17" or "18" or "19" or "20" or "21" or "22" or "23" or "24" or "25" or "26" or "27" or "28" or "29" or "30" or "31" or "32"))
             throw new InvalidOperationException("Unsupported office schema version.");
-        Execute(connection, tx, "UPDATE settings SET value='31' WHERE key='schema_version'");
+        Execute(connection, tx, "UPDATE settings SET value='32' WHERE key='schema_version'");
 
         Execute(connection, tx, "INSERT OR IGNORE INTO settings(key,value) VALUES('demo_step','0')");
         SeedAgent(connection, tx, "kitty", "Китти", "Product Owner",
@@ -541,6 +542,7 @@ public sealed partial class OfficeStore : IDisposable
                 AND NOT EXISTS(SELECT 1 FROM product_revision_steps s WHERE s.task_id=t.id)
                 AND NOT EXISTS(SELECT 1 FROM engineering_document_reviews d WHERE d.review_task_id=t.id)
                 AND NOT EXISTS(SELECT 1 FROM engineering_pr_reviews d WHERE d.review_task_id=t.id)
+                AND NOT EXISTS(SELECT 1 FROM backlog_decisions d WHERE d.card_id=t.id)
                 AND NOT EXISTS(SELECT 1 FROM engineering_code_acceptance d WHERE d.card_id=t.id)
                 AND NOT EXISTS(SELECT 1 FROM engineering_code_reviews d WHERE d.review_task_id=t.id)
                   AND NOT EXISTS(SELECT 1 FROM engineering_code_rounds d WHERE d.author_task_id=t.id)

@@ -625,7 +625,7 @@ public sealed partial class RuntimeOrchestrator : BackgroundService
     internal static int ExecutionDeadlineSeconds(ClaimedRun claim, IAgentExecutionAdapter? adapter)
     {
         if (!RuntimeBindings.IsLive(claim.Run.RuntimeId)) return 5;
-        if (claim.Request.Acceptance is not null)
+        if (claim.Request.Backlog is not null || claim.Request.Acceptance is not null)
             return CodeProposalProtocol.ModelSeconds + EngineeringPrReviewTiming.OuterGraceSeconds;
         if (claim.Request.CodeQa is not null && adapter is CodexCliRuntimeAdapter luis && luis.Id == RuntimeBindings.LuisCodex)
             return luis.ExecutionTimeoutSeconds(claim.Request) + EngineeringPrReviewTiming.OuterGraceSeconds;
