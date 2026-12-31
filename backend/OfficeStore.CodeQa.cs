@@ -19,7 +19,7 @@ public sealed record CodeQaRequest(string CardId, string CommitSha, string PrUrl
         Не утверждай, что лично запускал инструменты. При недостатке данных выбери inconclusive.
         Верни только один JSON без Markdown, до 3500 символов. Все ключи обязательны, других ключей нет.
         {"commitSha":"полный SHA из данных","decision":"passed","checks":["проверка и результат"],"defects":[]}
-        decision: passed либо defect (только при непустом defects), либо inconclusive. Массивы до 10 строк по 400 символов.
+        decision: passed либо defect (только при непустом defects), либо inconclusive. Массивы до 10 строк по 400 символов. Пиши кратко, желательно до 150 символов на строку.
         """ + "\n" + JsonSerializer.Serialize(this, new JsonSerializerOptions(JsonSerializerDefaults.Web)
         { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
 }

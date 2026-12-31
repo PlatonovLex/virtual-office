@@ -81,7 +81,7 @@ var recovery = Seed("foxy"); var publishing = Seed("victor");
 var a = Seed("victor"); var b = Seed("foxy"); var rejected = Seed("victor"); var interrupted = Seed("victor"); var partial = Seed("foxy");
 using (var store = OpenStore())
 {
-    using (var migration = OpenDb()) Check((string?)Scalar(migration,"SELECT value FROM settings WHERE key='schema_version'") == "32", "additive V23 to V32 migration");
+    using (var migration = OpenDb()) Check((string?)Scalar(migration,"SELECT value FROM settings WHERE key='schema_version'") == "33", "additive V23 to V33 migration");
     Check(View(store,a) is null, "new task initially has no code run");
     var first = Start(store,a);
     Check(first.Run is { AgentId: "victor", RuntimeId:"codex-cli-victor-v1" } && first.View is { Status:"proposing", AuthorId:"victor", ReviewerId:"foxy" }, "immutable Victor/Foxy author/reviewer and claimed native run");
@@ -324,7 +324,29 @@ using (var store = OpenStore())
     var auto=(EngineeringCodeView)Call(store,"FinishCodePublication",project,committedAuto,
         new EngineeringPullRequestResult(true,45,"https://github.com/PlatonovLex/virtual-office/pull/45",null),true,true)!;
     Check(auto.CorrectionEnabled && auto.Review?.Status=="queued","publish with review cycle carries exact grant");
+    var reviewCycle=new BacklogCycle(Guid.NewGuid().ToString("N"),"delivery","Review","now",TaskId:auto.TaskId,PrNumber:45);
+    using(var proof=OpenDb()) Exec(proof,"INSERT INTO backlog_cycles(id,active,revision,task_id,snapshot) VALUES($id,1,0,$task,$json)",
+        ("$id",reviewCycle.Id),("$task",auto.TaskId),("$json",JsonSerializer.Serialize(reviewCycle)));
+    var invalidReview=Take(auto);
+    Check(!(bool)Call(store,"RetryBacklogReview",reviewCycle,project)!,"no retry of live review");
+    var oversized=JsonSerializer.Serialize(new {decision="approve",summary=new string('x',1236),findings=Array.Empty<string>()});
+    Check(Complete(store,invalidReview,oversized).Status=="failed","oversized verdict is not accepted or truncated");
+    var failure=View(store,automatic)!.Review!;
+    Check(failure is {Status:"blocked",Decision:null,ReviewId:null},"no posting of invalid response");
+    using(var proof=OpenDb()) SqlReject(proof,"UPDATE engineering_code_reviews SET status='queued',run_id=NULL,work_item_id=NULL,review_task_id=NULL,error=NULL WHERE pr_number=45","blocked review needs dedicated retry grant");
+    var halted=(BacklogCycle)Call(store,"RecordBacklog",reviewCycle with {Phase="blocked",Note=failure.Error!})!;
+    Check(!(bool)Call(store,"RetryBacklogReview",halted with {PrNumber=46},project)! &&
+        (bool)Call(store,"RetryBacklogReview",halted,project)! && !(bool)Call(store,"RetryBacklogReview",halted,project)!,
+        "only one retry for the exact untouched backlog stop");
+    var resumed=(BacklogCycle)Call(store,"LatestBacklog")!;
+    auto=View(store,automatic)!;
+    Check(auto.Review is {Status:"queued",RunId:null,RetryCount:1} attempt && attempt.PreviousRunId==invalidReview.Id &&
+        attempt.CommitSha==failure.CommitSha && attempt.ReviewerId==failure.ReviewerId && !store.Snapshot().Tasks.Any(t=>t.Id==invalidReview.TaskId),
+        "retain original failed attempt and retry exact SHA with same peer");
+    using(var proof=OpenDb()) SqlReject(proof,"DELETE FROM backlog_review_retries","retain failed attempt history");
     Complete(store,Take(auto),"""{"decision":"changes_requested","summary":"Fix.","findings":["backend/Example.cs:1 lost required behavior."]}""");
+    Check(!(bool)Call(store,"RetryBacklogReview",resumed,project)!,"no retry after decision");
+    Call(store,"RecordBacklog",resumed with {Phase="blocked",Note="End of retry fixture"});
     Confirm(Post(View(store,automatic)!),111);
     var fix=View(store,automatic)!;
     Check(fix.Rounds is [{Status:"queued"}],"confirmed requested changes enqueue author without another click");

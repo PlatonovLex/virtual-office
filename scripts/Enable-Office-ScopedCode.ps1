@@ -1,4 +1,4 @@
-# Normal-user opt-in for the bounded V8.27 code pilot. No live model invocation.
+# Normal-user opt-in for the bounded V8.28 code pilot. No live model invocation.
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $base = 'http://127.0.0.1:5187'
@@ -61,5 +61,5 @@ try { $stream.Write($bytes,0,$bytes.Length); $stream.Flush($true) } finally { $s
 & (Join-Path $PSScriptRoot 'Restart-Office.ps1') -UsePrepared
 $health = Invoke-RestMethod "$base/api/health" -TimeoutSec 5
 $cap = Invoke-RestMethod "$base/api/engineering/capabilities" -TimeoutSec 5
-if ($health.build -ne 'V8.27' -or $cap.codeEngineering.available -ne $true) { throw 'Managed V8.27 did not confirm scoped code capability. Do not dispatch a task.' }
+if ($health.build -ne 'V8.28' -or $cap.codeEngineering.available -ne $true) { throw 'Managed V8.28 did not confirm scoped code capability. Do not dispatch a task.' }
 Write-Host 'READY: code proposal and explicit local apply enabled. Tests, code PR publication and review remain pending.'
