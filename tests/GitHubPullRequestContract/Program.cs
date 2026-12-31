@@ -28,6 +28,13 @@ string Pull(string? branchOverride = null, string? shaOverride = null, string? h
     @base = new { @ref = baseRef, repo = new { full_name = baseRepository ?? repository } }
 });
 static CliResult Ok(string json) => new(0, json, false);
+var signalTime=DateTimeOffset.Parse("2026-12-31T18:41:38Z");
+var evidenceLine="2026-12-31T18:41:38.5631091Z PASS engineering publication allowlist contract";
+Check(HasBuildSignal(evidenceLine+"\r\n",signalTime,signalTime),"only the exact timed build marker");
+foreach (var invalid in new[]{evidenceLine+" (example)", evidenceLine.Replace(" PASS"," echo PASS"),"PASS engineering publication allowlist contract"})
+    Check(!HasBuildSignal(invalid,signalTime,signalTime),"ignore embedded and untimed log lines");
+Check(!HasBuildSignal(evidenceLine,signalTime.AddSeconds(1),signalTime.AddSeconds(2)),"reject signal from another step");
+
 static void Check(bool condition, string label) { if (!condition) throw new Exception("FAIL " + label); }
 static void Pass(string label) => Console.WriteLine("PASS " + label);
 static void Block(EngineeringPullRequestResult result, string code, string label) =>

@@ -152,7 +152,7 @@ using(var store=OpenStore())
 }
 using(var conn=OpenDb())
 {
-    Check((string?)Scalar(conn,"SELECT value FROM settings WHERE key='schema_version'")=="30", "schema version 30");
+    Check((string?)Scalar(conn,"SELECT value FROM settings WHERE key='schema_version'")=="31", "schema version 31");
     Check(Convert.ToInt32(Scalar(conn,"SELECT count(*) FROM messages WHERE from_agent_id='victor' AND to_agent_id='steve' AND text LIKE '%/pull/12%'"))==1, "PR handoff exactly once");
     Check(Convert.ToInt32(Scalar(conn,"SELECT count(*) FROM events WHERE type='engineering.publication.blocked'"))==1, "one durable interruption audit");
     Check((string?)Scalar(conn,"PRAGMA integrity_check")=="ok" && Scalar(conn,"PRAGMA foreign_key_check") is null, "fixture integrity and foreign keys");

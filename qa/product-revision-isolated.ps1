@@ -1,5 +1,5 @@
 param([ValidateRange(1024,65535)][int]$Port = 15243)
-# V8.25: disposable four-role native protocol fixture; never a live provider or working database.
+# V8.26: disposable four-role native protocol fixture; never a live provider or working database.
 $ErrorActionPreference = 'Stop'
 if ($Port -eq 5187) { throw 'QA refuses production port.' }
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
@@ -68,7 +68,7 @@ function Start-Office([string]$phase) {
         if ($script:server.HasExited) { throw "QA API exited: see $run" }
         try {
             $health = Invoke-RestMethod "$base/api/health" -TimeoutSec 1 -ErrorAction Stop
-            if ($health.status -eq 'ok' -and $health.pid -eq $script:server.Id -and $health.build -eq 'V8.25') { return }
+            if ($health.status -eq 'ok' -and $health.pid -eq $script:server.Id -and $health.build -eq 'V8.26') { return }
         } catch {}
         Start-Sleep -Milliseconds 100
     } while ((Get-Date) -lt $deadline)
@@ -155,7 +155,7 @@ try {
     Start-Office 'restart'
     Run-Phase 'restart'
     Stop-Office
-    Write-Output "PASS V8.25 isolated product revision and PM recovery; no actual model or production database. Evidence: $run"
+    Write-Output "PASS V8.26 isolated product revision and PM recovery; no actual model or production database. Evidence: $run"
 } finally {
     Stop-Office
     Stop-OwnedFixtures

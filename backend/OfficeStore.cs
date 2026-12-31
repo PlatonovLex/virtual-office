@@ -347,7 +347,7 @@ public sealed partial class OfficeStore : IDisposable
                 """);
             Execute(connection, tx, schema);
         }
-        Execute(connection, tx, "INSERT OR IGNORE INTO settings(key,value) VALUES('schema_version','30')");
+        Execute(connection, tx, "INSERT OR IGNORE INTO settings(key,value) VALUES('schema_version','31')");
         var version = Scalar(connection, tx, "SELECT value FROM settings WHERE key='schema_version'") as string;
         if (version is "1" or "2" or "3" or "4" or "5")
         {
@@ -375,9 +375,9 @@ public sealed partial class OfficeStore : IDisposable
             // Renamed tables carried original index names until removed; restore indexes now.
             Execute(connection, tx, schema);
         }
-        else if (version is not ("6" or "7" or "8" or "9" or "10" or "11" or "12" or "13" or "14" or "15" or "16" or "17" or "18" or "19" or "20" or "21" or "22" or "23" or "24" or "25" or "26" or "27" or "28" or "29" or "30"))
+        else if (version is not ("6" or "7" or "8" or "9" or "10" or "11" or "12" or "13" or "14" or "15" or "16" or "17" or "18" or "19" or "20" or "21" or "22" or "23" or "24" or "25" or "26" or "27" or "28" or "29" or "30" or "31"))
             throw new InvalidOperationException("Unsupported office schema version.");
-        Execute(connection, tx, "UPDATE settings SET value='30' WHERE key='schema_version'");
+        Execute(connection, tx, "UPDATE settings SET value='31' WHERE key='schema_version'");
 
         Execute(connection, tx, "INSERT OR IGNORE INTO settings(key,value) VALUES('demo_step','0')");
         SeedAgent(connection, tx, "kitty", "Китти", "Product Owner",
@@ -478,7 +478,9 @@ public sealed partial class OfficeStore : IDisposable
         if (task.ProjectId is not null && target == "done" &&
             Scalar(connection,tx,"""
                 SELECT 1 FROM engineering_code_qa q JOIN engineering_code_merges m ON m.qa_card_id=q.card_id
-                WHERE q.task_id=$id AND q.changed_head IS NULL AND m.status='merged'
+                WHERE q.changed_head IS NULL AND m.status='merged' AND (q.task_id=$id OR EXISTS(
+                    SELECT 1 FROM engineering_code_handoffs h WHERE h.original_id=$id AND h.successor_id=q.task_id
+                    AND h.commit_sha=q.commit_sha))
                 """,("$id",id)) is null)
             throw Conflict("Инженерную задачу нельзя завершить без инженерных проверок.");
         if (!CanTransition(task.Status, target)) throw Bad($"Недопустимый переход {task.Status} → {target}.");

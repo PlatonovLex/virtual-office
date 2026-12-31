@@ -129,7 +129,7 @@ if (phase==='downgrade-v9') {
   assert.equal(pidArg,'offline');
   const sql=openDb();
   try {
-    assert.equal(sql.prepare("SELECT value FROM settings WHERE key='schema_version'").get().value,'30');
+    assert.equal(sql.prepare("SELECT value FROM settings WHERE key='schema_version'").get().value,'31');
     for (const table of ['engineering_document_publications','engineering_document_reviews','engineering_document_runs','agent_run_product_outputs','agent_run_failure_kinds','product_revision_tasks','product_revision_steps','product_revision_rounds','product_workflow_tasks','product_workflow_steps','product_workflows']) {
       assert.equal(sql.prepare(`SELECT COUNT(*) n FROM ${table}`).get().n,0);
       sql.exec(`DROP TABLE ${table}`);
@@ -194,7 +194,7 @@ if (phase==='overflow-seed') {
 
 const health=await get('/api/health');
 assert.equal(health.pid,Number(pidArg),'Refuse testing unidentified API');assert.equal(health.status,'ok');
-assert.equal(health.build,'V8.25');
+assert.equal(health.build,'V8.26');
 assert.equal((await get('/api/runtime')).providers.find(p=>p.id==='codex-cli-victor-v1')?.available,false,'Victor is unavailable in the token fixture');
 if(phase==='setup') {
   const initial=counts();
@@ -222,7 +222,7 @@ if(phase==='setup') {
 } else if(phase==='live-fixture') {
   const w=load(),sql=openDb(true);
   try {
-    assert.equal(sql.prepare("SELECT value FROM settings WHERE key='schema_version'").get().value,'30');
+    assert.equal(sql.prepare("SELECT value FROM settings WHERE key='schema_version'").get().value,'31');
     assert.deepEqual({...sql.prepare('SELECT * FROM agent_runs WHERE id=?').get(w.historical)},w.baseline);
     assert.equal(tokenRow(sql,w.historical),null,'Do not invent usage for pre-V10 real runs');
     await checkReport('day',realRows(sql),{defaultPeriod:true});
