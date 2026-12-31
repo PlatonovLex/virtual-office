@@ -9,7 +9,10 @@ namespace VirtualOffice.Api;
 /// <summary>Durable evidence for scoped, local source changes. An applied change is not a reviewed or tested one.</summary>
 public sealed record EngineeringCodeView(string TaskId, string ClientId, string WorkspaceId, string RunId,
     string Status, EngineeringCodeBaseline[] Baselines, EngineeringCodeChange[]? Changes, string? ProposalSha256,
-    string? Error, string CreatedAt, string UpdatedAt, string? AppliedAt, string AuthorId, string ReviewerId);
+    string? Error, string CreatedAt, string UpdatedAt, string? AppliedAt, string AuthorId, string ReviewerId,
+    bool CanRecover = false, bool Recovered = false, EngineeringCodePublication? Publication = null,
+    EngineeringPrReviewView? Review = null, EngineeringCodeRound[]? Rounds = null, bool CorrectionEnabled = false,
+    CodeQaView[]? Qa = null);
 
 internal sealed record EngineeringCodeStart(EngineeringCodeView View, ClaimedRun? Claim);
 internal sealed record EngineeringCodeApply(EngineeringCodeView View, bool Reserved,
@@ -27,8 +30,8 @@ public sealed partial class OfficeStore
         var pair = EngineeringPair(connection, tx, taskId);
         using var cmd = Command(connection, tx, """
             SELECT task_id,client_id,workspace_id,run_id,status,baselines_json,changes_json,proposal_sha256,error,
-                   created_at,updated_at,applied_at,project_fingerprint,branch,base_commit,work_item_id
-            FROM engineering_code_runs WHERE task_id=$task
+                   created_at,updated_at,applied_at,project_fingerprint,branch,base_commit,work_item_id,recovered
+            FROM engineering_code_current WHERE task_id=$task
             """, ("$task", taskId));
         using var r = cmd.ExecuteReader();
         if (!r.Read()) return null;
@@ -38,15 +41,24 @@ public sealed partial class OfficeStore
         if (!pair.IsPeer || files is null || !EngineeringCodeGateway.ValidBaselines(files) ||
             (changes is null ? hash is not null : !EngineeringCodeGateway.ValidChanges(files, changes) || CodeHash(files, changes) != hash))
             throw new InvalidOperationException("Corrupt scoped code evidence.");
-        return new(new(r.GetString(0), r.GetString(1), r.GetString(2), r.GetString(3), r.GetString(4), files, changes,
+        var result = new EngineeringCodeRow(new(r.GetString(0), r.GetString(1), r.GetString(2), r.GetString(3), r.GetString(4), files, changes,
             hash, NullableString(r, 8), r.GetString(9), r.GetString(10), NullableString(r, 11), pair.AuthorId,
-            pair.ReviewerId), r.GetString(12), r.GetString(13), r.GetString(14), r.GetString(15));
+            pair.ReviewerId, Recovered: r.GetBoolean(16)), r.GetString(12), r.GetString(13), r.GetString(14), r.GetString(15));
+        r.Close();
+        return ProjectCodeRounds(connection, tx, result with { View = result.View with {
+            CanRecover = EligibleForRecovery(connection, tx, result),
+            Publication = ReadCodePublication(connection, tx, result.View),
+            Review = FindCodeReview(connection, tx, taskId)?.Pr,
+            Qa = ReadCodeQa(connection, tx, taskId) is { Length: > 0 } qa ? qa : null,
+            CorrectionEnabled = Scalar(connection, tx, "SELECT 1 FROM engineering_code_reviews WHERE task_id=$id AND auto_correct=1",
+                ("$id",taskId)) is not null
+        } });
     }
 
     private static EngineeringCodeRow RequireEngineeringCode(SqliteConnection connection, SqliteTransaction tx, string taskId) =>
         FindEngineeringCode(connection, tx, taskId) ?? throw Conflict("Предложение изменений исходников ещё не создано.");
 
-    private static string CodeHash(EngineeringCodeBaseline[] files, EngineeringCodeChange[] changes) => Convert.ToHexString(
+    internal static string CodeHash(EngineeringCodeBaseline[] files, EngineeringCodeChange[] changes) => Convert.ToHexString(
         SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { files, changes }, CodeJson)))).ToLowerInvariant();
 
     internal EngineeringCodeView? GetEngineeringCode(string taskId)
@@ -225,14 +237,9 @@ public sealed partial class OfficeStore
             if (row.View.Status is "applying" or "applied") return new EngineeringCodeApply(row.View, false, null, null);
             if (row.View.Status != "proposal_ready" || row.View.Changes is null) throw Conflict("Предложение недоступно; автоматического повтора нет.");
             var pair = EngineeringPair(connection, tx, taskId);
-            var run = FindRun(connection, tx, runId);
-            var work = FindWorkItem(connection, tx, row.WorkItemId);
-            if (run.Status != "succeeded" || run.AgentId != pair.AuthorId || run.RuntimeId != pair.AuthorRuntimeId ||
-                run.TaskId != taskId || run.WorkItemId != work.Id || run.Fence != work.Fence || run.Fence != 1 || run.Attempt != 1 ||
-                work.TaskId != taskId || work.AssigneeId != run.AgentId || work.Status != "completed" ||
-                CodeHash(row.View.Baselines, row.View.Changes) != expectedProposalSha256)
-                throw Conflict("Доказательство исходного запуска не прошло проверку.");
-            using var reserve = Command(connection, tx, "UPDATE engineering_code_runs SET status='applying',updated_at=$now WHERE task_id=$task AND status='proposal_ready'",
+            CheckCodeProvenance(connection, tx, row);
+            var table = row.View.Recovered ? "engineering_code_recoveries" : "engineering_code_runs";
+            using var reserve = Command(connection, tx, $"UPDATE {table} SET status='applying',updated_at=$now WHERE task_id=$task AND status='proposal_ready'",
                 ("$now", Now()), ("$task", taskId));
             if (reserve.ExecuteNonQuery() != 1) throw Conflict("Резерв записи исходников потерян.");
             Event(connection, tx, "engineering.code.apply_reserved", null, pair.AuthorId, taskId,
@@ -271,8 +278,9 @@ public sealed partial class OfficeStore
                     "Проверка рабочей копии и Git не пройдена. Автоматический повтор запрещён.",
                 _ => "Запись исходников не подтверждена; возможны частичные изменения. Требуется проверка рабочей копии, автоматический повтор запрещён."
             };
-            Execute(connection, tx, """
-                UPDATE engineering_code_runs SET status=$status,error=$error,applied_at=$applied,updated_at=$now
+            var table = row.View.Recovered ? "engineering_code_recoveries" : "engineering_code_runs";
+            Execute(connection, tx, $"""
+                UPDATE {table} SET status=$status,error=$error,applied_at=$applied,updated_at=$now
                 WHERE task_id=$task AND status='applying'
                 """, ("$status", verified ? "applied" : "blocked"), ("$error", error), ("$applied", verified ? now : null),
                 ("$now", now), ("$task", taskId));
@@ -284,6 +292,7 @@ public sealed partial class OfficeStore
 
     private static void BlockEngineeringCodeForWork(SqliteConnection connection, SqliteTransaction tx, string workItemId, string error)
     {
+        BlockCodeRoundForWork(connection, tx, workItemId, error);
         var taskId = Scalar(connection, tx, "SELECT task_id FROM engineering_code_runs WHERE work_item_id=$work AND status='proposing'", ("$work", workItemId)) as string;
         if (taskId is null) return;
         error = Bound(error, 500);
@@ -294,6 +303,7 @@ public sealed partial class OfficeStore
 
     private static void RecoverEngineeringCode(SqliteConnection connection, SqliteTransaction tx)
     {
+        InterruptCodeDelivery(connection, tx);
         var tasks = new List<string>();
         using (var cmd = Command(connection, tx, "SELECT task_id FROM engineering_code_runs WHERE status IN ('proposing','applying')"))
         using (var reader = cmd.ExecuteReader()) while (reader.Read()) tasks.Add(reader.GetString(0));

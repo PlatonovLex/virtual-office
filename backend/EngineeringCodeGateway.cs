@@ -12,7 +12,8 @@ public sealed record EngineeringCodeApplyResult(bool Success, string? Error);
 /// <summary>
 /// Bounded, owner-approved source proposal/application. Paths are validated before any
 /// filesystem access; the registered project and pinned task copy remain the authority.
-/// No delete, directory creation, build/test execution, index/commit/push or provider tools.
+/// Apply does not stage changes. Publication and revisions use a separate opt-in and
+/// pinned task commits. No deletion, directory creation, build/test execution or provider tools.
 /// Multiple atomic file replacements are not an atomic transaction: uncertain or partial
 /// application must be quarantined by the caller, never automatically retried.
 /// </summary>
@@ -36,6 +37,35 @@ public sealed class EngineeringCodeGateway(IConfiguration configuration, GitRepo
         EngineeringCodeBaseline[] baselines, EngineeringCodeChange[] changes, CancellationToken ct)
         => Enabled ? git.ApplyCodeWorkspaceAsync(project, task, dataDirectory, baselines, changes, ct)
             : Task.FromResult(new EngineeringCodeApplyResult(false, "code_engineering_disabled"));
+
+    public bool PublicationEnabled => Enabled && publicationOptIn;
+    private readonly bool publicationOptIn =
+        bool.TryParse(configuration["VirtualOffice:Engineering:AllowScopedCodePublication"], out var publish) && publish;
+
+    internal Task<EngineeringCodeCheck> RecheckAsync(EngineeringProject project, EngineeringTaskView task,
+        EngineeringCodeBaseline[] files, CancellationToken ct) =>
+        Enabled ? git.CheckCodeWorkspaceAsync(project, task, dataDirectory, files.Select(x => x.Path).ToArray(), ct, files)
+                : Task.FromResult(new EngineeringCodeCheck(false, null, "code_engineering_disabled"));
+
+    internal Task<EngineeringPublicationGitResult> CommitAsync(EngineeringProject project, EngineeringTaskView task,
+        EngineeringCodeView code, CancellationToken ct) => PublicationEnabled && code.Changes is not null
+        ? git.CommitCodeForPublicationAsync(project, task, dataDirectory, code.Baselines, code.Changes, ct)
+        : Task.FromResult(new EngineeringPublicationGitResult(false, null, "code_publication_disabled"));
+
+    internal Task<EngineeringPublicationGitResult> PushAsync(EngineeringProject project, EngineeringTaskView task,
+        EngineeringCodeView code, string commit, CancellationToken ct) => PublicationEnabled && code.Changes is not null
+        ? git.PushCodePublicationAsync(project, task, dataDirectory, code.Baselines, code.Changes, commit, ct)
+        : Task.FromResult(new EngineeringPublicationGitResult(false, null, "code_publication_disabled"));
+
+    internal Task<EngineeringPublicationGitResult> ReviseAsync(EngineeringProject project, EngineeringTaskView task,
+        EngineeringCodeView current, EngineeringCodeView next, string[] previousCommits, CancellationToken ct) =>
+        PublicationEnabled ? git.ReviseCodeAsync(project, task, dataDirectory, current, next, previousCommits, ct)
+            : Task.FromResult(new EngineeringPublicationGitResult(false, null, "code_publication_disabled"));
+
+    internal Task<EngineeringPublicationGitResult> PushRevisionAsync(EngineeringProject project, EngineeringTaskView task,
+        EngineeringCodeView next, string[] previousCommits, string commit, CancellationToken ct) =>
+        PublicationEnabled ? git.PushCodeRevisionAsync(project, task, dataDirectory, next, previousCommits, commit, ct)
+            : Task.FromResult(new EngineeringPublicationGitResult(false, null, "code_publication_disabled"));
 
     // Reject ambiguous paths on *all* platforms (including Windows reserved names,
     // pathspec magic, trailing dot, ADS, short names, and case-colliding segments).
@@ -169,14 +199,14 @@ public sealed partial class GitRepositoryGateway
     private sealed record CodeWorkspaceResult(string? Destination, EngineeringCodeBaseline[]? Files, string? Error);
 
     internal async Task<EngineeringCodeCheck> CheckCodeWorkspaceAsync(EngineeringProject project, EngineeringTaskView task,
-        string dataDirectory, string[] paths, CancellationToken ct)
+        string dataDirectory, string[] paths, CancellationToken ct, EngineeringCodeBaseline[]? pinned = null)
     {
         if (!EngineeringCodeGateway.ValidPaths(paths)) return new(false, null, "code_scope_invalid");
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(DocumentTimeout);
         try
         {
-            var result = await VerifyCodeWorkspaceAsync(project, task, dataDirectory, paths, null, null, timeout.Token);
+            var result = await VerifyCodeWorkspaceAsync(project, task, dataDirectory, paths, pinned, null, timeout.Token);
             return result.Error is null ? new(true, result.Files, null) : new(false, null, result.Error);
         }
         catch (OperationCanceledException) { return new(false, null, ct.IsCancellationRequested ? "cancelled" : "timeout"); }
@@ -232,12 +262,14 @@ public sealed partial class GitRepositoryGateway
         catch (Exception error) when (DocumentIoFailure(error)) { return new(false, touched ? "code_apply_uncertain" : "code_workspace_unavailable"); }
     }
 
-    // Before application, both source and task copy must be clean and on the recorded base.
+    // New scopes need a clean source checkout. For an existing pinned snapshot the service
+    // never reads replacement bytes from source. Require clean scoped paths and the entire
+    // original tree/index, but allow unrelated unstaged edits in the owner's checkout.
     // After application the exact expected dirty paths are the only permissible delta; the
     // Git refs, whole tree, index and every changed target remain pinned. No cleanup/retry.
     private async Task<CodeWorkspaceResult> VerifyCodeWorkspaceAsync(EngineeringProject project, EngineeringTaskView task,
         string dataDirectory, string[] paths, EngineeringCodeBaseline[]? baselines, EngineeringCodeChange[]? applied,
-        CancellationToken token)
+        CancellationToken token, string? publicationCommit = null, string[]? previousCommits = null)
     {
         CodeWorkspaceResult Block(string error) => new(null, null, error);
         token.ThrowIfCancellationRequested();
@@ -275,29 +307,46 @@ public sealed partial class GitRepositoryGateway
         }
         var sourceState = await PreflightAsync(project, token);
         var taskState = await PreflightAsync(project with { RepositoryPath = destination, BaseBranch = task.Branch }, token);
-        if (sourceState.State != "ready" || sourceState.IsClean != true || sourceState.RepositoryRootMatches != true || sourceState.RemoteMatches != true ||
+        if (publicationCommit is not null && (baselines is null || applied is null || !IsPublicationCommit(publicationCommit, task.BaseCommit)))
+            return Block("code_publication_identity");
+        if (sourceState.State != "ready" || sourceState.IsClean is null || sourceState.RepositoryRootMatches != true || sourceState.RemoteMatches != true ||
             sourceState.Branch != project.BaseBranch || sourceState.Head != task.BaseCommit) return Block("code_source_not_clean_or_pinned");
-        if (taskState.State != "ready" || taskState.IsClean != (applied is null) || taskState.RepositoryRootMatches != true ||
-            taskState.RemoteMatches != true || taskState.Branch != task.Branch || taskState.Head != task.BaseCommit)
+        if (sourceState.IsClean != true)
+        {
+            if (baselines is null || !EngineeringCodeGateway.ValidBaselines(baselines) ||
+                !baselines.Select(b => b.Path).SequenceEqual(paths, StringComparer.Ordinal))
+                return Block("code_source_not_clean_or_pinned");
+            var scoped = await RunAsync(executable, source, ResultLimit, token,
+                ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--", .. paths]);
+            if (!Succeeded(scoped) || scoped.Output.Length != 0) return Block("code_source_not_clean_or_pinned");
+        }
+        var taskCommit = publicationCommit ?? task.BaseCommit;
+        if (taskState.State != "ready" || taskState.IsClean != (applied is null || publicationCommit is not null) || taskState.RepositoryRootMatches != true ||
+            taskState.RemoteMatches != true || taskState.Branch != task.Branch || taskState.Head != taskCommit)
             return Block("code_workspace_not_clean_or_pinned");
         var baseRef = "refs/heads/" + project.BaseBranch;
         var sourceBase = await RunAsync(executable, source, ResultLimit, token, "rev-parse", "--verify", "--quiet", "--end-of-options", baseRef + "^{commit}");
         var cloneBase = await RunAsync(executable, destination, ResultLimit, token, "rev-parse", "--verify", "--quiet", "--end-of-options", baseRef + "^{commit}");
         if (!MatchesCommit(sourceBase, task.BaseCommit) || !MatchesCommit(cloneBase, task.BaseCommit) ||
             !await HasDirectPublicationHeadAsync(executable, source, project.BaseBranch, task.BaseCommit, token) ||
-            !await HasDirectPublicationHeadAsync(executable, destination, task.Branch!, task.BaseCommit, token)) return Block("code_workspace_ref_changed");
+            !await HasDirectPublicationHeadAsync(executable, destination, task.Branch!, taskCommit, token)) return Block("code_workspace_ref_changed");
         var tree = await RunAsync(executable, source, TreeOutputLimit, token, "ls-tree", "-r", "-z", "--full-tree", task.BaseCommit);
         var copyTree = await RunAsync(executable, destination, TreeOutputLimit, token, "ls-tree", "-r", "-z", "--full-tree", task.BaseCommit);
         if (!Succeeded(tree) || !Succeeded(copyTree) || tree.Output != copyTree.Output || !SafeCheckoutTree(tree.Output)) return Block("code_unsafe_tree");
         var entries = tree.Output.Split('\0', StringSplitOptions.RemoveEmptyEntries).ToDictionary(entry => entry[(entry.IndexOf('\t') + 1)..],
             entry => entry[..entry.IndexOf('\t')].Split(' '), StringComparer.Ordinal);
         var trackedPaths = entries.Keys.ToArray();
+        var workspaceTree = publicationCommit is null ? tree.Output :
+            await VerifyCodeCommitAsync(executable, destination, task, tree.Output, baselines!, applied!, publicationCommit, token, previousCommits);
+        if (workspaceTree is null) return Block("code_publication_commit_mismatch");
+        var workspacePaths = workspaceTree.Split('\0', StringSplitOptions.RemoveEmptyEntries)
+            .Select(entry => entry[(entry.IndexOf('\t') + 1)..]).ToArray();
         if (trackedPaths.Any(path => !OrdinaryFile(CodeTargetFile(source, path)) || !OrdinaryFile(CodeTargetFile(destination, path))) ||
             !await MatchesDocumentIndexAsync(executable, source, tree.Output, trackedPaths, token) ||
-            !await MatchesDocumentIndexAsync(executable, destination, tree.Output, trackedPaths, token)) return Block("code_index_or_tree_changed");
+            !await MatchesDocumentIndexAsync(executable, destination, workspaceTree, workspacePaths, token)) return Block("code_index_or_tree_changed");
         if (!OrdinaryDocumentTree(destination, token)) return Block("code_unsafe_tree");
         var status = await RunAsync(executable, destination, ResultLimit, token, "status", "--porcelain=v1", "-z", "--ignore-submodules=none", "--untracked-files=all");
-        var wantedStatus = (applied ?? []).Select(change => (change.BeforeSha256 is null ? "?? " : " M ") + change.Path).ToHashSet(StringComparer.Ordinal);
+        var wantedStatus = (publicationCommit is null ? applied ?? [] : Array.Empty<EngineeringCodeChange>()).Select(change => (change.BeforeSha256 is null ? "?? " : " M ") + change.Path).ToHashSet(StringComparer.Ordinal);
         var actualStatus = status.Output.Split('\0', StringSplitOptions.RemoveEmptyEntries);
         if (!Succeeded(status) || status.Output.Length != 0 && !status.Output.EndsWith('\0') ||
             actualStatus.Length != wantedStatus.Count || !wantedStatus.SetEquals(actualStatus)) return Block("code_workspace_dirty");

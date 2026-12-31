@@ -61,22 +61,34 @@ public sealed partial class OfficeStore
             // counts are not converted into zero. Group by immutable run binding.
             using (var cmd = Command(connection, tx, """
                 WITH attempts AS (
-                    SELECT id, agent_id, runtime_id FROM agent_runs
-                    WHERE runtime_id IN ($claude,$codex,$kitty,$sam,$victor,$foxy) AND status<>'running'
+                    -- Codex reports session totals. Find the preceding attempt even outside
+                    -- the calendar window. Missing telemetry must not bridge two attempts.
+                    SELECT cur.id,cur.agent_id,cur.runtime_id,
+                        CASE WHEN cur.runtime_id IN ($codex,$kitty,$victor,$luis) AND cur.session_ref IS NOT NULL THEN (
+                            SELECT prev.id FROM agent_runs prev
+                            WHERE prev.agent_id=cur.agent_id AND prev.runtime_id=cur.runtime_id
+                              AND prev.session_ref=cur.session_ref AND prev.rowid<cur.rowid
+                            ORDER BY prev.rowid DESC LIMIT 1
+                        ) END AS prior_id
+                    FROM agent_runs cur
+                    WHERE runtime_id IN ($claude,$codex,$kitty,$sam,$victor,$foxy,$luis) AND status<>'running'
                       AND created_at >= $from AND created_at < $to
                 ), bindings AS (
-                    SELECT id AS agent_id,runtime_id FROM agents WHERE runtime_id IN ($claude,$codex,$kitty,$sam,$victor,$foxy)
+                    SELECT id AS agent_id,runtime_id FROM agents WHERE runtime_id IN ($claude,$codex,$kitty,$sam,$victor,$foxy,$luis)
                     UNION SELECT agent_id,runtime_id FROM attempts
                 )
                 SELECT b.agent_id,a.name,b.runtime_id,r.id,u.total_tokens,
                     u.input_tokens,u.output_tokens,u.cache_read_input_tokens,
-                    u.cache_write_input_tokens,u.reasoning_output_tokens
+                    u.cache_write_input_tokens,u.reasoning_output_tokens,
+                    r.prior_id,p.total_tokens,p.input_tokens,p.output_tokens,p.cache_read_input_tokens,
+                    p.cache_write_input_tokens,p.reasoning_output_tokens
                 FROM bindings b JOIN agents a ON a.id=b.agent_id
                 LEFT JOIN attempts r ON r.agent_id=b.agent_id AND r.runtime_id=b.runtime_id
                 LEFT JOIN agent_run_usage u ON u.run_id=r.id
+                LEFT JOIN agent_run_usage p ON p.run_id=r.prior_id
                 ORDER BY a.rowid,b.runtime_id,r.id
                 """, ("$claude", RuntimeBindings.Claude), ("$codex", RuntimeBindings.Codex),
-                    ("$kitty", RuntimeBindings.KittyCodex), ("$sam", RuntimeBindings.SamClaude), ("$victor", RuntimeBindings.VictorCodex), ("$foxy", RuntimeBindings.FoxyClaude), ("$from", from), ("$to", to)))
+                    ("$kitty", RuntimeBindings.KittyCodex), ("$sam", RuntimeBindings.SamClaude), ("$victor", RuntimeBindings.VictorCodex), ("$foxy", RuntimeBindings.FoxyClaude), ("$luis", RuntimeBindings.LuisCodex), ("$from", from), ("$to", to)))
             using (var reader = cmd.ExecuteReader())
             {
                 while (reader.Read())
@@ -101,9 +113,21 @@ public sealed partial class OfficeStore
         internal void Add(SqliteDataReader reader)
         {
             _runs++;
-            if (!reader.IsDBNull(4)) _known++;
-            for (var index = 0; index < _counts.Length; index++)
-                if (!reader.IsDBNull(index + 4)) _counts[index] = (_counts[index] ?? 0) + reader.GetInt64(index + 4);
+            var resumed = !reader.IsDBNull(10);
+            // A reset or gap leaves this interval unknown. The current snapshot still
+            // establishes a baseline for the next turn. Raw usage is never rewritten.
+            if (resumed)
+                for (var i=0; i<3; i++)
+                    if (reader.IsDBNull(11+i) || reader.IsDBNull(4+i) ||
+                        reader.GetInt64(4+i)<reader.GetInt64(11+i)) return;
+            for (var i=0; i<_counts.Length; i++)
+            {
+                if (reader.IsDBNull(4+i) || resumed && reader.IsDBNull(11+i)) continue;
+                var count = reader.GetInt64(4+i) - (resumed ? reader.GetInt64(11+i) : 0);
+                if (count<0) continue;
+                if (i==0) _known++;
+                _counts[i] = (_counts[i] ?? 0) + count;
+            }
         }
         internal AgentUsageRow View() => new(agent, name, runtime, _runs, _known,
             _counts[0], _counts[1], _counts[2], _counts[3], _counts[4], _counts[5]);

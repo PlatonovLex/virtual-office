@@ -7,7 +7,7 @@ public sealed record AgentView(
 public sealed record TaskView(string Id, string Title, string Description, string Status,
     string AssigneeId, string Priority, string CreatedAt, string UpdatedAt,
     string? ProjectId = null, string? WorkspaceState = null,
-    string? TeamWorkId = null, string? TeamWorkStatus = null);
+    string? TeamWorkId = null, string? TeamWorkStatus = null, CodeQaView? CodeQa = null);
 
 public sealed record MessageView(string Id, string FromAgentId, string ToAgentId, string Text,
     string CreatedAt, string? TaskId, string Origin);

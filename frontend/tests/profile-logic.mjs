@@ -12,7 +12,7 @@ class Element {
   replaceChildren(...items){this.replacements++;this.children=[...items];this._text='';}
   closest(){return this.pane||null;}
   getContext(){return {};}
-  addEventListener(){}
+  addEventListener(name,fn){(this.events??={})[name]=fn;}
 }
 const html=new Map(),document={
   getElementById(id){if(!html.has(id))html.set(id,new Element());return html.get(id);},
@@ -24,6 +24,13 @@ assert.ok(src.includes(boot));
 const sandbox=vm.createContext({document,console,Date,Math,AbortSignal,URLSearchParams,setTimeout,clearTimeout});
 vm.runInContext(src.replace(boot,''),sandbox);
 const evaluate=source=>vm.runInContext(source,sandbox);
+const officeHtml=await readFile(new URL('../index.html',import.meta.url),'utf8');
+assert.match(officeHtml,/id="open-product-chat"[^>]*>Обсудить с Китти</);
+evaluate('var productActions=[];var originalFns=[getAgent,selectAgent,selectProfileTab];getAgent=id=>({id});selectAgent=id=>productActions.push(id);selectProfileTab=tab=>productActions.push(tab)');
+document.getElementById('owner-chat-composer').querySelector=()=>({focus:()=>evaluate('productActions.push("focus")')});
+document.getElementById('open-product-chat').events.click();
+assert.equal(evaluate('productActions.join(",")'),'kitty,chat,focus');
+evaluate('[getAgent,selectAgent,selectProfileTab]=originalFns');
 const pane=new Element(),host=new Element();host.pane=pane;pane.scrollTop=420;
 sandbox.testHost=host;
 assert.equal(evaluate("updateProfileRegion(testHost,{result:'first'},()=>[node('p','','first')])"),true);

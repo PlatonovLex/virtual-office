@@ -111,6 +111,7 @@ CodexCliContract.Run();
 await FourNativeSlotsContract.RunAsync();
 await VictorNativeSlotContract.RunAsync();
 await PeerRuntimeContract.RunAsync();
+await ClaudeCodeProposalRecoveryContract.RunAsync();
 
 sealed class MockHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> respond) : HttpMessageHandler
 {

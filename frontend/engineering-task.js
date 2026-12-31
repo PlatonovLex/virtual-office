@@ -19,8 +19,13 @@ const engineeringTaskUI = (() => {
   const prepare = document.getElementById('engineering-task-prepare');
   let projectGeneration = 0, generation = 0, selected = null, view = null, enabled = false;
   let documentCapability = null, documentView = null, documentFresh = false;
-  let codeCapability = null, codeView = null, codeFresh = false, codeApiSupported = false;
+  let codeCapability = null, codePublicationCapability = null, codeView = null, codeFresh = false, codeApiSupported = false;
+  let codeQaCapability = null, acceptanceCapability = null;
+  let codeReviewCapability = null, codeReviewPanel = null, codeReviewTimer = null;
+  let codeFiles = [], codeHistory = [];
   const codeIntents = new Map();
+  // A lost POST must not turn a subsequent read into a second model request.
+  const codeReviewRequests = new Set();
   let reviewCapability = null, reviewView = null, reviewFresh = false, reviewPanel = null;
   let reviewTimer = null, reviewReads = 0;
   let publicationCapability = null, publicationView = null, publicationFresh = false, publicationPanel = null;
@@ -254,6 +259,21 @@ const engineeringTaskUI = (() => {
     canonicalPullRequest(pub.prNumber, pub.prUrl) && reviewUrl === pub.prUrl + '#pullrequestreview-' + reviewId;
   const safeRunId = value => typeof value === 'string' && /^[a-f0-9]{32}$/.test(value);
   const reviewText = (value, limit) => typeof value === 'string' && value.trim().length > 0 && value.length <= limit;
+  function validReviewEvidence(rec) {
+    if ((rec.runId != null && !safeRunId(rec.runId)) ||
+        (!['queued','blocked'].includes(rec.status) && !safeRunId(rec.runId)) ||
+        (rec.status === 'blocked' ? !reviewText(rec.error, 500) : rec.error != null) ||
+        !Array.isArray(rec.findings) || rec.findings.length > 8 || rec.findings.some(f => !reviewText(f, 1000)) ||
+        (rec.status === 'commented' ? !canonicalPrReview(rec, rec.reviewId, rec.reviewUrl) :
+          rec.reviewId != null || rec.reviewUrl != null)) return false;
+    const noVerdict = rec.decision == null && rec.summary == null && rec.findings.length === 0;
+    const validVerdict = safeRunId(rec.runId) && reviewText(rec.summary, 1200) &&
+      (rec.decision === 'approve' ? rec.findings.length === 0 :
+        rec.decision === 'changes_requested' && rec.findings.length > 0);
+    if (rec.status === 'queued') return rec.runId == null && noVerdict;
+    return rec.status === 'running' ? noVerdict :
+      rec.status === 'blocked' ? noVerdict || validVerdict : validVerdict;
+  }
   function validPrReview(rec, id, doc, pub) {
     if (!rec || rec.taskId !== id || rec.commitSha !== pub.commitSha || rec.prNumber !== pub.prNumber ||
         rec.prUrl !== pub.prUrl || !canonicalPullRequest(rec.prNumber, rec.prUrl) || !pairMatches(doc,rec) ||
@@ -262,24 +282,14 @@ const engineeringTaskUI = (() => {
         (rec.documentSha256 != null && rec.documentSha256 !== doc.proposalSha256) ||
         !prReviewStates.includes(rec.status) ||
         typeof rec.updatedAt !== 'string' || !Number.isFinite(Date.parse(rec.updatedAt)) ||
-        (rec.runId != null && !safeRunId(rec.runId)) ||
-        (rec.status !== 'blocked' && !safeRunId(rec.runId)) ||
-        (rec.status === 'blocked' ? !reviewText(rec.error, 500) : rec.error != null) ||
-        !Array.isArray(rec.findings) || rec.findings.length > 8 || rec.findings.some(f => !reviewText(f, 1000)) ||
-        (rec.status === 'commented' ? !canonicalPrReview(pub, rec.reviewId, rec.reviewUrl) :
-          rec.reviewId != null || rec.reviewUrl != null)) return false;
-    const noVerdict = rec.decision == null && rec.summary == null && rec.findings.length === 0;
-    const validVerdict = safeRunId(rec.runId) && reviewText(rec.summary, 1200) &&
-      (rec.decision === 'approve' ? rec.findings.length === 0 :
-        rec.decision === 'changes_requested' && rec.findings.length > 0);
+        !validReviewEvidence(rec)) return false;
     if (['retryAvailable', 'previousRunId', 'retryCount'].some(k => Object.hasOwn(rec, k))) {
       if (typeof rec.retryAvailable !== 'boolean' || ![0, 1].includes(rec.retryCount) ||
           (rec.retryCount === 0 ? rec.previousRunId !== null :
             !safeRunId(rec.previousRunId) || !safeRunId(rec.runId) || rec.previousRunId === rec.runId) ||
-          (rec.retryAvailable && (rec.retryCount !== 0 || rec.status !== 'blocked' || !noVerdict || !safeRunId(rec.runId)))) return false;
+          (rec.retryAvailable && (rec.retryCount !== 0 || rec.status !== 'blocked' || rec.decision != null || !safeRunId(rec.runId)))) return false;
     }
-    return rec.status === 'running' ? noVerdict :
-      rec.status === 'blocked' ? noVerdict || validVerdict : validVerdict;
+    return true;
   }
   const canReadPrReview = () => typeof prReviewCapability?.available === 'boolean' &&
     typeof prReviewCapability?.automatic === 'boolean';
@@ -762,7 +772,7 @@ const engineeringTaskUI = (() => {
         button.addEventListener('click',()=>launchRevision(id,current,doc,pub,prior,Number(rounds.value)));
         control.append(label,estimate,button); revisionPanel.append(control);
       } else if (!left && confirmedChanges(revisionView)) {
-        revisionPanel.append(el('p','engineering-error','Общий лимит доработок исчерпан. Требуется решение владельца.'));
+        revisionPanel.append(el('p','engineering-error','Общий лимит доработок исчерпан. Стив и Сэм разбирают препятствие.'));
       } else if (!attempt && !revisionCampaign && !revisionView) {
         revisionPanel.append(el('span','engineering-badge warn','Доработка пока недоступна'));
         if (typeof revisionCapability?.reason === 'string') revisionPanel.append(el('p','context-muted',revisionCapability.reason));
@@ -958,10 +968,134 @@ const engineeringTaskUI = (() => {
   }
   const codeStates = {proposing:'Разработчик готовит изменения',proposal_ready:'Предложение готово, файлы ещё не изменены',
     applying:'Применяем изменения в рабочей копии',applied:'Изменения применены локально',blocked:'Работа остановлена — нужна проверка'};
+  const codeProgress = {
+    propose: 'Разработчик готовит предложение. Запущен один запрос AI.',
+    recover: 'Проверяем сохранённый ответ без обращения к AI…',
+    apply: 'Проверяем и применяем предложение…',
+    publish: 'Публикуем ветку задачи и открываем Pull Request в GitHub…',
+    'publish-and-review': 'Открываем Pull Request и передаём изменения на проверку…',
+    review: 'Передаём опубликованные изменения на независимое ревью…',
+    correct: 'Запрашиваем доработку и повторное ревью в этом PR…'
+  };
+  const codeReviewLabels = {
+    queued: 'Ревью в очереди',
+    running: 'Проверка изменений в GitHub',
+    verdict_ready: 'Заключение готово, ожидает публикации',
+    posting: 'Публикуется комментарий в GitHub',
+    commented: 'Комментарий опубликован в GitHub',
+    blocked: 'Ревью остановлено'
+  };
+  const codeRoundLabels = {
+    queued: 'Исправления в очереди',
+    authoring: 'Автор исправляет замечания',
+    proposed: 'Исправления готовы к записи',
+    committing: 'Создаётся коммит',
+    pushing: 'Отправка в ветку PR',
+    reviewing: 'Повторное ревью',
+    commented: 'Повторное ревью завершено',
+    blocked: 'Доработка остановлена',
+    escalated: 'Лимит исчерпан. Замечания переданы Стиву'
+  };
+  const codeReviewKey = c => [c.taskId, c.workspaceId, c.runId, c.proposalSha256].join('/');
+  const codeCorrectionKey = c => ['correct',c.taskId,c.workspaceId,c.runId].join('/');
+  const reviewRequested = c => codeReviewRequests.has(codeReviewKey(c));
+  const reviewerAvailable = () => codeReviewCapability?.available === true &&
+    codeReviewCapability.busy === false && codeReviewCapability.peerAvailable !== false;
+  function validCodeReview(c, r = c.review, commit = c.publication?.commitSha, digest = c.proposalSha256) {
+    const p = c.publication;
+    return p?.status === 'published' && r.taskId === c.taskId && r.workspaceId === c.workspaceId &&
+      r.authorId === c.authorId && r.reviewerId === c.reviewerId && r.commitSha === commit &&
+      r.prNumber === p.pullRequestNumber && r.prUrl === p.pullRequestUrl && r.runId !== c.runId &&
+      (!Object.hasOwn(r,'documentRunId') || r.documentRunId === c.runId) &&
+      (!Object.hasOwn(r,'documentSha256') || r.documentSha256 === digest) &&
+      typeof r.status === 'string' && Object.hasOwn(codeReviewLabels,r.status) && validReviewEvidence(r);
+  }
   const codeSha = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
-  const validCode = (c,id) => c && c.taskId === id && c.workspaceId === view?.workspaceId &&
-    typeof c.runId === 'string' && typeof c.clientId === 'string' && Object.hasOwn(codeStates,c.status) &&
+  const codeCommit = value => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value) && value !== view.baseCommit;
+  const askedForChanges = r => r?.status === 'commented' && r.decision === 'changes_requested';
+  function validCodeRounds(c) {
+    if (!Array.isArray(c.rounds) || c.rounds.length > 3) return false;
+    if (!c.rounds.length) return true;
+    if (c.publication?.status !== 'published') return false;
+    const commits = new Set(), runs = new Set([c.runId]), comments = new Set();
+    for (const [i,round] of c.rounds.entries()) {
+      const prior = round?.priorReview;
+      if (!round || round.number !== i + 1 || typeof round.status !== 'string' || !Object.hasOwn(codeRoundLabels, round.status) ||
+          !codeCommit(round.previousCommit) || commits.has(round.previousCommit) ||
+          (i && c.rounds[i-1].commitSha !== round.previousCommit) ||
+          (round.commitSha != null && (!codeCommit(round.commitSha) || round.commitSha === round.previousCommit || commits.has(round.commitSha))) ||
+          (round.status !== 'blocked' && (round.status === 'queued') !== (round.authorRunId == null)) ||
+          (round.authorRunId != null && (!safeRunId(round.authorRunId) || runs.has(round.authorRunId))) ||
+          (round.status !== 'blocked' && ['pushing','reviewing','commented','escalated'].includes(round.status) !== !!round.commitSha) ||
+          (i < c.rounds.length-1 && round.status !== 'commented') ||
+          (round.status === 'blocked' ? !reviewText(round.error,500) : round.error != null) ||
+          !askedForChanges(prior) || !codeSha(prior.documentSha256) || runs.has(prior.runId) ||
+          prior.runId === round.authorRunId || comments.has(prior.reviewId) ||
+          !validCodeReview(c,prior,round.previousCommit,prior.documentSha256)) return false;
+      commits.add(round.previousCommit); comments.add(prior.reviewId); runs.add(prior.runId);
+      if (round.authorRunId) runs.add(round.authorRunId);
+    }
+    const last = c.rounds.at(-1);
+    if (last.status === 'escalated' && (last.number !== 3 || !askedForChanges(c.review))) return false;
+    if (c.publication.commitSha === last.previousCommit) {
+      return !['reviewing','commented','escalated'].includes(last.status) &&
+        c.proposalSha256 === last.priorReview.documentSha256 && askedForChanges(c.review) &&
+        c.review.runId === last.priorReview.runId && c.review.reviewId === last.priorReview.reviewId &&
+        c.review.summary === last.priorReview.summary && JSON.stringify(c.review.findings) === JSON.stringify(last.priorReview.findings);
+    }
+    return ['reviewing','commented','escalated','blocked'].includes(last.status) &&
+      c.publication.commitSha === last.commitSha && !runs.has(c.review?.runId) &&
+      !comments.has(c.review?.reviewId) && (!['commented','escalated'].includes(last.status) || c.review?.status === 'commented');
+  }
+  const validCodePublication = p => p && ['publishing','published','blocked'].includes(p.status) &&
+    (p.error == null || typeof p.error === 'string') &&
+    (p.commitSha == null || codeCommit(p.commitSha)) &&
+    (p.status === 'published' ? p.commitSha != null && !p.error && canonicalPullRequest(p.pullRequestNumber,p.pullRequestUrl) :
+      p.pullRequestNumber == null && p.pullRequestUrl == null);
+  const qaStates = {waiting:'Ожидает запуска',queued:'Проверяем ревизию',running:'Луис проверяет',passed:'QA пройдено',
+    defect:'Найден дефект',blocked:'QA остановлено',inconclusive:'Недостаточно данных'};
+  const currentQa = c => c?.qa?.find(q => q.commitSha === c.publication?.commitSha && q.prNumber === c.publication.pullRequestNumber);
+  const acceptanceLabels = {queued:'В очереди',waiting:'Ожидает запуска',running:'Идёт оценка',blocked:'Остановлено',
+    approve:'Одобрено',changes_requested:'Нужны изменения',ready:'Приёмка пройдена',hold:'Слияние отложено'};
+  const acceptanceRoles = ['Стив · техническая оценка','Китти · продуктовая приёмка','Сэм · итог команды'];
+  function validSteps(q) {
+    if (q.acceptance == null) return true;
+    return q.status === 'passed' && Array.isArray(q.acceptance) && q.acceptance.length <= 3 &&
+      q.acceptance.every((s,i) => s?.stage === i+1 && s.employee === ['steve','kitty','sam'][i] &&
+        Object.hasOwn(acceptanceLabels,s.status) && (!i || q.acceptance[i-1].status === 'approve') &&
+        (['queued','waiting'].includes(s.status) ? s.runId == null : safeRunId(s.runId)) &&
+        (['queued','waiting','running','blocked'].includes(s.status) ? s.summary == null :
+          (i === 2 ? ['ready','hold'] : ['approve','changes_requested']).includes(s.status) && reviewText(s.summary,1200)));
+  }
+  function validMerge(q) {
+    const m = q.merge;
+    if (m == null) return true;
+    return q.acceptance?.at(-1)?.status === 'ready' && ['observe','pending','submitted','merged'].includes(m.status) &&
+      (m.reason == null || reviewText(m.reason,500)) &&
+      (m.status === 'merged' ? !q.changedHead && codeCommit(m.mergeSha) && m.reason == null : m.mergeSha == null);
+  }
+  function validQa(c,q) {
+    if (!q || !validSteps(q) || !validMerge(q) || !Object.hasOwn(qaStates,q.status) || !safeRunId(q.cardId) || q.taskId !== c.taskId ||
+        !codeCommit(q.commitSha) || q.prNumber !== c.publication?.pullRequestNumber ||
+        (q.changedHead != null && !codeCommit(q.changedHead)) ||
+        (q.commitSha === c.publication.commitSha && (c.review?.status !== 'commented' || c.review?.decision !== 'approve'))) return false;
+    if (!['passed','defect','inconclusive'].includes(q.status)) return q.report == null;
+    const r = q.report;
+    return safeRunId(q.runId) && r?.commitSha === q.commitSha && r.decision === q.status &&
+      Array.isArray(r.checks) && r.checks.length > 0 && Array.isArray(r.defects) &&
+      (r.defects.length > 0) === (q.status === 'defect') && [...r.checks,...r.defects].every(s => reviewText(s,400));
+  }
+  const validCode = (c,id) => c && c.taskId === id && c.workspaceId === view?.workspaceId && c.authorId === view.workspaceAssigneeId &&
+    typeof c.runId === 'string' && /^[a-f0-9]{32}$/.test(c.runId) && typeof c.clientId === 'string' && Object.hasOwn(codeStates,c.status) &&
     c.authorId === view?.assigneeId && c.reviewerId === (c.authorId === 'victor' ? 'foxy' : 'victor') &&
+    (c.canRecover === undefined || typeof c.canRecover === 'boolean') &&
+    (c.recovered === undefined || typeof c.recovered === 'boolean') &&
+    (!c.canRecover || c.status === 'blocked' && !c.recovered && c.changes == null && c.proposalSha256 == null) &&
+    (c.publication == null || c.status === 'applied' && validCodePublication(c.publication)) &&
+    (c.review == null || validCodeReview(c)) &&
+    (c.qa == null || Array.isArray(c.qa) && c.qa.every(q => validQa(c,q))) &&
+    (c.correctionEnabled === undefined || typeof c.correctionEnabled === 'boolean') &&
+    (c.rounds == null || validCodeRounds(c)) &&
     Array.isArray(c.baselines) && c.baselines.length >= 1 && c.baselines.length <= 4 && c.baselines.every(f =>
       typeof f.path === 'string' && (f.content == null ? f.beforeSha256 == null : typeof f.content === 'string' && codeSha(f.beforeSha256))) &&
     (c.changes == null || (Array.isArray(c.changes) && c.changes.length > 0 && c.changes.length <= 4 && c.changes.every(f =>
@@ -969,34 +1103,360 @@ const engineeringTaskUI = (() => {
     (!['proposal_ready','applying','applied'].includes(c.status) || c.changes?.length > 0 && codeSha(c.proposalSha256));
   const canCode = () => Boolean(dialog.open && mode === 'live' && codeCapability?.available === true &&
     codeCapability.busy !== true && codeFresh && documentFresh && !documentView && !busy());
-  async function codeAction(action, payload) {
-    if (!canCode() || (action === 'propose' ? codeView !== null : codeView?.status !== 'proposal_ready')) return;
+  function canCodeAction(action) {
+    if (!canCode()) return false;
+    if (action === 'acceptance') {
+      const q = currentQa(codeView), step = q?.acceptance?.at(-1);
+      return acceptanceCapability?.available === true && q?.status === 'passed' && !q.changedHead &&
+        view.taskStatus === 'review' && (!step || step.status === 'waiting');
+    }
+    if (action === 'qa') return codeQaCapability?.available === true && currentQa(codeView)?.status === 'waiting' &&
+      !currentQa(codeView).changedHead && view.taskStatus === 'review';
+    if (action === 'propose') return !codeView && ['backlog','in_progress'].includes(view.taskStatus);
+    if (!codeView || codeView.correctionEnabled || codeView.rounds?.length || reviewRequested(codeView)) return false;
+    if (action === 'correct') return Array.isArray(codeView.rounds) && askedForChanges(codeView.review) &&
+      ['in_progress','review'].includes(view.taskStatus) && !codeReviewRequests.has(codeCorrectionKey(codeView)) &&
+      reviewerAvailable() && safeRunId(view.workspaceId);
+    if (codeView.review) return false;
+    if (action === 'review') return view.taskStatus === 'review' && codeView.publication?.status === 'published' &&
+      reviewerAvailable() && safeRunId(view.workspaceId);
+    if (codeView.publication) return false;
+    if (action === 'apply') return codeView.status === 'proposal_ready';
+    if (view.taskStatus !== 'in_progress') return false;
+    if (action === 'recover') return codeView.status === 'blocked' && codeView.canRecover === true;
+    return (action === 'publish' || action === 'publish-and-review' && reviewerAvailable() && safeRunId(view.workspaceId)) &&
+      codeView.status === 'applied' && codeView.publication === null &&
+      codePublicationCapability?.available === true && codePublicationCapability.busy !== true;
+  }
+  function matchesCodeResult(result,id,action,payload) {
+    if (action === 'qa' || action === 'acceptance') return validQa(codeView,result) && result.commitSha === payload.expectedCommit;
+    if (!validCode(result,id) || result.workspaceId !== payload.expectedWorkspaceId) return false;
+    if (action === 'propose') return result.clientId.replace(/-/g,'') === payload.clientId.replace(/-/g,'') &&
+      JSON.stringify(result.baselines.map(f=>f.path)) === JSON.stringify(payload.paths);
+    if (result.runId !== payload.runId || result.clientId !== codeView.clientId) return false;
+    if (action === 'recover') return result.recovered === true && result.status === 'proposal_ready';
+    if (action === 'correct') return result.rounds?.[0]?.previousCommit === payload.expectedCommit &&
+      result.rounds[0].priorReview.documentSha256 === payload.expectedProposalSha256 &&
+      String(result.publication.pullRequestNumber) === payload.prNumber;
+    if (result.proposalSha256 !== payload.expectedProposalSha256) return false;
+    if (action === 'review') return result.review?.commitSha === payload.expectedCommit &&
+      String(result.review.prNumber) === payload.prNumber;
+    if (action === 'publish-and-review') return result.publication?.status === 'blocked' || !!result.review;
+    return action !== 'publish' || !!result.publication;
+  }
+  async function codeAction(action, payload, cycle = false) {
+    if (!canCodeAction(action)) return;
+    if (cycle && (!Array.isArray(codeView.rounds) || !['review','publish-and-review'].includes(action))) return;
     const id = selected, current = ++generation;
-    pending.add(id); render(action === 'propose' ? 'Разработчик готовит предложение. Запущен один запрос AI.' : 'Проверяем и применяем предложение.');
+    const key = action === 'correct' ? codeCorrectionKey(codeView) :
+      action === 'review' || action === 'publish-and-review' ? codeReviewKey(codeView) : null;
+    if (key) codeReviewRequests.add(key);
+    pending.add(id); render(action === 'acceptance' ? 'Запускаем приёмку…' : action === 'qa' ? 'Передаём ревизию Луису…' : codeProgress[action]);
     let message = '';
     try {
-      const res = await fetch(taskPath(id) + '/code/' + action,{method:'POST',headers:{'Content-Type':'application/json'},
+      const res = await fetch(taskPath(id) + '/code/' + action + (cycle ? '-cycle' : ''),{method:'POST',headers:{'Content-Type':'application/json'},
         body:JSON.stringify(payload),signal:AbortSignal.timeout(480000)});
       if (!res.ok) {
+        if (key && [400,403,404,409].includes(res.status)) codeReviewRequests.delete(key);
         const failure = await res.json().catch(()=>null);
         message = typeof failure?.error === 'string' ? failure.error : 'HTTP ' + res.status;
       } else {
         const result = await res.json();
-        if (selected === id && generation === current && (!validCode(result,id) ||
-            (action==='propose' ? result.clientId.replace(/-/g,'')!==payload.clientId.replace(/-/g,'') ||
-              JSON.stringify(result.baselines.map(f=>f.path))!==JSON.stringify(payload.paths) :
-              result.runId!==payload.runId || result.proposalSha256!==payload.expectedProposalSha256)))
+        if (selected === id && generation === current && !matchesCodeResult(result,id,action,payload))
           message = 'Некорректное подтверждение. Проверьте состояние.';
       }
-    } catch { message = 'Ответ не подтверждён. Автоматического повтора нет; обновите состояние.'; }
+    } catch { message = 'Ответ не подтверждён. Автоматического повтора нет.'; }
     finally {
       pending.delete(id);
-      if (selected === id && dialog.open && generation === current) {
+      // Re-read authoritative state after every POST, including a lost response or a reopened dialog.
+      if (selected === id && dialog.open) {
+        const sameView = generation === current;
         await load(id);
-        if (selected === id && dialog.open && message) notice.textContent = message;
+        if (sameView && generation === current + 1 && selected === id && dialog.open && message)
+          notice.textContent = [message,notice.textContent].filter(Boolean).join(' ');
       }
       if (typeof poll === 'function') void poll();
     }
+  }
+  function cancelCodeReviewRead() {
+    if (codeReviewTimer !== null) clearTimeout(codeReviewTimer);
+    codeReviewTimer = null;
+  }
+  function codeReviewActive(c) {
+    const qa = currentQa(c);
+    if (!qa?.changedHead && ['running','queued'].includes(qa?.acceptance?.at(-1)?.status)) return true;
+    if (['running','queued'].includes(qa?.status)) return true;
+    const last = c.rounds?.at(-1);
+    if (!last) return c.correctionEnabled && askedForChanges(c.review) ||
+      !!c.review && !['commented','blocked'].includes(c.review.status);
+    if (['blocked','escalated'].includes(last.status) || c.review?.status === 'blocked') return false;
+    return last.status !== 'commented' || askedForChanges(c.review);
+  }
+  function sameCodeReviewChain(before, after) {
+    if (after.publication?.status !== 'published' || before.publication.pullRequestNumber !== after.publication.pullRequestNumber ||
+        before.runId !== after.runId || before.clientId !== after.clientId || before.workspaceId !== after.workspaceId ||
+        JSON.stringify(before.baselines) !== JSON.stringify(after.baselines)) return false;
+    for (const [i,old] of (before.rounds || []).entries()) {
+      const next = after.rounds?.[i];
+      if (!next || JSON.stringify(old.priorReview) !== JSON.stringify(next.priorReview) ||
+          (old.commitSha && next.commitSha !== old.commitSha) || (old.authorRunId && next.authorRunId !== old.authorRunId)) return false;
+    }
+    if (before.publication.commitSha === after.publication.commitSha) {
+      return before.proposalSha256 === after.proposalSha256 && (!before.review || !!after.review) &&
+        (!before.review?.runId || before.review.runId === after.review.runId);
+    }
+    // A head may advance only along the verified chain of reviews requesting changes.
+    const prior = after.rounds?.find(round => round.previousCommit === before.publication.commitSha)?.priorReview;
+    return prior?.documentSha256 === before.proposalSha256 && (!before.review?.runId || before.review.runId === prior.runId);
+  }
+  // Starts from another tab or the API arrive on the ordinary office event stream.
+  // Use the event only as a hint. The scoped GET still has to validate the full chain.
+  function observeEvents(events) {
+    if (!selected || !dialog.open || busy() || codeReviewTimer !== null ||
+        codeView?.publication?.status !== 'published' || codeReviewActive(codeView)) return;
+    if (events.some(e => e.taskId === selected && e.type?.startsWith('engineering.code.')))
+      scheduleCodeReviewRead(selected,generation,0,true);
+  }
+  function scheduleCodeReviewRead(id, current, reads = 0, fromEvent = false) {
+    const expected = codeView;
+    const active = () => current === generation && selected === id && dialog.open &&
+      mode === 'live' && codeFresh && codeView === expected;
+    if (!expected || !active() || typeof setTimeout !== 'function') return;
+    if (!fromEvent && (!codeReviewPanel || !codeReviewActive(expected))) return;
+    if (reads >= (expected.correctionEnabled || expected.rounds?.length ? 1080 : 180)) {
+      codeReviewPanel.append(el('p','context-muted','Для проверки результата обновите состояние карточки.'));
+      return;
+    }
+    codeReviewTimer = setTimeout(async () => {
+      if (!active()) return;
+      codeReviewTimer = null;
+      try {
+        const {code} = await get(taskPath(id) + '/code');
+        if (!active()) return;
+        if (!validCode(code,id) || !sameCodeReviewChain(expected,code)) throw new Error('Invalid code review');
+        // Keep expanded before/after files and text selection intact during a long review.
+        const newHead = code.publication.commitSha !== expected.publication.commitSha;
+        if (newHead || expected.correctionEnabled !== code.correctionEnabled ||
+            JSON.stringify(expected.qa) !== JSON.stringify(code.qa) ||
+            JSON.stringify(expected.review) !== JSON.stringify(code.review) ||
+            JSON.stringify(expected.rounds) !== JSON.stringify(code.rounds)) {
+          codeView = code;
+          if (newHead || !codeReviewPanel) {
+            const openFiles = codeFiles.map(file => file.open);
+            render(notice.textContent);
+            codeFiles.forEach((file,i) => { file.open = !!openFiles[i]; });
+          } else renderCodeReviewResult();
+          if ((newHead || !codeReviewActive(code)) && typeof poll === 'function') void poll();
+        }
+        scheduleCodeReviewRead(id,current,reads+1);
+      } catch {
+        if (!active()) return;
+        const failure = 'Не удалось подтвердить состояние ревью. Обновите карточку.';
+        if (codeReviewPanel) codeReviewPanel.replaceChildren(el('p','engineering-error',failure));
+        else { codeFresh = false; render(failure); }
+      }
+    },2500);
+  }
+  function appendCodeVerdict(panel, r) {
+    if (r.decision) {
+      panel.append(row('Заключение',r.decision === 'approve' ? 'Замечаний нет' : 'Нужны исправления'),
+        el('p','engineering-pr-review-summary',r.summary));
+    }
+    if (r.findings.length) {
+      const list = el('ul','engineering-review-findings');
+      for (const finding of r.findings) list.append(el('li','',finding));
+      panel.append(list);
+    }
+    if (r.status === 'commented') {
+      const link = el('a','button secondary','Открыть комментарий ' + nameForms[r.reviewerId][1] + ' в GitHub');
+      link.href = r.reviewUrl;
+      link.target = '_blank'; link.rel = 'noopener noreferrer';
+      panel.append(link);
+    }
+  }
+  function renderCodeReviewResult() {
+    const r = codeView.review, panel = codeReviewPanel, rounds = codeView.rounds || [], last = rounds.at(-1);
+    const reviewer = nameForms[codeView.reviewerId], author = nameForms[codeView.authorId];
+    panel.replaceChildren();
+    if (!last && codeView.correctionEnabled && r.status !== 'blocked' && r.decision !== 'approve')
+      panel.append(el('p','context-muted','Автоматическая доработка включена. При замечаниях команда проведёт до трёх раундов исправлений и ревью.'));
+    if (last) {
+      panel.append(el('h4','','Доработка ' + last.number + ' из 3 · ' + author[0] + ' и ' + reviewer[0]),
+        el('span','engineering-badge ' + (last.status === 'commented' && r?.decision === 'approve' ? 'good' : 'warn'),
+          codeRoundLabels[last.status]));
+      if (last.error) panel.append(el('p','engineering-error',last.error));
+      if (last.status === 'blocked')
+        panel.append(el('p','context-muted','Автоматического повтора нет. Проверьте состояние ветки и PR.'));
+      if (last.status === 'escalated')
+        panel.append(el('p','context-muted','Новые запросы AI остановлены. За слияние отвечает команда. После приёмки офис проверяет CI и правила main.'));
+      codeHistory = rounds.map((round,i) => {
+        const item = el('details','engineering-revision-round');
+        item.open = codeHistory[i]?.open ?? false;
+        item.append(el('summary','','Замечания перед раундом ' + round.number + ' · ' + round.previousCommit.slice(0,7)),
+          row('Проверенный коммит',round.previousCommit));
+        appendCodeVerdict(item,round.priorReview);
+        if (round.commitSha) item.append(row('Коммит исправлений',round.commitSha));
+        panel.append(item);
+        return item;
+      });
+      if (!r || r.commitSha === last.previousCommit) return;
+    }
+    panel.append(el('h4','','Независимое ревью · ' + reviewer[0]),
+      el('span','engineering-badge ' + (r.status === 'commented' && r.decision === 'approve' ? 'good' : 'warn'),
+        codeReviewLabels[r.status]));
+    appendCodeVerdict(panel,r);
+    if (r.status === 'commented') {
+      if (last?.status === 'escalated' || last?.status === 'blocked') return;
+      panel.append(el('p','context-muted',r.decision === 'changes_requested' ?
+        'Задача возвращена ' + author[2] + ' на доработку. Замечания переданы автору.' :
+        currentQa(codeView) ? 'В GitHub опубликован комментарий без формального одобрения PR.' :
+        'Следующий шаг — проверка QA. В GitHub опубликован комментарий без формального одобрения PR.'),
+        el('p','context-muted','За слияние отвечает команда. После приёмки офис проверяет CI и правила main.'));
+      for (const q of codeView.qa || []) {
+        const stale = q !== currentQa(codeView) || q.changedHead;
+        panel.append(el('h4','','Независимая проверка · Луис'),
+          el('span','engineering-badge ' + (!stale && q.status === 'passed' ? 'good' : 'warn'),
+            stale ? 'История · требуется новое ревью и QA' : qaStates[q.status]),
+          row('Проверяемый SHA',q.commitSha));
+        if (q.changedHead) panel.append(row('Обнаружен другой SHA',q.changedHead));
+        if (!stale && q.status === 'queued') panel.append(el('p','context-muted','Перед запросом Луису офис проверяет SHA и результаты тестов. Для новых задач нужен успешный office-verify.'));
+        if (q.evidence) panel.append(el('p','context-muted',(q.evidence.startsWith('PASS GitHub Actions') ? 'Проверка CI · ' : 'Изолированный тест · ') + q.evidence));
+        if (q.report) {
+          panel.append(el('strong','',(stale ? 'На прежнем SHA · ' : '') + qaStates[q.status] + ' · заключение передано Стиву'));
+          for (const line of q.report.defects) panel.append(el('p','engineering-error',line));
+          for (const line of q.report.checks) panel.append(el('p','',line));
+        }
+        if (q.status === 'passed') {
+          const lastStep = q.acceptance?.at(-1);
+          for (const step of q.acceptance || []) {
+            panel.append(el('h4','',acceptanceRoles[step.stage-1]));
+            if (!stale) panel.append(el('span','engineering-badge ' + (['approve','ready'].includes(step.status) ? 'good' : 'warn'),
+              acceptanceLabels[step.status]));
+            if (step.summary) panel.append(el('p','engineering-pr-review-summary',step.summary));
+            if (!stale && step.error) panel.append(el('p','engineering-error',step.error));
+          }
+          if (!stale && (!lastStep || lastStep.status === 'waiting')) {
+            if (acceptanceCapability?.reason) panel.append(el('p','context-muted',acceptanceCapability.reason));
+            const count = 4 - (lastStep?.stage || 1);
+            const button = el('button','button secondary',(lastStep ? 'Продолжить' : 'Начать') + ' приёмку · ' +
+              (count === 1 ? '1 запрос AI' : 'до ' + count + ' запросов AI'));
+            button.type = 'button'; button.disabled = !canCodeAction('acceptance');
+            button.onclick = () => { if (currentQa(codeView) === q) void codeAction('acceptance',{expectedCommit:q.commitSha}); };
+            panel.append(button);
+          }
+          if (!stale && q.merge) {
+            panel.append(el('h4','','Слияние · main'));
+            if (q.merge.status === 'merged') {
+              panel.append(el('span','engineering-badge good','В main · задача завершена'),row('Коммит в main',q.merge.mergeSha));
+            } else {
+              panel.append(el('p','context-muted',q.merge.reason || (q.merge.status === 'pending' ?
+                'Офис проверяет готовность к слиянию.' : 'Офис ожидает подтверждения GitHub.')));
+            }
+          }
+        }
+        if (!stale && q.error) panel.append(el('p','context-muted',q.error));
+        if (!stale && q.status === 'waiting') {
+          if (codeQaCapability?.reason) panel.append(el('p','context-muted',codeQaCapability.reason));
+          panel.append(el('p','context-muted','После успешного QA Стив, Китти и Сэм проведут приёмку. До 3 дополнительных запросов AI.'));
+          const button = el('button','button secondary','Запустить QA · 1 запрос Codex');
+          button.type = 'button'; button.disabled = !canCodeAction('qa');
+          button.onclick = () => { if (currentQa(codeView) === q) void codeAction('qa',{expectedCommit:q.commitSha}); };
+          panel.append(button);
+        }
+      }
+      if (!last && !codeView.correctionEnabled && askedForChanges(r) && Array.isArray(codeView.rounds)) {
+        if (codeReviewRequests.has(codeCorrectionKey(codeView))) {
+          panel.append(el('p','context-muted','Запрос на доработку отправлен. Обновите состояние, чтобы проверить результат.'));
+        } else {
+          panel.append(el('p','context-muted','До трёх раундов. Автор отправляет исправления в ветку PR, а коллега проверяет новый коммит и публикует комментарий. До 6 запросов AI. Если останутся замечания, их получит Стив. При положительном ревью возможен ещё один запрос Codex для QA. После успешного QA до 3 запросов AI на приёмку.'),
+            codeButton('correct','Исправить и перепроверить'));
+          if (!reviewerAvailable() || codeCapability.busy) panel.append(el('p','context-muted',
+            codeReviewCapability?.reason || 'Доработка временно недоступна. Обновите состояние, когда офис освободится.'));
+        }
+      }
+    } else if (r.status === 'blocked') {
+      panel.append(el('p','engineering-error',r.error),
+        el('p','context-muted','Публикация комментария не подтверждена. Автоматического повтора нет.'));
+    }
+  }
+  function renderCodePublication(panel) {
+    const publication = codeView.publication;
+    const reviewer = nameForms[codeView.reviewerId][2];
+    const reviewCost = reviewerAvailable() ?
+      'Один запрос AI. После проверки офис опубликует комментарий в GitHub. После положительного ревью Луису передаётся QA на этом SHA, до одного дополнительного запроса Codex. После успешного QA Стив, Китти и Сэм проведут приёмку, до 3 запросов AI. За слияние отвечает команда. После приёмки офис проверяет CI и правила main.' :
+      codeReviewCapability?.reason || 'Ревью временно недоступно. Обновите состояние, когда офис освободится.';
+    const reviewButton = (action,label) => {
+      panel.append(el('p','context-muted',reviewCost));
+      let choice = null;
+      if (Array.isArray(codeView.rounds)) {
+        const line = el('label','engineering-code-cycle');
+        choice = el('input'); choice.type = 'checkbox'; choice.checked = false;
+        choice.autocomplete = 'off'; choice.disabled = !canCodeAction(action);
+        line.append(choice,el('span','','Автоматически исправлять замечания и повторять ревью до 3 раз. До 6 дополнительных запросов AI, отправка исправлений в ветку PR.'));
+        panel.append(line);
+      }
+      panel.append(codeButton(action,label,false,choice));
+    };
+    panel.append(el('h4','','Публикация в GitHub'));
+    if (!publication) {
+      if (reviewRequested(codeView)) {
+        panel.append(el('p','context-muted','Запрос уже отправлен. Проверьте состояние публикации перед дальнейшими действиями.'));
+      } else if (codePublicationCapability?.available !== true || codeView.publication !== null || view.taskStatus !== 'in_progress') {
+        panel.append(el('p','context-muted',codePublicationCapability?.reason || 'Публикация кода недоступна. Обновите состояние.'));
+      } else {
+        panel.append(el('p','context-muted','Офис создаст коммит с показанными изменениями и отправит ветку задачи в PlatonovLex/virtual-office. Ветка main останется без изменений.'));
+        if (codeReviewCapability?.available === true)
+          reviewButton('publish-and-review','Опубликовать и передать ' + reviewer + ' на ревью');
+        panel.append(codeButton('publish','Опубликовать ветку и открыть PR',codeReviewCapability?.available === true));
+      }
+      return;
+    }
+    if (publication.commitSha) panel.append(row('Коммит',publication.commitSha));
+    if (publication.status === 'published') {
+      if (view.taskStatus !== 'review' && !codeView.review && !codeView.rounds?.length) {
+        panel.append(el('p','context-muted','Ожидаем перевод задачи на ревью. Обновите состояние.'));
+        return;
+      }
+      const link = el('a','button secondary',`Открыть Pull Request #${publication.pullRequestNumber}`);
+      link.href = publication.pullRequestUrl;
+      link.target = '_blank'; link.rel = 'noopener noreferrer';
+      panel.append(link);
+      if (codeView.review || codeView.rounds?.length) {
+        codeReviewPanel = el('section','engineering-code-review');
+        panel.append(codeReviewPanel);
+        renderCodeReviewResult();
+      } else if (reviewRequested(codeView)) {
+        panel.append(el('p','context-muted','Запрос на ревью отправлен. Обновите состояние для проверки результата.'));
+      } else {
+        panel.append(el('p','context-muted',`Ожидается независимое ревью. Рецензент — ${agentLabel(codeView.reviewerId)}. Слияние не выполнялось.`));
+        if (codeReviewCapability?.available === true) {
+          reviewButton('review','Передать ' + reviewer + ' на ревью');
+        } else if (codeReviewCapability?.reason) panel.append(el('p','context-muted',codeReviewCapability.reason));
+      }
+    } else if (publication.status === 'blocked') {
+      panel.append(el('span','engineering-badge warn','Публикация остановлена'));
+      if (publication.error) panel.append(el('p','engineering-error',publication.error));
+      panel.append(el('p','context-muted','Часть действий могла завершиться. Проверьте ветку и PR в GitHub. Автоматического повтора нет.'));
+    } else {
+      panel.append(el('span','engineering-badge warn','Публикация выполняется'),
+        el('p','context-muted','Обновите состояние, чтобы проверить результат.'));
+    }
+  }
+  function codeButton(action, label, secondary = false, cycleChoice = null) {
+    const current = generation, id = selected;
+    const button = el('button',secondary ? 'button secondary' : 'button primary',label);
+    button.type = 'button'; button.disabled = !canCodeAction(action);
+    const payload = {expectedWorkspaceId:view.workspaceId,runId:codeView.runId};
+    if (action !== 'recover') payload.expectedProposalSha256 = codeView.proposalSha256;
+    if (action === 'review' || action === 'correct') {
+      payload.expectedCommit = codeView.publication.commitSha;
+      payload.prNumber = String(codeView.publication.pullRequestNumber);
+    }
+    button.addEventListener('click',()=>{
+      if (current === generation && id === selected && dialog.open && !button.disabled)
+        void codeAction(action,payload,cycleChoice?.checked === true && !cycleChoice.disabled);
+    });
+    return button;
   }
   function renderCodeSection() {
     if (!codeCapability || !knownDeveloper(view?.assigneeId) || view.projectId !== 'virtual-office' || view.workspaceState !== 'ready' || documentView) return;
@@ -1007,23 +1467,30 @@ const engineeringTaskUI = (() => {
     details.append(panel);
     if (!codeFresh) { panel.append(el('p','context-muted','Состояние разработки не подтверждено. Обновите рабочую копию.')); return; }
     if (codeView) {
-      panel.append(row('Разработчик',agentLabel(codeView.authorId)),row('Будущий рецензент',agentLabel(codeView.reviewerId)),
+      panel.append(row('Разработчик',agentLabel(codeView.authorId)),row('Рецензент',agentLabel(codeView.reviewerId)),
         el('span','engineering-badge '+(codeView.status === 'applied'?'good':'warn'),codeStates[codeView.status]));
+      if (codeView.recovered) panel.append(el('p','context-muted','Ответ восстановлен без повторного запроса AI.'));
       for (const base of codeView.baselines) {
         const file = el('details','engineering-result');
+        codeFiles.push(file);
         const change = codeView.changes?.find(f=>f.path===base.path);
-        file.append(el('summary','',base.path + (change ? (base.content == null ? ' · новый файл' : ' · изменение') : ' · без изменений')));
+        const suffix = change ? (base.content == null ? ' · новый файл' : ' · изменение') : codeView.changes ? ' · без изменений' : '';
+        file.append(el('summary','',base.path + suffix));
         if (base.content != null) file.append(el('p','context-muted','Было'),el('pre','engineering-document-preview',base.content));
-        if (change) file.append(el('p','context-muted','Станет'),el('pre','engineering-document-preview',change.content));
+        if (change) file.append(el('p','context-muted',codeView.status === 'applied' ? 'Стало' : 'Станет'),el('pre','engineering-document-preview',change.content));
         panel.append(file);
       }
       if (codeView.error) panel.append(el('p','engineering-error',codeView.error));
-      if (codeView.status === 'proposal_ready') {
-        const apply = el('button','button primary','Применить к отдельной рабочей копии'); apply.type='button'; apply.disabled=!canCode();
-        apply.addEventListener('click',()=>{if(stillCurrent()&&!apply.disabled)void codeAction('apply',{expectedWorkspaceId:view.workspaceId,runId:codeView.runId,expectedProposalSha256:codeView.proposalSha256});});
-        panel.append(apply);
+      if (codeView.canRecover === true) {
+        panel.append(el('p','context-muted','Офис проверит сохранённый ответ и покажет изменения для подтверждения. Файлы останутся без изменений.'),
+          codeButton('recover','Восстановить ответ без запроса AI'));
+      } else if (codeView.status === 'proposal_ready') {
+        panel.append(el('p','context-muted','Сверьте содержимое файлов перед применением. Публикация в GitHub выполняется отдельно.'),
+          codeButton('apply','Применить к отдельной рабочей копии'));
+      } else if (codeView.status === 'applied') {
+        renderCodePublication(panel);
       }
-      panel.append(el('p','context-muted','Тесты, commit, PR и независимое ревью для кода ещё не подключены. Задача не считается выполненной.'));
+      panel.append(el('p','context-muted','Задача не считается выполненной до технической и продуктовой приёмки.'));
       return;
     }
     if (codeCapability.available !== true) { panel.append(el('p','context-muted',codeCapability.reason || 'Опция пока недоступна.')); return; }
@@ -1049,6 +1516,7 @@ const engineeringTaskUI = (() => {
     refresh.disabled = Boolean(busy());
     notice.textContent = message;
     details.replaceChildren();
+    codeReviewPanel = null; codeFiles = [];
     reviewPanel = null; publicationPanel = null; prReviewPanel = null; revisionPanel = null;
     if (!view) return;
     const section = el('section', 'engineering-result');
@@ -1067,7 +1535,7 @@ const engineeringTaskUI = (() => {
       section.append(el('p', 'context-muted', 'Копию можно подготовить для задачи разработчика или техлида в бэклоге или в работе.'));
     if (view.workspaceState === 'blocked')
       section.append(el('p', 'context-muted', 'Автоматический повтор и перезапись копии запрещены. Требуется разбор причины.'));
-    section.append(el('p', 'context-muted', 'Копируется только зафиксированная базовая ветка из локального Git. Исходная папка не меняется; незакоммиченные файлы не копируются. AI, сеть, commit и push не запускаются.'));
+    section.append(el('p', 'context-muted', 'При подготовке копии используются только файлы из базового коммита локального Git. Исходная папка остаётся без изменений.'));
     details.append(section);
     if (publicationCapability && documentView?.status === 'applied') {
       publicationPanel = el('section', 'engineering-result');
@@ -1093,6 +1561,7 @@ const engineeringTaskUI = (() => {
   };
   async function load(id) {
     const current = ++generation;
+    cancelCodeReviewRead(); codeReviewCapability = null; codeHistory = [];
     cancelReviewRead(); reviewReads = 0; reviewCapability = null; reviewView = null; reviewFresh = false;
     cancelPublicationRead(); publicationReads = 0; publicationCapability = null; publicationView = null; publicationFresh = false;
     cancelPrReviewRead(); prReviewReads = 0; prReviewCapability = null; prReviewView = null;
@@ -1101,7 +1570,7 @@ const engineeringTaskUI = (() => {
     revisionHistory = []; revisionCampaign = null; revisionModern = false;
     revisionFresh = false; revisionLoading = false; revisionPriorReview = null; revisionReading = null;
     view = null; enabled = false; documentCapability = null; documentView = null; documentFresh = false;
-    codeCapability = null; codeView = null; codeFresh = false; codeApiSupported = false;
+    codeCapability = null; codePublicationCapability = null; codeView = null; codeFresh = false; codeApiSupported = false;
     render('Загрузка состояния рабочей копии…');
     refresh.disabled = true;
     try {
@@ -1112,10 +1581,15 @@ const engineeringTaskUI = (() => {
       codeApiSupported = Boolean(capability.codeEngineering);
       if (capability.codeEngineering && knownDeveloper(task.assigneeId) && task.projectId === 'virtual-office' && task.workspaceState === 'ready') {
         codeCapability=capability.codeEngineering;
+        codePublicationCapability=capability.codePublication;
+        codeReviewCapability=capability.codeReview;
+        codeQaCapability=capability.codeQa;
+        acceptanceCapability=capability.codeAcceptance;
         const result=await get(taskPath(id)+'/code');
         if (current!==generation || !dialog.open || selected!==id) return;
         if (!Object.hasOwn(result,'code') || (result.code!==null && !validCode(result.code,id))) throw new Error('Invalid code state');
         codeView=result.code; codeFresh=true;
+        if (codeView?.review || codeView?.publication?.status === 'blocked') codeReviewRequests.delete(codeReviewKey(codeView));
       }
       if (capability.documentEngineering && knownDeveloper(task.assigneeId) && task.projectId === 'virtual-office' && task.workspaceState === 'ready') {
         const result = await get(taskPath(id) + '/document');
@@ -1143,6 +1617,7 @@ const engineeringTaskUI = (() => {
         }
       }
       render(busy() ? 'Подготовка уже запрошена…' : '');
+      scheduleCodeReviewRead(id,current);
     } catch {
       if (current === generation && dialog.open && selected === id) render('Не удалось получить состояние. Проверьте подключение к сервису.');
     }
@@ -1222,9 +1697,10 @@ const engineeringTaskUI = (() => {
       }
     }
   });
-  dialog.addEventListener('close', () => { ++generation; cancelReviewRead(); cancelPublicationRead(); cancelPrReviewRead(); cancelRevisionRead(); selected = null; view = null; enabled = false; });
-  return { loadProjects, open };
+  dialog.addEventListener('close', () => { ++generation; cancelCodeReviewRead(); cancelReviewRead(); cancelPublicationRead(); cancelPrReviewRead(); cancelRevisionRead(); selected = null; view = null; enabled = false; });
+  return { loadProjects, open, observeEvents };
 })();
 
 function loadEngineeringTaskProjects(live) { return engineeringTaskUI.loadProjects(live); }
 function openEngineeringTask(id, title) { return engineeringTaskUI.open(id, title); }
+function observeEngineeringTaskEvents(events) { engineeringTaskUI.observeEvents(events); }

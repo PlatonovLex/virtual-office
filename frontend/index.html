@@ -14,7 +14,7 @@
   </header>
   <main class="workspace">
     <section class="main-column">
-      <div class="page-heading"><div><h1>Команда в офисе</h1><p class="subheading">Работа, встречи и задачи в одном пространстве.</p></div><div class="office-actions"><button id="open-team-work" class="button primary" type="button">Поручить команде</button><button id="open-runtime" class="button secondary">Исполнение</button><button id="step" class="button secondary" disabled>ДЕМО: событие <span aria-hidden="true">→</span></button></div></div>
+      <div class="page-heading"><div><h1>Команда в офисе</h1><p class="subheading">Обсудите новые функции и приоритеты с Китти.</p></div><div class="office-actions"><button id="open-product-chat" type="button" class="button primary">Обсудить с Китти</button><button id="open-team-work" class="button secondary" type="button">Поручить команде</button><button id="open-runtime" class="button secondary">Исполнение</button><button id="step" class="button secondary" disabled>ДЕМО: событие <span aria-hidden="true">→</span></button></div></div>
       <div class="metrics"><div class="metric"><span class="metric-icon people">✦</span><div><small>Команда</small><strong id="team-count">—</strong></div></div><div class="metric"><span class="metric-icon working">▸</span><div><small>Работают</small><strong id="working-count">—</strong></div></div><div class="metric"><span class="metric-icon resting">z</span><div><small>Свободны</small><strong id="idle-count">—</strong></div></div><div class="metric"><span class="metric-icon tasks">▤</span><div><small>Открытые задачи</small><strong id="task-count">—</strong></div></div></div>
       <section class="office-card">
         <div class="section-heading"><div><h2>План офиса</h2><p>Выберите сотрудника или доску задач.</p></div><button class="button secondary" id="open-board">▤ Доска задач</button></div>
@@ -144,6 +144,22 @@
         </form>
         <p id="victor-codex-result" class="context-muted" role="status"></p>
         <p class="context-muted">Ручное текстовое исполнение и чат. Изменение файлов, запуск проектных тестов и Git-публикация пока не подключены.</p>
+      </section>
+      <section class="runtime-block claude-block" aria-label="OpenAI Codex — Луис">
+        <div class="runtime-heading"><h3>OpenAI Codex · Луис</h3><span id="luis-codex-status" class="queue-badge" role="status">Подключение…</span></div>
+        <p id="luis-codex-notice" class="context-muted" role="status"></p>
+        <div id="luis-codex-bind-panel" hidden>
+          <p class="context-muted">У Луиса собственные авторизация и сессии Codex. Личный контекст сохраняется; привязка не запускает модель.</p>
+          <label class="runtime-consent"><input id="luis-codex-bind-consent" type="checkbox" disabled>Подтверждаю постоянную привязку Луиса к OpenAI Codex.</label>
+          <button id="luis-codex-bind" type="button" class="button secondary" disabled>Подключить Луиса</button>
+        </div>
+        <form id="luis-codex-step-form" hidden>
+          <label class="claude-work-label">Текстовая работа Луиса<select id="luis-codex-work" required disabled><option value="">Выберите элемент очереди</option></select></label>
+          <label class="runtime-consent"><input id="luis-codex-step-consent" type="checkbox" disabled>Подтверждаю отправку выбранной задачи и ограниченного личного контекста Луиса в OpenAI Codex. Запуск может расходовать лимит подписки или квоту.</label>
+          <button id="luis-codex-step" type="submit" class="button primary" disabled>Получить текстовый результат</button>
+        </form>
+        <p id="luis-codex-result" class="context-muted" role="status"></p>
+        <p class="context-muted">Заключения по PR сохраняются отдельно от чата. Проверка кода не даёт права на слияние.</p>
       </section>
       <section class="runtime-block claude-block" aria-label="Claude Code — Фокси">
         <div class="runtime-heading"><h3>Claude Code · Фокси</h3><span id="foxy-claude-status" class="queue-badge" role="status">Подключение…</span></div>

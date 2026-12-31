@@ -75,12 +75,13 @@ using (var c = OpenDb())
 {
     Exec(c, "UPDATE settings SET value='23' WHERE key='schema_version'; UPDATE agents SET runtime_id='codex-cli-victor-v1' WHERE id='victor'; UPDATE agents SET runtime_id='claude-code-foxy-sonnet-v1' WHERE id='foxy';");
     // V23 did not have a code table or exclusivity trigger. Drop only the empty fixture table.
-    Exec(c, "DROP TRIGGER engineering_document_runs_exclusive_code; DROP TABLE engineering_code_runs;");
+    Exec(c, "DROP TABLE engineering_code_reviews; DROP TABLE engineering_code_publications; DROP VIEW engineering_code_current; DROP TABLE engineering_code_recoveries; DROP TRIGGER engineering_document_runs_exclusive_code; DROP TABLE engineering_code_runs;");
 }
+var recovery = Seed("foxy"); var publishing = Seed("victor");
 var a = Seed("victor"); var b = Seed("foxy"); var rejected = Seed("victor"); var interrupted = Seed("victor"); var partial = Seed("foxy");
 using (var store = OpenStore())
 {
-    using (var migration = OpenDb()) Check((string?)Scalar(migration,"SELECT value FROM settings WHERE key='schema_version'") == "24", "additive V23 to V24 migration");
+    using (var migration = OpenDb()) Check((string?)Scalar(migration,"SELECT value FROM settings WHERE key='schema_version'") == "30", "additive V23 to V30 migration");
     Check(View(store,a) is null, "new task initially has no code run");
     var first = Start(store,a);
     Check(first.Run is { AgentId: "victor", RuntimeId:"codex-cli-victor-v1" } && first.View is { Status:"proposing", AuthorId:"victor", ReviewerId:"foxy" }, "immutable Victor/Foxy author/reviewer and claimed native run");
@@ -109,6 +110,330 @@ using (var store = OpenStore())
     Reject(409, () => Reserve(store,other), "blocked apply cannot repeat");
     var bad = Start(store,rejected);
     Check(Complete(store,bad.Run!,"{\"changes\":[{\"path\":\"backend/Other.cs\",\"content\":\"class Outside {}\"}]}").Status=="failed" && View(store,rejected)!.Status=="blocked", "out-of-scope actual output rejected durably");
+    var failed = Start(store,recovery).Run!;
+    var usage = new AgentTokenUsage(5,7,0,0,null,12);
+    _ = Call(store,"CompleteRun",failed.Id,new AgentExecutionResult("failed","invalid",Usage:usage));
+    var blocked = View(store,recovery)!;
+    Check(blocked.CanRecover && !blocked.Recovered && !View(store,b)!.CanRecover, "eligible failed Foxy proposal only, no uncertain apply");
+    Reject(409,()=>Call(store,"ReadRecoveryInput",project,recovery.Task,recovery.Workspace,Guid.NewGuid().ToString("N")),"reject stale run");
+    var input = Call(store,"ReadRecoveryInput",project,recovery.Task,recovery.Workspace,failed.Id)!;
+    Reject(409,()=>Call(store,"SaveRecoveredCode",project,input,"{}"),"invalid recovery rejected");
+    var ready=(EngineeringCodeView)Call(store,"SaveRecoveredCode",project,input,proposal)!;
+    Check(ready is { Status:"proposal_ready",Recovered:true,CanRecover:false } && ready.RunId==failed.Id, "manual recovery into preview");
+    Check(((EngineeringCodeView)Call(store,"SaveRecoveredCode",project,input,proposal)!).ProposalSha256==ready.ProposalSha256, "recovery replay is read-only");
+    using (var proof=OpenDb())
+    {
+        Check((string?)Scalar(proof,$"SELECT status FROM agent_runs WHERE id='{failed.Id}'")=="failed" &&
+            Convert.ToInt64(Scalar(proof,$"SELECT sum(total_tokens) FROM agent_run_usage WHERE run_id='{failed.Id}'"))==12 &&
+            (string?)Scalar(proof,$"SELECT status FROM engineering_code_runs WHERE run_id='{failed.Id}'")=="blocked", "original failure and usage retained");
+        SqlReject(proof,"UPDATE engineering_code_recoveries SET changes_json='[]'", "immutable recovery content");
+    }
+    EngineeringCodeView Publish(EngineeringCodeView code,string? digest=null) =>
+        (EngineeringCodeView)Call(store,"ReserveCodePublication",project,code.TaskId,code.WorkspaceId,code.RunId,digest??code.ProposalSha256)!;
+    Reject(409,()=>Publish(ready),"cannot publish before apply");
+    Check(Reserve(store,ready).Reserved, "separate apply after recovery");
+    var applied = Finish(store,ready,true);
+    Reject(409,()=>Publish(applied,new string('0',64)),"publication bound to exact digest");
+    Check(Publish(applied).Publication is null && Publish(applied).Publication?.Status=="publishing","one publication reservation only");
+    Reject(409,()=>Call(store,"RecordCodeCommit",project,applied,baseCommit),"main cannot be the PR head");
+    var committed=(EngineeringCodeView)Call(store,"RecordCodeCommit",project,applied,new string('b',40))!;
+    var result=new EngineeringPullRequestResult(true,42,"https://github.com/PlatonovLex/virtual-office/pull/42",null);
+    var published=(EngineeringCodeView)Call(store,"FinishCodePublication",project,committed,result,false,false)!;
+    Check(published.Publication is {Status:"published",PullRequestNumber:42} && store.GetEngineeringTask(recovery.Task).TaskStatus=="review",
+        "verified PR moves recovered task to review");
+    Reject(409,()=>store.ChangeStatus(recovery.Task,"done"),"no premature acceptance");
+    EngineeringCodeView Queue(EngineeringCodeView code,string? commit=null) =>
+        (EngineeringCodeView)Call(store,"QueueCodeReview",project,code.TaskId,code.WorkspaceId,code.RunId,
+            code.ProposalSha256,commit??code.Publication!.CommitSha,code.Publication!.PullRequestNumber)!;
+    RuntimeRunView Take(EngineeringCodeView code)
+    {
+        var diff = (string)typeof(GitHubPullRequestGateway).GetMethod("CodeReviewDiff",BindingFlags.Static|BindingFlags.NonPublic)!
+            .Invoke(null,[code.Baselines,code.Changes])!;
+        var claim = Call(store,"ClaimCodeReview",project,code.Review,diff)!;
+        var request = (AgentExecutionRequest)claim.GetType().GetProperty("Request")!.GetValue(claim)!;
+        Check(request.Agent.Id==code.ReviewerId && request.EngineeringPrReview is { IsCodeReview:true } pr &&
+              pr.AuthorId==code.AuthorId && pr.HeadSha==code.Publication!.CommitSha && request.EngineeringReviewContext!.Contains("class After"),
+              "peer receives pinned revision and verified source context");
+        var r=(RuntimeRunView)claim.GetType().GetProperty("Run")!.GetValue(claim)!;
+        Check(store.Snapshot().Agents.Single(x=>x.Id==r.AgentId).CurrentTaskId==code.TaskId,"reviewer displayed on source task");
+        Reject(409,()=>Call(store,"ClaimCodeReview",project,code.Review,diff),"competing reviewer claim rejected");
+        return r;
+    }
+    EngineeringPrReviewView Post(EngineeringCodeView ready)
+    {
+        var body=(string)typeof(OfficeStore).Assembly.GetType("VirtualOffice.Api.EngineeringPrReviewComment")!
+            .GetMethod("Build",BindingFlags.Static|BindingFlags.NonPublic)!.Invoke(null,[ready.Review])!;
+        Reject(409,()=>Call(store,"ReserveCodeComment",project,ready.Review,"arbitrary text"),"cannot substitute a different review");
+        var post=(EngineeringPrReviewView)Call(store,"ReserveCodeComment",project,ready.Review,body)!;
+        Reject(409,()=>Call(store,"ReserveCodeComment",project,ready.Review,body),"second posting blocked");
+        return post;
+    }
+    EngineeringPrReviewView Confirm(EngineeringPrReviewView post,long rid) =>
+        (EngineeringPrReviewView)Call(store,"ConfirmCodeComment",project,post,
+            new EngineeringPrReviewCommentResult(true,rid,post.PrUrl+"#pullrequestreview-"+rid,null))!;
+    Check(Call(store,"PendingCodeReview") is null,"publication alone does not grant AI review");
+    Reject(409,()=>Queue(published,baseCommit),"reject changed review head before model");
+    var queued=Queue(published);
+    Check(queued.Review is { Status:"queued",RunId:null,ReviewerId:"victor" } &&
+        Queue(published).Review?.Status=="queued" && (string?)Call(store,"PendingCodeReview")==recovery.Task,"one review grant survives duplicate HTTP request");
+    var reviewer=Take(queued);
+    Check(reviewer.AgentId=="victor" && reviewer.RuntimeId=="codex-cli-victor-v1" && Call(store,"PendingCodeReview") is null,
+        "one independent Codex claim for Foxy's recovered code");
+    Check(Complete(store,reviewer,"""{"decision":"changes_requested","summary":"Fix the regression.","findings":["backend/Example.cs line 1 lost required behavior."]}""").Status=="succeeded",
+        "structured decision recorded");
+    var reviewed=View(store,recovery)!;
+    Check(reviewed.Review is {Status:"verdict_ready",Decision:"changes_requested",ReviewId:null} &&
+        store.GetEngineeringTask(recovery.Task).TaskStatus=="review","no author rework before remote readback");
+    var posting=Post(reviewed);
+    Reject(409,()=>Call(store,"ConfirmCodeComment",project,posting,new EngineeringPrReviewCommentResult(true,17,"https://example.invalid/17",null)),
+        "reject wrong comment URL");
+    Check(Confirm(posting,17) is {Status:"commented",ReviewId:17} && store.GetEngineeringTask(recovery.Task).TaskStatus=="in_progress",
+        "confirmed changes return the card to the pinned author");
+    Reject(409,()=>Confirm(posting,17),"repeated acknowledgment cannot double-send");
+    Check(Queue(published).Review?.Status=="commented" && Call(store,"PendingCodeReview") is null,"terminal review can never consume another request");
+    Check(store.Snapshot().Messages.Any(m=>m.TaskId==recovery.Task && m.Text.Contains("pullrequestreview-17") &&
+        m.Text.Contains("lost required behavior")),"Foxy receives confirmed findings");
+    EngineeringCodeView Cycle(EngineeringCodeView code, string? sha=null) =>
+        (EngineeringCodeView)Call(store,"StartCodeCycle",project,code.TaskId,code.WorkspaceId,code.RunId,
+            code.ProposalSha256,sha??code.Publication!.CommitSha,code.Publication!.PullRequestNumber)!;
+    Reject(409,()=>Cycle(published,baseCommit),"stale authorization rejected");
+    Check(Cycle(published).Rounds is [{Status:"queued",Number:1}] && Cycle(published).Rounds!.Length==1,
+        "one manual correction request, no duplicate");
+    for(int iteration=1;iteration<=3;iteration++)
+    {
+        var active=View(store,recovery)!;
+        var claim=Call(store,"ClaimCodeCorrection",project,active)!;
+        var request=(AgentExecutionRequest)claim.GetType().GetProperty("Request")!.GetValue(claim)!;
+        var authorRun=(RuntimeRunView)claim.GetType().GetProperty("Run")!.GetValue(claim)!;
+        Check(authorRun.AgentId=="foxy" && request.Task.Description.Contains("lost required behavior") &&
+            request.EngineeringCodeContext!.Contains("class After"),"source correction reaches original author and exact findings");
+        Reject(409,()=>Call(store,"ClaimCodeCorrection",project,active),"no concurrent author claim");
+        var edited=JsonSerializer.Serialize(new {changes=new[]{new {path=paths[0],content=$"class After{iteration} {{}}\n"}}});
+        Check(Complete(store,authorRun,edited).Status=="succeeded","correction accepted");
+        var proposed=View(store,recovery)!;
+        Check(proposed.Rounds![^1].Status=="proposed" && proposed.Publication==active.Publication,"uncommitted proposal does not alter displayed head");
+        var next=(EngineeringCodeView)Call(store,"ReserveCorrectionCommit",project,proposed)!;
+        Check(next.Changes![1]==active.Changes![1] && next.Changes[0].BeforeSha256==baselines[0].BeforeSha256 &&
+              next.Changes[0].Content.Contains($"After{iteration}"),"carry unmodified file and original preimage through round");
+        Reject(409,()=>Call(store,"ReserveCorrectionCommit",project,proposed),"duplicate Git reservation blocked");
+        var head=new string("def"[iteration-1],40);
+        _=Call(store,"ReserveCorrectionPush",project,proposed,head);
+        Reject(409,()=>Call(store,"ConfirmCorrection",project,proposed,baseCommit),"predecessor never treated as a successful push");
+        var readyForPeer=(EngineeringCodeView)Call(store,"ConfirmCorrection",project,proposed,head)!;
+        Check(readyForPeer.Review is {Status:"queued"} && readyForPeer.Publication!.CommitSha==head &&
+            readyForPeer.Rounds!.Length==iteration && readyForPeer.Rounds[^1].PriorReview.Status=="commented","next review bound to new SHA and prior evidence");
+        var rerun=Take(readyForPeer);
+        Check(Complete(store,rerun,"""{"decision":"changes_requested","summary":"Still needs a fix.","findings":["backend/Example.cs line 1 lost required behavior."]}""").Status=="succeeded","review of new head");
+        Confirm(Post(View(store,recovery)!),20+iteration);
+    }
+    Check(Cycle(published).Rounds is [ {Status:"commented"},{Status:"commented"},{Status:"escalated"} ] &&
+        Call(store,"PendingCodeCorrection") is null && Call(store,"PendingCodeReview") is null &&
+        store.Snapshot().Tasks.Any(t=>t.AssigneeId=="steve" && t.Title.Contains("PR #42")),
+        "three unsuccessful rounds escalate to Steve with no fourth call");
+    EngineeringCodeView PublishAndReview(EngineeringCodeView original,int number,char head)
+    {
+        Check(Publish(original).Publication is null,"reserve for combined action");
+        var commit=(EngineeringCodeView)Call(store,"RecordCodeCommit",project,original,new string(head,40))!;
+        return (EngineeringCodeView)Call(store,"FinishCodePublication",project,commit,new EngineeringPullRequestResult(true,number,
+            "https://github.com/PlatonovLex/virtual-office/pull/"+number,null),true,false)!;
+    }
+    var reciprocal=PublishAndReview(View(store,a)!,43,'c');
+    var peer=Take(reciprocal);
+    Check(peer.AgentId=="foxy" && Complete(store,peer,"""{"decision":"approve","summary":"No findings.","findings":[]}""").Status=="succeeded",
+        "combined publish and review uses reciprocal Claude slot");
+    Check(Confirm(Post(View(store,a)!),18).Decision=="approve" && store.GetEngineeringTask(a.Task).TaskStatus=="review",
+        "clean review still needs QA and merge");
+    var waiting = View(store,a)!.Qa!.Single();
+    Check(waiting.Status=="waiting" && waiting.Error!.Contains("DEMO") && Call(store,"PendingCodeQa") is null,
+        "DEMO has a visible assignment but no provider dispatch");
+    Reject(409,()=>Call(store,"QueueCodeQa",a.Task,waiting.CommitSha),"DEMO cannot pass QA");
+    Reject(409,()=>store.ChangeStatus(waiting.CardId,"in_progress"),"manual QA state change rejected");
+    Call(store,"BindLive","luis","codex-cli-luis-v1");
+    Reject(409,()=>Call(store,"QueueCodeQa",a.Task,baseCommit),"wrong SHA cannot start QA");
+    var queuedQa = (CodeQaView)Call(store,"QueueCodeQa",a.Task,waiting.CommitSha)!;
+    Check(queuedQa.Status=="queued" && queuedQa.Equals(Call(store,"QueueCodeQa",a.Task,waiting.CommitSha)),
+        "repeated QA event preserves reservation");
+    RuntimeRunView TakeQa(CodeQaView q)
+    {
+        var job = Call(store,"ClaimCodeQa",project,q,"verified diff","PASS synthetic test")!;
+        var request = (AgentExecutionRequest)job.GetType().GetProperty("Request")!.GetValue(job)!;
+        Check(request.Agent.Id=="luis" && request.Agent.RuntimeId=="codex-cli-luis-v1" &&
+            request.CodeQa?.CommitSha==q.CommitSha && request.Task.Id==q.CardId &&
+            request.CodeQa.PrUrl.EndsWith("/"+q.PrNumber) && request.CodeQa.TaskId==q.TaskId,"isolated QA identity and criteria");
+        Reject(409,()=>Call(store,"ClaimCodeQa",project,q,"verified diff","PASS synthetic test"),"concurrent QA claim rejected");
+        return (RuntimeRunView)job.GetType().GetProperty("Run")!.GetValue(job)!;
+    }
+    var qaRun = TakeQa(queuedQa);
+    string Answer(string commitSha, params string[] defects) => JsonSerializer.Serialize(new
+        {commitSha, decision=defects.Length==0?"passed":"defect", checks=new[]{"replay input"}, defects});
+    Check(Complete(store,qaRun,Answer(waiting.CommitSha)).Status=="succeeded" &&
+        Complete(store,qaRun,Answer(waiting.CommitSha)).Status=="succeeded" && View(store,a)!.Qa!.Single().Status=="passed" &&
+        store.Snapshot().Messages.Count(m=>m.FromAgentId=="luis" && m.ToAgentId=="steve" && m.TaskId==a.Task)==1 &&
+        store.GetEngineeringTask(a.Task).TaskStatus=="review","one QA report to Steve, source still in review");
+    CodeQaView NextStage() => (CodeQaView)Call(store,"PendingAcceptance")!;
+    RuntimeRunView TakeStage(string employee, int stage)
+    {
+        var q=NextStage();
+        var claim=Call(store,"ClaimAcceptance",project,q,"verified diff")!;
+        var request=(AgentExecutionRequest)claim.GetType().GetProperty("Request")!.GetValue(claim)!;
+        var run=(RuntimeRunView)claim.GetType().GetProperty("Run")!.GetValue(claim)!;
+        Check(request.Agent.Id==employee && request.Acceptance?.Stage==stage &&
+            request.Acceptance.Source.CommitSha==q.CommitSha && request.Acceptance.Approvals.Length==stage-1 &&
+            store.Snapshot().Tasks.All(t=>t.Id!=run.TaskId),"one hidden acceptance task with prior evidence for "+employee);
+        Reject(409,()=>Call(store,"ClaimAcceptance",project,q,"verified diff"),"cannot double claim acceptance");
+        return run;
+    }
+    string Verdict(string commitSha,string decision) => JsonSerializer.Serialize(new {commitSha,decision,summary="Evaluated criteria."});
+    var pendingAcceptance=NextStage();
+    Reject(409,()=>Call(store,"ClaimAcceptance",project,pendingAcceptance,"diff"),"DEMO cannot accept");
+    Call(store,"WaitAcceptance",pendingAcceptance,"No binding");
+    Reject(409,()=>Call(store,"QueueAcceptance",a.Task,waiting.CommitSha),"no AI substitution");
+    Call(store,"BindLive","steve","claude-code-sonnet-v1");
+    Call(store,"BindLive","kitty","codex-cli-kitty-v1");
+    Call(store,"BindLive","sam","claude-code-sam-sonnet-v1");
+    Call(store,"QueueAcceptance",a.Task,waiting.CommitSha);
+    Call(store,"QueueAcceptance",a.Task,waiting.CommitSha);
+    foreach (var (employee,stage,status) in new[]{("steve",1,"approve"),("kitty",2,"approve"),("sam",3,"ready")})
+    {
+        var stageRun=TakeStage(employee,stage);
+        Check(Complete(store,stageRun,Verdict(waiting.CommitSha,status)).Status=="succeeded" &&
+            Complete(store,stageRun,Verdict(waiting.CommitSha,status)).Status=="succeeded" &&
+            View(store,a)!.Qa!.Single().Acceptance!.Last().Stage==Math.Min(stage+1,3),"single decision by "+employee);
+    }
+    Check(((CodeQaView)Call(store,"QueueAcceptance",a.Task,waiting.CommitSha)!).Acceptance is
+        [{Status:"approve"},{Status:"approve"},{Status:"ready"}] && Call(store,"PendingAcceptance")==null &&
+        store.GetEngineeringTask(a.Task).TaskStatus=="review","PM ready is idempotent and never merges");
+    using(var proof=OpenDb()) SqlReject(proof,"UPDATE engineering_code_acceptance SET status='queued' WHERE stage=3","terminal PM decision immutable");
+    CodeQaView MergeCandidate() => ((CodeQaView[])Call(store,"PendingMerges")!).Single();
+    var candidate=MergeCandidate();
+    Check(candidate.Merge?.Status=="pending" && !(bool)Call(store,"ConfirmMerge",project,candidate,baseCommit)!,
+        "PM grants reviewable work only, base SHA not merge evidence");
+    Check((bool)Call(store,"ObserveQaHead",queuedQa,baseCommit)! && !(bool)Call(store,"ObserveQaHead",queuedQa,baseCommit)! &&
+        View(store,a)!.Qa!.Single() is { ChangedHead:not null, Report.Decision:"passed" },"changed SHA invalidates current QA and preserves history");
+    Reject(409,()=>Call(store,"QueueCodeQa",a.Task,waiting.CommitSha),"stale acceptance never reused");
+    Check(!(bool)Call(store,"ReserveMerge",project,candidate)! &&
+        !(bool)Call(store,"ConfirmMerge",project,candidate,new string('6',40))!,"stale team decision cannot merge or close");
+    var automatic=Seed("foxy");
+    var automatedRun=Start(store,automatic).Run!;
+    Complete(store,automatedRun,proposal);
+    var uncommitted=View(store,automatic)!;
+    Reserve(store,uncommitted);
+    var appliedAuto=Finish(store,uncommitted,true);
+    Publish(appliedAuto);
+    var committedAuto=(EngineeringCodeView)Call(store,"RecordCodeCommit",project,appliedAuto,new string('1',40))!;
+    var auto=(EngineeringCodeView)Call(store,"FinishCodePublication",project,committedAuto,
+        new EngineeringPullRequestResult(true,45,"https://github.com/PlatonovLex/virtual-office/pull/45",null),true,true)!;
+    Check(auto.CorrectionEnabled && auto.Review?.Status=="queued","publish with review cycle carries exact grant");
+    Complete(store,Take(auto),"""{"decision":"changes_requested","summary":"Fix.","findings":["backend/Example.cs:1 lost required behavior."]}""");
+    Confirm(Post(View(store,automatic)!),111);
+    var fix=View(store,automatic)!;
+    Check(fix.Rounds is [{Status:"queued"}],"confirmed requested changes enqueue author without another click");
+    var job=Call(store,"ClaimCodeCorrection",project,fix)!;
+    var scoped=(AgentExecutionRequest)job.GetType().GetProperty("Request")!.GetValue(job)!;
+    Check(!scoped.EngineeringCodeContext!.Contains("example.js") && scoped.EngineeringCodeContext!.Contains("Example.cs"),
+        "explicit review path narrows the correction scope");
+    var taskRun=(RuntimeRunView)job.GetType().GetProperty("Run")!.GetValue(job)!;
+    Complete(store,taskRun,JsonSerializer.Serialize(new {changes=new[]{new {path=paths[0],content="class Verified {}\n"}}}));
+    Call(store,"ReserveCorrectionCommit",project,fix);
+    Call(store,"ReserveCorrectionPush",project,fix,new string('2',40));
+    var retest=(EngineeringCodeView)Call(store,"ConfirmCorrection",project,fix,new string('2',40))!;
+    Check(retest.Changes![0].Content.Contains("Verified"),"correction published");
+    var repeat=(string)typeof(GitHubPullRequestGateway).GetMethod("CodeReviewDiff",BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null,[retest.Baselines,retest.Changes])!;
+    var peerJob=Call(store,"ClaimCodeReview",project,retest.Review,repeat)!;
+    var peerRequest=(AgentExecutionRequest)peerJob.GetType().GetProperty("Request")!.GetValue(peerJob)!;
+    Check(peerRequest.EngineeringPrReview!.PriorHeadSha==auto.Publication!.CommitSha && peerRequest.EngineeringPrReview.PriorFindings!.Length==1,"re-review includes prior head and findings");
+    Complete(store,(RuntimeRunView)peerJob.GetType().GetProperty("Run")!.GetValue(peerJob)!,
+        """{"decision":"approve","summary":"Resolved.","findings":[]}""");
+    Confirm(Post(View(store,automatic)!),112);
+    Check(View(store,automatic)!.Rounds is [{Status:"commented"}] && Call(store,"PendingCodeCorrection") is null &&
+        store.GetEngineeringTask(automatic.Task).TaskStatus=="review","first clean review ends the cycle, still awaits QA");
+    var autoQa = View(store,automatic)!.Qa!.Single();
+    Check(autoQa.Status=="queued" && autoQa.CommitSha==View(store,automatic)!.Publication!.CommitSha,"clean re-review hands off new SHA");
+    Check(Complete(store,TakeQa(autoQa),Answer(autoQa.CommitSha,"sort incorrect")).Status=="succeeded" &&
+        View(store,automatic)!.Qa!.Single() is { Status:"defect",Report.Defects.Length:1 } &&
+        store.GetEngineeringTask(automatic.Task).TaskStatus=="review","defect reported, no automatic acceptance");
+    CodeQaView FreshQa(int number, char sha)
+    {
+        var fixture=Seed("victor");
+        Complete(store,Start(store,fixture).Run!,proposal);
+        var current=View(store,fixture)!;
+        Reserve(store,current);
+        var pending=PublishAndReview(Finish(store,current,true),number,sha);
+        Complete(store,Take(pending),"""{"decision":"approve","summary":"No findings.","findings":[]}""");
+        Confirm(Post(View(store,fixture)!),number+500);
+        return View(store,fixture)!.Qa!.Single();
+    }
+    Reject(409,()=>Call(store,"QueueAcceptance",a.Task,waiting.CommitSha),"stale QA cannot grant acceptance");
+    CodeQaView FinishTeam(int number,char sha)
+    {
+        var current=FreshQa(number,sha);
+        Complete(store,TakeQa(current),Answer(current.CommitSha));
+        foreach(var (employee,stage,decision) in new[]{("steve",1,"approve"),("kitty",2,"approve"),("sam",3,"ready")})
+            Check(Complete(store,TakeStage(employee,stage),Verdict(current.CommitSha,decision)).Status=="succeeded","accepted "+employee);
+        return MergeCandidate();
+    }
+    var merged=FinishTeam(101,'4');
+    Check((bool)Call(store,"WaitMerge",merged,"waiting for CI")! && !(bool)Call(store,"WaitMerge",merged,"waiting for CI")!,
+        "send blocker to Steve once");
+    Check((bool)Call(store,"ReserveMerge",project,merged)! && !(bool)Call(store,"ReserveMerge",project,merged)! &&
+        store.GetEngineeringTask(merged.TaskId).TaskStatus=="review","one reservation even under replay");
+    var mergeSha=new string('6',40);
+    Check((bool)Call(store,"ConfirmMerge",project,merged,mergeSha)! && !(bool)Call(store,"ConfirmMerge",project,merged,mergeSha)! &&
+        store.GetEngineeringTask(merged.TaskId).TaskStatus=="done" &&
+        store.Snapshot().Tasks.Single(t=>t.Id==merged.CardId) is {Status:"done",CodeQa.Merge.Status:"merged"} &&
+        store.Snapshot().Messages.Count(m=>m.FromAgentId=="sam" && m.ToAgentId=="kitty" && m.TaskId==merged.TaskId)==1 &&
+        !(bool)Call(store,"ObserveQaHead",merged,baseCommit)!,"confirmed result closes source and QA and informs Kitty once");
+    var sent=FinishTeam(102,'3');
+    Check((bool)Call(store,"ReserveMerge",project,sent)!,"simulate lost merge response");
+    using(var proof=OpenDb())
+    {
+        SqlReject(proof,"UPDATE engineering_code_merges SET status='pending' WHERE status='submitted'","no retry after PUT");
+        SqlReject(proof,"DELETE FROM engineering_code_merges","retain merge evidence");
+    }
+    var denied=FreshQa(95,'f');
+    Call(store,"AwaitQaChecks",denied);
+    Check(Call(store,"PendingCodeQa") is null,"CI wait throttles preflight without invoking Luis");
+    Complete(store,TakeQa(denied),Answer(denied.CommitSha));
+    Check(Complete(store,TakeStage("steve",1),Verdict(denied.CommitSha,"changes_requested")).Status=="succeeded" &&
+        Call(store,"PendingAcceptance")==null && store.Snapshot().Messages.Any(m=>m.TaskId==denied.TaskId && m.ToAgentId=="sam" && m.FromAgentId=="steve"),
+        "technical rejection stops product acceptance and informs Sam");
+    var staleQa=FreshQa(96,'9');
+    Complete(store,TakeQa(staleQa),Answer(staleQa.CommitSha));
+    var staleStage=TakeStage("steve",1);
+    Call(store,"ObserveQaHead",staleQa,baseCommit);
+    Check(Complete(store,staleStage,Verdict(staleQa.CommitSha,"approve")).Status=="failed" &&
+        Call(store,"PendingAcceptance")==null,"changed head while running blocks approval");
+    var invalidQa=FreshQa(97,'8');
+    Complete(store,TakeQa(invalidQa),Answer(invalidQa.CommitSha));
+    Check(Complete(store,TakeStage("steve",1),Verdict(invalidQa.CommitSha,"ready")).Status=="failed" &&
+        Call(store,"PendingAcceptance")==null,"Steve cannot issue PM decision");
+    var unfinished=FreshQa(98,'7');
+    Complete(store,TakeQa(unfinished),Answer(unfinished.CommitSha));
+    TakeStage("steve",1);
+    var wrong=FreshQa(93,'b');
+    Check(Complete(store,TakeQa(wrong),Answer(baseCommit)).Status=="failed" &&
+        store.Snapshot().Tasks.Single(t=>t.Id==wrong.CardId).CodeQa is { Status:"blocked",Report:null },
+        "wrong SHA in QA response fails closed");
+    var crash=FreshQa(94,'e');
+    TakeQa(crash);
+    var paused=Seed("victor");
+    var pausedRun=Start(store,paused).Run!;
+    Complete(store,pausedRun,proposal);
+    var pausedCode=View(store,paused)!;
+    Reserve(store,pausedCode);
+    var pendingPost=PublishAndReview(Finish(store,pausedCode,true),44,'d');
+    Complete(store,Take(pendingPost),"""{"decision":"approve","summary":"No findings.","findings":[]}""");
+    Post(View(store,paused)!);
+    using(var proof=OpenDb())
+    {
+        SqlReject(proof,"UPDATE engineering_code_reviews SET status='queued' WHERE pr_number=42","cannot replay terminal review");
+        SqlReject(proof,"DELETE FROM engineering_code_reviews WHERE pr_number=43","review history cannot be erased");
+    }
+    var inFlight=Start(store,publishing);
+    Complete(store,inFlight.Run!,proposal);
+    var another=View(store,publishing)!;
+    Reserve(store,another);
+    Publish(Finish(store,another,true));
     var stale = Start(store,interrupted);
     Check(stale.Run is not null && View(store,interrupted)!.Status=="proposing", "running proposal prepared for restart check");
     var broken = Start(store,partial);
@@ -120,6 +445,20 @@ using (var store = OpenStore())
 }
 using (var restarted = OpenStore())
 {
+    var submitted=((CodeQaView[])Call(restarted,"PendingMerges")!).Single();
+    Check(submitted.Merge?.Status=="submitted" && !(bool)Call(restarted,"ReserveMerge",project,submitted)! &&
+        (bool)Call(restarted,"ConfirmMerge",project,submitted,new string('2',40))! &&
+        ((CodeQaView[])Call(restarted,"PendingMerges")!).Length==0,"restart reconciles by readback only");
+    Check(restarted.Snapshot().Tasks.Any(t=>t.CodeQa is {PrNumber:98, Acceptance:[{Status:"blocked"}]}) &&
+        Call(restarted,"PendingAcceptance")==null,"restart interrupts acceptance without replay");
+    Check(restarted.Snapshot().Tasks.Count(t=>t.CodeQa is {PrNumber:94, Status:"blocked",Report:null})==1 &&
+        Call(restarted,"PendingCodeQa") is null && restarted.RuntimeRuns().Count(r=>r.AgentId=="luis")==10,
+        "restart interrupts QA without duplicate assignment or request");
+    Check(View(restarted,a)!.Qa!.Single() is { ChangedHead:not null, Report.Decision:"passed" },"historic QA preserved after restart");
+    Check(View(restarted,recovery)?.Review is {Status:"commented",ReviewId:23} && View(restarted,recovery)!.Rounds![0].PriorReview.ReviewId==17 && Call(restarted,"PendingCodeReview") is null,"confirmed review survives restart");
+    using(var proof=OpenDb()) Check((string?)Scalar(proof,"SELECT status FROM engineering_code_reviews WHERE pr_number=44")=="blocked","uncertain comment is never replayed");
+    Check(View(restarted,recovery) is { Recovered:true, Publication.Status:"published" }, "published recovered proposal survives restart");
+    Check(View(restarted,publishing)?.Publication?.Status=="blocked", "interrupted publication not retried");
     Check(View(restarted,a)!.Status=="applied" && View(restarted,a)!.Changes is {Length:2}, "applied evidence survives restart");
     Check(View(restarted,interrupted)!.Status=="blocked" && View(restarted,partial)!.Status=="blocked", "restart blocks running proposal and uncertain apply");
     Check(Start(restarted,interrupted).Run is null, "restart does not replay live provider");

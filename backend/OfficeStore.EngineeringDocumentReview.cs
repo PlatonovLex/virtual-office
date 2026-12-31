@@ -8,7 +8,7 @@ public sealed partial class OfficeStore
 {
     private const string EngineeringReviewInterrupted = "Инженерное ревью прервано; результат не подтверждён. Автоматического повтора нет.";
     private sealed record EngineeringReviewRow(EngineeringDocumentReviewView View, string? ReviewTaskId, string? WorkItemId,
-        EngineeringPrReviewView? Pr = null);
+        EngineeringPrReviewView? Pr = null, bool IsSource = false);
     private sealed record EngineeringReviewVerdict(string Decision, string Summary, string FindingsJson);
 
     private static EngineeringReviewRow? FindEngineeringDocumentReview(SqliteConnection connection, SqliteTransaction tx, string taskId)
@@ -31,7 +31,9 @@ public sealed partial class OfficeStore
         var taskId = Scalar(connection, tx, "SELECT task_id FROM engineering_document_reviews WHERE work_item_id=$work", ("$work", workItemId)) as string;
         if (taskId is not null) return FindEngineeringDocumentReview(connection, tx, taskId);
         taskId = Scalar(connection, tx, "SELECT task_id FROM engineering_pr_reviews WHERE work_item_id=$work", ("$work", workItemId)) as string;
-        return taskId is null ? null : FindEngineeringPrReview(connection, tx, taskId);
+        if (taskId is not null) return FindEngineeringPrReview(connection, tx, taskId);
+        taskId = Scalar(connection, tx, "SELECT task_id FROM engineering_code_reviews WHERE work_item_id=$work", ("$work", workItemId)) as string;
+        return taskId is null ? null : FindCodeReview(connection, tx, taskId);
     }
 
     internal string[] PendingEngineeringDocumentReviews()
@@ -160,7 +162,7 @@ public sealed partial class OfficeStore
     }
 
     private static ClaimedRun ClaimEngineeringReviewWork(SqliteConnection connection, SqliteTransaction tx,
-        string parentTaskId, string verifiedContent, bool prReview = false)
+        string parentTaskId, string verifiedContent, bool prReview = false, string? sourceCorrection = null)
     {
         // Both review routes use the pinned reviewer's own isolated lease, dedicated hidden task
         // and existing private session. No author assignment or work item changes.
@@ -169,14 +171,31 @@ public sealed partial class OfficeStore
             throw Conflict("The independent pinned reviewer is not available.");
         var parent = FindTask(connection, tx, parentTaskId);
         if (parent.AssigneeId != pair.AuthorId) throw Conflict("Engineering author assignment changed.");
-        var reviewTask = InsertTask(connection, tx, Guid.NewGuid().ToString("N"), parent.Title, parent.Description,
-            pair.ReviewerId, parent.Priority);
+        var employee = sourceCorrection is null ? pair.ReviewerId : pair.AuthorId;
+        var reviewTask = InsertTask(connection, tx, Guid.NewGuid().ToString("N"), parent.Title, sourceCorrection ?? parent.Description,
+            employee, parent.Priority);
         var now = Now();
         Execute(connection, tx, "UPDATE tasks SET status='in_progress',updated_at=$now WHERE id=$task",
             ("$now", now), ("$task", reviewTask.Id));
+        var (agent, run) = LeaseReviewCard(connection, tx, reviewTask, prReview);
+        var runId = run.Id;
+        var sessionRef = run.SessionRef;
+        var request = new AgentExecutionRequest(runId, 1, agent,
+            reviewTask with { Status = "in_progress", ProjectId = parent.ProjectId, WorkspaceState = parent.WorkspaceState },
+            ReadContext(connection, tx, agent.Id), sessionRef, IsConsultation: sourceCorrection is null,
+            EngineeringReviewContext: sourceCorrection is null ? verifiedContent : null,
+            EngineeringCodeContext: sourceCorrection is null ? null : verifiedContent);
+        return new(run, request);
+    }
+
+    private static (AgentView Agent, RuntimeRunView Run) LeaseReviewCard(SqliteConnection connection, SqliteTransaction tx,
+        TaskView reviewTask, bool prReview)
+    {
+        var employee = reviewTask.AssigneeId;
+        var now = Now();
         var workId = Guid.NewGuid().ToString("N");
         var runId = Guid.NewGuid().ToString("N");
-        var agent = ReadExecutionAgent(connection, tx, pair.ReviewerId, reviewTask.Id);
+        var agent = ReadExecutionAgent(connection, tx, employee, reviewTask.Id);
         var sessionRef = Scalar(connection, tx, "SELECT session_ref FROM agent_runtime_sessions WHERE agent_id=$agent AND runtime_id=$runtime",
             ("$agent", agent.Id), ("$runtime", agent.RuntimeId)) as string;
         var lease = DateTimeOffset.UtcNow.AddSeconds(prReview ? EngineeringPrReviewTiming.WorkLeaseSeconds : 120).ToString("O", CultureInfo.InvariantCulture);
@@ -191,10 +210,7 @@ public sealed partial class OfficeStore
             VALUES($run,$work,$task,$agent,$runtime,1,1,'running',$now,$session)
             """, ("$run", runId), ("$work", workId), ("$task", reviewTask.Id), ("$agent", agent.Id),
             ("$runtime", agent.RuntimeId), ("$now", now), ("$session", sessionRef));
-        var request = new AgentExecutionRequest(runId, 1, agent,
-            reviewTask with { Status = "in_progress", ProjectId = parent.ProjectId, WorkspaceState = parent.WorkspaceState },
-            ReadContext(connection, tx, agent.Id), sessionRef, IsConsultation: true, EngineeringReviewContext: verifiedContent);
-        return new(run, request);
+        return (agent,run);
     }
 
     internal EngineeringDocumentReviewView BlockPendingEngineeringDocumentReview(string taskId, EngineeringProject project,
@@ -229,6 +245,7 @@ public sealed partial class OfficeStore
         if (review.Status != "running" || review.RunId != run.Id || row.WorkItemId != run.WorkItemId || row.ReviewTaskId != run.TaskId ||
             run.AgentId != pair.ReviewerId || run.RuntimeId != pair.ReviewerRuntimeId || run.Attempt != 1 || run.Fence != 1 ||
             !EngineeringReviewerBound(connection, tx, pair) || (pair.IsPeer && row.Pr is null)) return false;
+        if (row.IsSource) return row.Pr is not null && MatchesCodeReview(connection, tx, row.Pr);
         var (task, fingerprint) = ReadEngineeringTask(connection, tx, review.TaskId);
         var document = RequireEngineeringDocument(connection, tx, review.TaskId);
         return (row.Pr is null || PrReviewMatchesPublication(connection, tx, row.Pr)) &&
@@ -282,7 +299,7 @@ public sealed partial class OfficeStore
     {
         if (row.Pr is not null)
         {
-            SaveEngineeringPrReviewVerdict(connection, tx, run, row.Pr, verdict);
+            SaveEngineeringPrReviewVerdict(connection, tx, run, row.Pr, verdict, row.IsSource);
             return;
         }
         var status = verdict.Decision == "approve" ? "approved" : "changes_requested";
@@ -311,7 +328,8 @@ public sealed partial class OfficeStore
         if (row is null || row.View.Status != "running") return;
         if (row.Pr is not null)
         {
-            BlockEngineeringPrReviewForWork(connection, tx, row.Pr, error);
+            if (row.IsSource) StopCodeReview(connection, tx, row.Pr, error);
+            else BlockEngineeringPrReviewForWork(connection, tx, row.Pr, error);
             return;
         }
         Execute(connection, tx, "UPDATE engineering_document_reviews SET status='blocked',error=$error,updated_at=$now WHERE task_id=$task AND status='running'",

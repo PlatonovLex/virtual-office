@@ -174,4 +174,111 @@ Check(Git(copy, "ls-files", "--stage", "-z") == indexBefore && Git(copy, "rev-pa
 Check(Git(source, "status", "--porcelain=v1", "-z") == "" && File.ReadAllText(Path.Combine(source, sourcePath)) == original &&
     !File.Exists(Path.Combine(source, newPath)), "source unchanged; no replay or publication");
 Check(!(await gateway.ApplyAsync(project, task, baseline, changes, default)).Success, "post-apply replay refused at filesystem boundary");
-Console.WriteLine($"PASS {pass} scoped code checks; local Git fixtures only; no model, clone/remote, build/test execution of model code, proposed-code commit/push, or production mutation.");
+
+// The publication contract commits synthetic source only to this disposable copy.
+// No successful push is reachable here, even if GitHub credentials exist.
+var git = new GitRepositoryGateway(configuration);
+var author = task with { AssigneeId = "foxy", WorkspaceAssigneeId = "foxy", TaskStatus = "in_progress" };
+Check(!gateway.PublicationEnabled, "code publication opt-in defaults off");
+Check(!(await git.CommitCodeForPublicationAsync(project, task, data, baseline, changes, default)).Success &&
+    !(await git.CommitCodeForPublicationAsync(project with { RemoteUrl = "https://example.invalid/app" }, author, data, baseline, changes, default)).Success &&
+    !(await git.CommitCodeForPublicationAsync(project, author, data, baseline, [changes[0] with { Sha256 = Sha(add) }], default)).Success,
+    "wrong task status, project remote and invalid proposal cannot write");
+Write(copy, sourcePath, "// tamper\n");
+Check(!(await git.CommitCodeForPublicationAsync(project, author, data, baseline, changes, default)).Success &&
+    Git(copy, "ls-files", "--stage", "-z") == indexBefore && Git(copy, "rev-parse", "HEAD").Trim() == pin, "tampered scoped bytes refused before staging");
+Write(copy, sourcePath, replacement);
+Write(copy, "frontend/unrelated.js", "extra\n");
+Check(!(await git.CommitCodeForPublicationAsync(project, author, data, baseline, changes, default)).Success &&
+    Git(copy, "ls-files", "--stage", "-z") == indexBefore, "unrelated task delta refused before staging");
+File.Delete(Path.Combine(copy, "frontend", "unrelated.js"));
+Write(source, sourcePath, "changed in source\n");
+Check(!(await git.CommitCodeForPublicationAsync(project, author, data, baseline, changes, default)).Success, "scoped source drift blocks publication");
+Write(source, sourcePath, original);
+Write(source, "frontend/other.js", "// unrelated local edits\n");
+var committed = await git.CommitCodeForPublicationAsync(project, author, data, baseline, changes, default);
+Check(committed.Success && committed.CommitSha is { Length: 40 } && committed.CommitSha != pin,
+    "pinned multi-file Git commit with unrelated unstaged source edits: " + committed.Error);
+var commit = committed.CommitSha!;
+Check(Git(copy, "rev-list", "--parents", "-n", "1", "HEAD").Trim() == commit + " " + pin &&
+    Git(copy, "rev-parse", "main").Trim() == pin && Git(copy, "symbolic-ref", "--short", "HEAD").Trim() == branch &&
+    Git(copy, "status", "--porcelain=v1", "-z") == "" &&
+    Git(copy, "diff", "--name-status", "--no-renames", "-z", pin, commit) == "M\0" + sourcePath + "\0A\0" + newPath + "\0",
+    "single parent, reserved ref only, clean Git state and exact paths");
+Check(Git(copy, "show", "--no-notes", "-s", "--format=%an|%ae|%cn|%ce", commit).Trim() ==
+    "Foxy (Virtual Office)|foxy@virtual-office.invalid|Foxy (Virtual Office)|foxy@virtual-office.invalid" &&
+    Git(copy, "show", commit + ":" + sourcePath) == replacement && Git(copy, "show", commit + ":" + newPath) == add &&
+    Git(copy, "show", commit + ":frontend/other.js") == "const unchanged = true;\n", "controlled identity and exact committed bytes, no source drift included");
+Check(Git(source, "rev-parse", "HEAD").Trim() == pin && Git(source, "ls-files", "--stage", "-z") == indexBefore &&
+    File.ReadAllText(Path.Combine(source, "frontend", "other.js")) == "// unrelated local edits\n" &&
+    !File.Exists(Path.Combine(source, newPath)), "source checkout, local edits and index preserved");
+Check(!(await git.CommitCodeForPublicationAsync(project, author, data, baseline, changes, default)).Success &&
+    Git(copy, "rev-parse", "HEAD").Trim() == commit, "replay does not commit again");
+Check((await git.PushCodePublicationAsync(project, author, data, baseline, changes, pin, default)).Error == "code_publication_invalid_evidence",
+    "pushing main refused before any transport");
+
+// Correction history is local only. Every PushRevisionAsync below must reject
+// its arguments before network access. No valid credentials or live refs are used.
+var enabled = Configuration(true, true, true);
+enabled["VirtualOffice:Engineering:AllowScopedCodePublication"] = "true";
+var revisions = new EngineeringCodeGateway(enabled, git, data);
+EngineeringCodeView Version(EngineeringCodeChange[] delta, string? head = null) =>
+    new(taskId, "fixture", workspaceId, "run", "applied", baseline, delta, OfficeStore.CodeHash(baseline, delta),
+        null, "created", "updated", "applied", "foxy", "victor",
+        Publication: head is null ? null : new("published", head, 11, "https://github.com/PlatonovLex/virtual-office/pull/11", null));
+var current = Version(changes, commit);
+const string correction = "export const value = 4;\n";
+var next = Version([changes[0] with { Content = correction, Sha256 = Sha(correction) }, changes[1]]);
+Check(!(await gateway.ReviseAsync(project, author, current, next, [commit], default)).Success &&
+    !(await gateway.PushRevisionAsync(project, author, next, [commit], pin, default)).Success,
+    "revision needs explicit code publication opt-in");
+foreach (string[] history in new string[][] { [], [pin], [commit, commit], ["main"], [new('a',40), new('b',40), new('c',40), commit] })
+    Check(!(await revisions.ReviseAsync(project, author, current, next, history, default)).Success,
+        "empty, invalid, duplicated and excessive revision chains blocked");
+foreach (var invalid in new[] {next with { WorkspaceId = "other" }, next with { TaskId = "foreign" },
+    next with { ReviewerId = "foxy" }, next with { AuthorId = "victor" }, next with { ProposalSha256 = Sha("mismatch") },
+    next with { Publication = current.Publication }, next with { Status = "proposal_ready" },
+    Version(changes), Version([next.Changes![0]]), Version([changes[0] with { Content = add, Sha256 = Sha(correction) }, changes[1]])})
+    Check(!(await revisions.ReviseAsync(project, author, current, invalid, [commit], default)).Success,
+        "wrong identity, stale evidence, no-op and partial cumulative revision blocked");
+Check(!(await revisions.ReviseAsync(project, author, current, next, [new('b',40),commit], default)).Success &&
+    !(await revisions.ReviseAsync(project, author, current with { ProposalSha256 = Sha("tamper") }, next, [commit], default)).Success &&
+    Git(copy, "rev-parse", "HEAD").Trim() == commit && Git(copy,"status","--porcelain=v1","-z") == "",
+    "history cannot invent an earlier commit or replace the prior digest");
+Write(copy, sourcePath, "unapproved edited bytes\n");
+Check(!(await revisions.ReviseAsync(project, author, current, next, [commit], default)).Success &&
+    File.ReadAllText(Path.Combine(copy, sourcePath)) == "unapproved edited bytes\n" &&
+    Git(copy, "rev-parse", "HEAD").Trim() == commit, "dirty workspace blocks correction without overwriting edits");
+Write(copy, sourcePath, replacement);
+Check(!(await revisions.PushRevisionAsync(project, author, next, [commit], commit, default)).Success &&
+    !(await revisions.PushRevisionAsync(project, author, next, [commit], pin, default)).Success &&
+    !(await revisions.PushRevisionAsync(project with { RemoteUrl = "https://example.invalid/app" }, author, next,
+        [commit], new('a',40), default)).Success, "revision rejects prior SHA, main and unregistered remote without network");
+
+var lineage = new List<string> { commit };
+for (var round = 1; round <= 3; round++)
+{
+    var prior = lineage[^1];
+    var revised = await revisions.ReviseAsync(project, author, current, next, lineage.ToArray(), default);
+    Check(revised.Success && revised.CommitSha is { Length: 40 } && !lineage.Contains(revised.CommitSha) &&
+        Git(copy, "rev-list", "--parents", "-n", "1", "HEAD").Trim() == revised.CommitSha + " " + prior &&
+        Git(copy, "symbolic-ref", "--short", "HEAD").Trim() == branch && Git(copy, "rev-parse", "main").Trim() == pin &&
+        Git(copy, "status", "--porcelain=v1", "-z") == "", $"revision {round} made one clean direct child: " + revised.Error);
+    Check(Git(copy, "show", "-s", "--format=%an|%cn|%s", "HEAD").Trim() ==
+        "Foxy (Virtual Office)|Foxy (Virtual Office)|fix: address peer review for Virtual Office task " + taskId &&
+        Git(copy, "diff", "--name-only", "-z", prior, "HEAD") == (round == 1 ? sourcePath : newPath) + "\0" &&
+        next.Changes!.All(file => Git(copy,"show","HEAD:"+file.Path)==file.Content) &&
+        Git(copy, "diff", "--name-status", "--no-renames", "-z", pin, "HEAD") == "M\0" + sourcePath + "\0A\0" + newPath + "\0",
+        $"round {round} keeps original author, exact delta and cumulative changes including the added file");
+    lineage.Add(revised.CommitSha!);
+    current = Version(next.Changes!, revised.CommitSha);
+    var updatedHelper = $"export const helper = () => {round+10};\n";
+    next = Version([current.Changes![0], current.Changes[1] with { Content = updatedHelper, Sha256 = Sha(updatedHelper) }]);
+}
+Check(!(await revisions.ReviseAsync(project, author, current, next, lineage.ToArray(), default)).Success &&
+    Git(copy, "rev-parse", "HEAD").Trim() == lineage[^1] && Git(source, "rev-parse", "HEAD").Trim() == pin &&
+    Git(source, "ls-files", "--stage", "-z") == indexBefore &&
+    File.ReadAllText(Path.Combine(source, "frontend", "other.js")) == "// unrelated local edits\n" &&
+    File.ReadAllText(Path.Combine(source, sourcePath)) == original && !File.Exists(Path.Combine(source, newPath)),
+    "fourth revision blocked and source commit, index, original bytes and local edits preserved");
+Console.WriteLine($"PASS {pass} scoped code checks; local Git fixtures only; no model, clone/remote, execution of proposed code, push, or production mutation.");

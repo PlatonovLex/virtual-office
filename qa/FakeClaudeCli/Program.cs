@@ -48,7 +48,8 @@ if (prompt.StartsWith("ENGINEERING_SCOPED_CODE_PROPOSAL_V1\n", StringComparison.
         Console.WriteLine(JsonSerializer.Serialize(new { type = "item.completed", item = new { type = "agent_message", text = output } }));
         Console.WriteLine(JsonSerializer.Serialize(new { type = "turn.completed", usage = new { input_tokens = 12, output_tokens = 7, cached_input_tokens = 2 } }));
     }
-    else Console.WriteLine(JsonSerializer.Serialize(new { type = "result", subtype = "success", is_error = false, result = output, session_id = codeSession, num_turns = 1,
+    // Real Foxy returned the entire JSON object inside one Markdown block.
+    else Console.WriteLine(JsonSerializer.Serialize(new { type = "result", subtype = "success", is_error = false, result = "```json\n" + output + "\n```", session_id = codeSession, num_turns = 1,
         usage = new { input_tokens = 12, output_tokens = 7, cache_creation_input_tokens = 0, cache_read_input_tokens = 0 } }));
     return 0;
 }
@@ -137,8 +138,11 @@ if (args.FirstOrDefault() == "exec")
     }
     Emit(new { type = "item.completed", item = new { id = "m1", type = "agent_message",
         text = responseText } });
-    Emit(new { type = "turn.completed", usage = new { input_tokens = 11, cached_input_tokens = 4,
-        output_tokens = 5, reasoning_output_tokens = 2 } });
+    // The native CLI returns cumulative session counters, including on resume.
+    var turns = File.ReadLines(Path.Combine(AppContext.BaseDirectory,"codex-fixture.ndjson"))
+        .Count(line => line.Contains(thread,StringComparison.Ordinal));
+    Emit(new { type = "turn.completed", usage = new { input_tokens = 11*turns, cached_input_tokens = 4*turns,
+        output_tokens = 5*turns, reasoning_output_tokens = 2*turns } });
     return 0;
 }
 string? Value(string key)

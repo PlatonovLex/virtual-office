@@ -8,8 +8,8 @@ const app = await readFile(new URL('../app.js', import.meta.url), 'utf8');
 const ids = [...source.matchAll(/byId\('([^']+)'\)/g)].map(match => match[1]);
 for (const id of ids) assert.equal(html.split('id="' + id + '"').length, 2, id);
 assert.match(html, /src="team-work\.js"/);
-assert.match(app, /!t\.teamWorkId&&!enqueued\.has/);
-assert.match(app, /dropdown\.disabled=Boolean\(task\.teamWorkId\)/);
+assert.match(app, /!t\.teamWorkId&&!t\.codeQa&&!enqueued\.has/);
+assert.match(app, /dropdown\.disabled=Boolean\(task\.teamWorkId\|\|task\.codeQa\)/);
 assert.doesNotMatch(source, /\b(?:localStorage|sessionStorage|innerHTML|insertAdjacentHTML|eval)\b/);
 
 class Element {

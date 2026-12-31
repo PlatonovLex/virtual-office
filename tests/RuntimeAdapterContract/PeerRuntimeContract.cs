@@ -45,6 +45,35 @@ internal static class PeerRuntimeContract
             var victorReviewer = vic with { EngineeringPrReview = Identity("foxy"), EngineeringReviewContext = "# Actual exact document", IsConsultation = true };
             int Timeout(IAgentExecutionAdapter adapter, AgentExecutionRequest request) => (int)adapter.GetType().GetMethod("ExecutionTimeoutSeconds", BindingFlags.Instance|BindingFlags.NonPublic)!.Invoke(adapter,[request])!;
             string Prompt(IAgentExecutionAdapter adapter, AgentExecutionRequest request) => (string)adapter.GetType().GetMethod("BuildPrompt",BindingFlags.Static|BindingFlags.NonPublic)!.Invoke(null,[request])!;
+            config["VirtualOffice:LuisCodex:Enabled"]="true";
+            config["VirtualOffice:LuisCodex:Executable"]=Environment.ProcessPath;
+            config["VirtualOffice:LuisCodex:WorkingDirectory"]=Dir("luis-workspace");
+            config["VirtualOffice:LuisCodex:Home"]=victorHome;
+            Check(CodexCliRuntimeAdapter.TryCreate(config,luis:true) is null,"Luis cannot share Victor's home");
+            var luisHome = Dir("luis-home");
+            config["VirtualOffice:LuisCodex:Home"]=luisHome;
+            Check(CodexCliRuntimeAdapter.TryCreate(config,luis:true) is null,"no QA adapter until separate login");
+            File.WriteAllText(Path.Combine(luisHome,"auth.json"),"fixture-only");
+            var luis = CodexCliRuntimeAdapter.TryCreate(config,luis:true)!;
+            var own = Request("luis",luis);
+            var qa = own with { Agent=own.Agent with { Role="QA Engineer" },
+                CodeQa=new("task",new string('a',40),"PR #2","parent","scope","criteria","diff","PASS test") };
+            Check(luis.Id=="codex-cli-luis-v1" && Prompt(luis,qa).Contains("PASS test") &&
+                !Prompt(luis,qa).Contains("PRIVATE-HISTORY") && Prompt(luis,own).Contains("Луис") &&
+                (await victor.ExecuteAsync(vic with { CodeQa=qa.CodeQa },default)).Outcome=="failed" &&
+                (await luis.ExecuteAsync(qa with { IsOwnerChat=true },default)).Outcome=="failed","pinned QA, private history isolated");
+            var report = new CodeQaReport(qa.CodeQa!.CommitSha,"passed",["Verified coverage"],[]);
+            foreach(var stage in new[]{1,2,3})
+            {
+                var req = new AcceptanceRequest(stage,qa.CodeQa,"victor","LGTM",[],report,
+                    Enumerable.Repeat("approved",stage-1).ToArray());
+                var prompt=stage==2 ? Prompt(victor,vic with {Acceptance=req}) : Prompt(foxy,fox with {Acceptance=req});
+                Check(prompt.Contains("Verified coverage") && !prompt.Contains("PRIVATE-HISTORY") &&
+                    prompt.Contains(stage==3 ? "ready" : "changes_requested") &&
+                    (await victor.ExecuteAsync(vic with {Acceptance=req},default)).Outcome=="failed" &&
+                    (await foxy.ExecuteAsync(fox with {Acceptance=req},default)).Outcome=="failed",
+                    "acceptance excludes history and developer substitution, stage "+stage);
+            }
             var proposalPrompt = Prompt(foxy,foxyProposal); var revisionPrompt = Prompt(foxy,foxyRevision);
             Check(proposalPrompt.Contains("FOXY_ENGINEERING_DOCUMENT_PROPOSAL_V1") && proposalPrompt.Contains("GATEWAY-VERIFIED-CONTEXT") && !proposalPrompt.Contains("PRIVATE-HISTORY"), "Foxy proposal uses selected data only");
             Check(revisionPrompt.Contains("FOXY_ENGINEERING_DOCUMENT_REVISION_V1") && revisionPrompt.Contains("VERIFIED-FINDINGS") && !revisionPrompt.Contains("private-title") && !revisionPrompt.Contains("PRIVATE-HISTORY"), "Foxy correction receives verified previous document/findings only");
@@ -118,6 +147,20 @@ internal static class PeerRuntimeContract
             Check(FoxyCode(code) is { Outcome:"succeeded", Output:var fc, Usage.TotalTokens:11 } && fc==code &&
                 VictorCode(code) is { Outcome:"succeeded", Output:var vc, Usage.TotalTokens:12 } && vc==code,
                 "both scoped-author transports preserve complete multi-file output and provider usage/session");
+            static string Wrap(string json, string newline = "\n") => "```json" + newline + json + newline + "```";
+            foreach (var wrapped in new[] { Wrap(code), " \r\n" + Wrap(code, "\r\n") + "\r\n" })
+                Check(FoxyCode(wrapped) is { Outcome:"succeeded", Output:var foxyJson, Usage.TotalTokens:11 } && foxyJson == code &&
+                    VictorCode(wrapped) is { Outcome:"succeeded", Output:var victorJson, Usage.TotalTokens:12 } && victorJson == code,
+                    "one whole JSON block is unwrapped before store validation, without changing source or usage");
+            var embedded = Code(codePath, "// ```json\nexport const format = '```';\r\n");
+            Check(FoxyCode(Wrap(embedded)).Output == embedded && VictorCode(Wrap(embedded)).Output == embedded,
+                "literal delimiters in source strings are data");
+            foreach (var malformed in new[] { "intro\n"+Wrap(code), Wrap(code)+"\nextra", Wrap(code)+"\n"+Wrap(code),
+                Wrap(Wrap(code)), "```json\n"+code, "```json\n```", "```js\n"+code+"\n```", Wrap(code+code),
+                Wrap(Code(secondPath,"// "+session)), Wrap(Code("frontend/other.js","other")),
+                Wrap(Code(codePath,new string('A',12001))), Wrap(Code(codePath,beforeText)), Wrap(code)+new string(' ',80000) })
+                Check(FoxyCode(malformed).Outcome=="failed" && VictorCode(malformed).Outcome=="failed",
+                    "no prose, fragment extraction, nested blocks, excess bytes, private handles, no-op or scope expansion");
             var longEscapedCode=Code(codePath,"// "+new string('\u0436',8000)+"\n");
             Check(longEscapedCode.Length>14_000 && FoxyCode(longEscapedCode).Output==longEscapedCode && VictorCode(longEscapedCode).Output==longEscapedCode,
                 "scoped source payload may exceed old Markdown JSON transport limit without clipping");
@@ -143,6 +186,82 @@ internal static class PeerRuntimeContract
             Check(((AgentExecutionResult)parseCodexCode.Invoke(null,[duplicateResponse,"",0,session,codeContext])!).Outcome=="failed" &&
                 ((AgentExecutionResult)parseClaudeCode.Invoke(null,[Claude(code).Replace("\"num_turns\":1","\"num_turns\":2"),"",0,session,"foxy",codeContext])!).Outcome=="failed",
                 "scoped code rejects multiple model answers or turns");
+
+            // Source reviews use a distinct, verified snapshot and the original provider slots.
+            const BindingFlags hiddenStatic = BindingFlags.Static | BindingFlags.NonPublic;
+            var protocol = typeof(AgentExecutionRequest).Assembly.GetType("VirtualOffice.Api.CodeReviewProtocol")!;
+            var buildEvidence = protocol.GetMethod("BuildContext",hiddenStatic)!;
+            bool ValidEvidence(string? value) => (bool)protocol.GetMethod("ValidContext",hiddenStatic)!.Invoke(null,[value])!;
+            var diffMethod = typeof(GitHubPullRequestGateway).GetMethod("CodeReviewDiff",hiddenStatic)!;
+            string Hash(string value) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(value))).ToLowerInvariant();
+            const string afterText="export const answer = 42;\n";
+            const string newFile="internal static class ScopedCodeTest {}\n";
+            var scope = baseline.Append(new EngineeringCodeBaseline("frontend/unused.js",Hash("unused text"),"unused text")).ToArray();
+            EngineeringCodeChange[] replacements = [new(codePath,beforeHash,afterText,Hash(afterText)),new(secondPath,null,newFile,Hash(newFile))];
+            var patch = (string)diffMethod.Invoke(null,[scope,replacements])!;
+            foreach (var (adapter, req) in new (IAgentExecutionAdapter,AgentExecutionRequest)[] { (foxy,foxyReviewer), (victor,victorReviewer) })
+            {
+                var pr = req.EngineeringPrReview! with { IsCodeReview = true };
+                var publication = new EngineeringCodePublication("published",pr.HeadSha,pr.Number,
+                    "https://github.com/PlatonovLex/virtual-office/pull/42",null);
+                var published = new EngineeringCodeView("task","client","workspace","run","applied",scope,replacements,
+                    new string('f',64),null,"created","updated","applied",pr.AuthorId!,req.Agent.Id,Publication:publication);
+                var evidence = (string)buildEvidence.Invoke(null,[published,patch])!;
+                var sourceRequest = req with { EngineeringPrReview = pr, EngineeringReviewContext = evidence };
+                var prompt = Prompt(adapter, sourceRequest);
+                Check(ValidEvidence(evidence) && Timeout(adapter,sourceRequest)==240 &&
+                    prompt.Contains("ENGINEERING_GITHUB_CODE_REVIEW_V1") && prompt.Contains(evidence) &&
+                    prompt.Contains(pr.HeadSha) && prompt.Contains(pr.BaseSha) && prompt.Contains("private-title") &&
+                    prompt.Contains("private-owner-description") && prompt.Contains("answer = 41;") && prompt.Contains("answer = 42;") &&
+                    prompt.Contains("--- /dev/null") && prompt.Contains("changes_requested") && prompt.Contains("3500") &&
+                    !prompt.Contains("docs/github-publishing-policy.md") && !prompt.Contains("unused text") &&
+                    !prompt.Contains(session) && !prompt.Contains("PRIVATE-HISTORY") && !prompt.Contains("private-instructions"),
+                    "exact changed sources, diff and task without unrelated history: "+req.Agent.Id);
+                var rerun = sourceRequest with { EngineeringPrReview = pr with { PriorHeadSha=new string('c',40), PriorFindings=["Prior defect"] } };
+                Check(Prompt(adapter,rerun).Contains("Prior defect"),"source re-review receives prior finding: "+req.Agent.Id);
+                foreach(var invalid in new[] { sourceRequest with { EngineeringPrReview=pr with { Number=7 } },
+                    sourceRequest with { EngineeringPrReview=pr with { HeadSha=new string('c',40) } },
+                    sourceRequest with { EngineeringPrReview=pr with { AuthorId=req.Agent.Id } },
+                    sourceRequest with { EngineeringPrReview=pr with { AuthorId=null } },
+                    sourceRequest with { EngineeringReviewContext="# Some document" },
+                    sourceRequest with { EngineeringReviewContext=evidence.Replace("+export const","+malformed") },
+                    sourceRequest with { Task=req.Task with { WorkspaceState="blocked" } },
+                    sourceRequest with { IsOwnerChat=true }, sourceRequest with { IsConsultation=false },
+                    sourceRequest with { Context=req.Context with { ContextId="foreign" } },
+                    sourceRequest with { EngineeringDocumentContext="mixed" }, sourceRequest with { EngineeringCodeContext=codeContext } })
+                    if(Timeout(adapter,invalid)==240) throw new Exception("Source review admitted mismatched data");
+                Check((await adapter.ExecuteAsync(sourceRequest with { EngineeringPrReview=pr with { AuthorId=req.Agent.Id } },default)).Outcome=="failed" &&
+                    !ValidEvidence(evidence.Replace("+export const","+malformed")) && !ValidEvidence(evidence.Replace(beforeHash,Hash("wrong data"))) &&
+                    !ValidEvidence(evidence.Replace(codePath,"frontend/../bad.js")) && !ValidEvidence(evidence[..^1]+",\"diff\":\"extra\"}") &&
+                    !ValidEvidence(evidence[..^1]+",\"surplus\":true}") && !ValidEvidence(new string('x',160001)),
+                    "source review rejects author mismatch, tamper, path traversal, extra JSON and oversize: "+req.Agent.Id);
+            }
+            var parseFoxySource = typeof(ClaudeCodeRuntimeAdapter).GetMethod("ParseCodeReviewResult",hiddenStatic)!;
+            var parseVictorSource = typeof(CodexCliRuntimeAdapter).GetMethod("ParseCodeReview",hiddenStatic)!;
+            AgentExecutionResult FoxySource(string text, string employee="foxy") =>
+                (AgentExecutionResult)parseFoxySource.Invoke(null,[Claude(text),"",0,session,employee,true])!;
+            AgentExecutionResult VictorSource(string text,string kind="agent_message") =>
+                (AgentExecutionResult)parseVictorSource.Invoke(null,[Codex(text,kind),"",0,session])!;
+            var wrappedVerdict = "```json\r\n"+good+"\r\n```";
+            foreach (var transport in new[] {good,wrappedVerdict,wrappedVerdict.Replace("\r\n","\n")})
+                Check(FoxySource(transport) is { Outcome:"succeeded", Output:var fResult, Usage.TotalTokens:11 } && fResult==good &&
+                    VictorSource(transport) is { Outcome:"succeeded", Output:var vResult, Usage.TotalTokens:12 } && vResult==good,
+                    "source peer transports preserve exact JSON and usage");
+            foreach (var malformed in new[] { "preamble "+wrappedVerdict, wrappedVerdict+" suffix", wrappedVerdict+wrappedVerdict,
+                wrappedVerdict[..^1],wrappedVerdict.Replace("json",""),wrappedVerdict.Replace("Specific defect",session),
+                wrappedVerdict.Replace("Specific defect",session.Replace("-","")),wrappedVerdict.Replace("changes_requested","approve") })
+                if(FoxySource(malformed).Outcome!="failed" || VictorSource(malformed).Outcome!="failed")
+                    throw new Exception("Ambiguous source review accepted");
+            Check(FoxySource(good,"steve").Outcome=="failed" && VictorSource(good,"command_execution").Outcome=="failed" &&
+                FoxyReview(wrappedVerdict).Outcome=="failed" && VictorReview(wrappedVerdict).Outcome=="failed",
+                "code output wrapper is scoped to peers and tool-free source reviews, document checks unchanged");
+            AgentExecutionResult FoxySourceMetadata(string raw) =>
+                (AgentExecutionResult)parseFoxySource.Invoke(null,[raw,"",0,session,"foxy",true])!;
+            var withToolUsage = Claude(good).Replace("\"usage\":{","\"permission_denials\":[],\"usage\":{\"server_tool_use\":{\"web_search_requests\":0},");
+            Check(FoxySourceMetadata(withToolUsage).Outcome=="succeeded" &&
+                FoxySourceMetadata(withToolUsage.Replace("\"web_search_requests\":0","\"web_search_requests\":1")) is { Outcome:"failed", Usage.TotalTokens:11 } &&
+                FoxySourceMetadata(withToolUsage.Replace("\"permission_denials\":[]","\"permission_denials\":[{}]")).Outcome=="failed",
+                "Claude source review rejects server tool usage or denied tools and preserves usage evidence");
         }
         finally
         {

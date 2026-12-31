@@ -25,7 +25,7 @@ function Write-State([string]$state, [string]$message) {
 function Read-Json([string]$file) { if (Test-Path -LiteralPath $file -PathType Leaf) { Get-Content -LiteralPath $file -Raw | ConvertFrom-Json } }
 function Get-SourceDigest {
     # Backend source is currently flat. Include schema, project and SDK pin, not runtime data.
-    $files = @(Get-ChildItem -LiteralPath $backend -File | Where-Object { $_.Extension -in @('.cs','.csproj','.sql') } | Sort-Object Name)
+    $files = @(Get-ChildItem -LiteralPath $backend -File | Where-Object { $_.Extension -in @('.cs','.csproj','.sql','.mjs') } | Sort-Object Name)
     $files += Get-Item -LiteralPath (Join-Path $root 'global.json')
     $body = ($files | ForEach-Object { $_.Name + ':' + (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash }) -join ';'
     $sha = [Security.Cryptography.SHA256]::Create()
@@ -122,6 +122,10 @@ try {
     catch { $env:VirtualOffice__KittyCodex__Enabled = 'false'; Write-Warning 'Optional Kitty slot could not be prepared. Anna remains available.' }
     try { & (Join-Path $PSScriptRoot 'Configure-Codex.ps1') -Victor }
     catch { $env:VirtualOffice__VictorCodex__Enabled = 'false'; Write-Warning 'Optional Victor slot could not be prepared. Anna and Kitty remain unchanged.' }
+    try { & (Join-Path $PSScriptRoot 'Configure-Codex.ps1') -Luis }
+    catch { $env:VirtualOffice__LuisCodex__Enabled = 'false'; Write-Warning 'Optional Luis slot unavailable.' }
+    $node = Get-Command node.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($node) { $env:VirtualOffice__QaNode = $node.Source }
     # Configure-Codex is dot-sourced and uses its own $exe variable; restore the backend path.
     $exe = Get-ReleaseExe $instance
     $env:ASPNETCORE_URLS=$base
@@ -216,11 +220,12 @@ try {
     Assert-Providers $newRuntime
     $kittyReady = @($newRuntime.providers | Where-Object { $_.id -eq 'codex-cli-kitty-v1' -and $_.available -eq $true }).Count -eq 1
     $samReady = @($newRuntime.providers | Where-Object { $_.id -eq 'claude-code-sam-sonnet-v1' -and $_.available -eq $true }).Count -eq 1
+    $luisReady = @($newRuntime.providers | Where-Object { $_.id -eq 'codex-cli-luis-v1' -and $_.available -eq $true }).Count -eq 1
     $victorReady = @($newRuntime.providers | Where-Object { $_.id -eq 'codex-cli-victor-v1' -and $_.available -eq $true }).Count -eq 1
     $foxyReady = @($newRuntime.providers | Where-Object { $_.id -eq 'claude-code-foxy-sonnet-v1' -and $_.available -eq $true }).Count -eq 1
     [IO.File]::WriteAllText($activePath,(@{instance=$instance;pid=$child.Id;exe=$exe;startedAt=(Get-Date).ToString('o')}|ConvertTo-Json -Compress),$encoding)
     $phase='ready'
-    Write-State 'ready' "Virtual Office $($newHealth.build) is serving port 5187. PID $($child.Id). Steve/Anna adapters available. Kitty configured: $kittyReady; Sam configured: $samReady; Victor configured: $victorReady; Foxy configured: $foxyReady."
+    Write-State 'ready' "Virtual Office $($newHealth.build) is serving port 5187. PID $($child.Id). Steve/Anna adapters available. Kitty configured: $kittyReady; Sam configured: $samReady; Victor configured: $victorReady; Foxy configured: $foxyReady. Luis configured: $luisReady."
     # The prepared build is consumed; next restart must create a new marker/release.
     if (Test-Path -LiteralPath $preparedPath) { Remove-Item -LiteralPath $preparedPath }
 } catch {
