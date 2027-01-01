@@ -20,6 +20,7 @@ command = [
     # Runner bootstrap enters the namespaces before dropping all capabilities.
     "/usr/bin/sudo", "-n", "/usr/bin/bwrap", "--unshare-net", "--unshare-ipc",
     "--unshare-pid", "--unshare-uts", "--new-session", "--die-with-parent", "--ro-bind", "/usr/bin/setpriv", "/drop",
+    "--cap-add", "CAP_SETUID", "--cap-add", "CAP_SETGID", "--cap-add", "CAP_SETPCAP",
     "--clearenv", "--ro-bind", "/usr/lib", "/usr/lib", "--symlink", "usr/lib", "/lib",
     "--ro-bind", "/usr/lib64", "/usr/lib64", "--symlink", "usr/lib64", "/lib64",
     "--ro-bind", str(dotnet), "/runtime/dotnet",
@@ -45,10 +46,10 @@ if child.returncode or "PASS workspace isolation probe" not in lines or not line
         r"PASS \d+ scoped code store assertions \(disposable fixture only\)", lines[-1]):
     # Never echo arbitrary process output or workflow commands.
     for line in child.stderr.splitlines():
-        if re.fullmatch(rb"bwrap: [a-zA-Z0-9 /._():,'-]{1,220}",line):
+        if re.fullmatch(rb"(?:bwrap|setpriv|drop|sudo): [a-zA-Z0-9 /._():,'-]{1,220}",line):
             print("Namespace setup:",line.decode("ascii"))
     for hint in [b"Creating new namespace", b"Operation not permitted", b"No such file", b"Permission denied",
-                 b"FileNotFoundException", b"DllNotFoundException", b"SqliteException", b"globalization", b"libhost", b"Unexpected worker", b"unshare", b"map", b"mount", b"capabilities", b"bwrap:", b"could not be found"]:
+                 b"FileNotFoundException", b"DllNotFoundException", b"SqliteException", b"globalization", b"libhost", b"Unexpected worker", b"unshare", b"map", b"mount", b"capabilities", b"bwrap:", b"setpriv:", b"drop:", b"sudo:", b"socket", b"Exception", b"Access", b"read-only", b"libc", b"could not be found"]:
         if hint in child.stderr:
             print("Worker diagnostic:", hint.decode())
     print("Last fixture milestone:", sum(line.startswith("PASS ") for line in lines))
