@@ -15,7 +15,7 @@ vm.runInNewContext(readFileSync(new URL('../backlog.js',import.meta.url),'utf8')
   document:{getElementById:id=>node(id.slice(8))},
   crypto:{randomUUID}, AbortSignal, setInterval(fn) { tick=fn; },
   async fetch(url,opts) {
-    if (url==='/api/engineering/backlog/queue') {
+    if (url==='/api/engineering/backlog/recovery') {
       posts.push(JSON.parse(opts.body));
       cycle={series:'batch',phase:'assess',active:true,iteration:2,note:'PO review'};
       return {ok:true,json:async()=>cycle};

@@ -127,6 +127,20 @@ using (var store = OpenStore())
     Reject(409, () => Reserve(store,other), "blocked apply cannot repeat");
     var bad = Start(store,rejected);
     Check(Complete(store,bad.Run!,"{\"changes\":[{\"path\":\"backend/Other.cs\",\"content\":\"class Outside {}\"}]}").Status=="failed" && View(store,rejected)!.Status=="blocked", "out-of-scope actual output rejected durably");
+    var synthetic=Seed("victor");
+    var secretRun=Start(store,synthetic).Run!;
+    var canary="gh"+"p_"+"SyntheticCanary";
+    var badContent=proposal.Replace("class After",canary,StringComparison.Ordinal);
+    Check(Complete(store,secretRun,badContent).Status=="failed","synthetic marker blocks the real proposal");
+    var refusal=View(store,synthetic)!.Error!;
+    using(var proof=OpenDb())
+    {
+        var text=(string?)Scalar(proof,$"SELECT text FROM events WHERE type='engineering.code.rejected' AND task_id='{synthetic.Task}'");
+        Check(refusal.Contains("маркер") && text==PublicationAudit.Rejected(synthetic.Task,"victor",refusal) &&
+            !string.IsNullOrWhiteSpace(text) && !text.Contains(canary) &&
+            Scalar(proof,$"SELECT 1 FROM events WHERE instr(text,'{canary}')>0") is null,
+            "trusted SQLite refusal event matches formatter without synthetic marker");
+    }
     var failed = Start(store,recovery).Run!;
     var usage = new AgentTokenUsage(5,7,0,0,null,12);
     _ = Call(store,"CompleteRun",failed.Id,new AgentExecutionResult("failed","invalid",Usage:usage));
@@ -273,7 +287,8 @@ using (var store = OpenStore())
     RuntimeRunView TakeQa(CodeQaView q)
     {
         var job = Call(store,"ClaimCodeQa",project,q,"verified diff",q.PrNumber==101 ?
-            "PASS backlog contract FixtureSeriesContract" : "PASS synthetic test")!;
+            "PASS GitHub Actions · office-verify · "+q.CommitSha+" · job 1 · PASS isolated workspace: network, mounts, environment and SQLite " +
+            "PASS backlog contract FixtureSeriesContract\n" : "PASS synthetic test")!;
         var request = (AgentExecutionRequest)job.GetType().GetProperty("Request")!.GetValue(job)!;
         Check(request.Agent.Id=="luis" && request.Agent.RuntimeId=="codex-cli-luis-v1" &&
             request.CodeQa?.CommitSha==q.CommitSha && request.Task.Id==q.CardId &&
@@ -282,6 +297,18 @@ using (var store = OpenStore())
         return (RuntimeRunView)job.GetType().GetProperty("Run")!.GetValue(job)!;
     }
     var qaRun = TakeQa(queuedQa);
+    using(var proof=OpenDb())
+    {
+        var text=(string?)Scalar(proof,$"SELECT text FROM events WHERE type='engineering.code.tests' AND task_id='{a.Task}'");
+        Check(text==PublicationAudit.Tested(a.Task,"victor",queuedQa.CommitSha,true) &&
+            !string.IsNullOrWhiteSpace(text) && !text.Contains("synthetic test"),
+            "trusted SQLite test event matches formatter without runner output");
+    }
+    var terminal=queuedQa with {Evidence="PASS GitHub Actions · office-verify · "+queuedQa.CommitSha+
+        " · job 42 · PASS isolated workspace: network, mounts, environment and SQLite · PASS backlog contract VerifiedWorkspaceContract\n"};
+    Check(terminal.Terminal==WorkspaceReport.Describe(queuedQa.CommitSha,queuedQa.PrNumber,"VerifiedWorkspaceContract",true) &&
+        !string.IsNullOrWhiteSpace(terminal.Terminal) && (terminal with {ChangedHead=baseCommit}).Terminal is null &&
+        (terminal with {Evidence="PASS synthetic test"}).Terminal is null,"terminal requires isolated evidence for current head");
     string Answer(string commitSha, params string[] defects) => JsonSerializer.Serialize(new
         {commitSha, decision=defects.Length==0?"passed":"defect", checks=new[]{"replay input"}, defects});
     Check(Complete(store,qaRun,Answer(waiting.CommitSha)).Status=="succeeded" &&
@@ -737,6 +764,51 @@ using(var s=OpenStore())
     var all=RefuseSelection("""{"blocked":"No ready candidates"}""");
     Check(all.Phase=="blocked" && all.ParentId is null && all.Assessment=="No ready candidates",
         "a queue-wide refusal never guesses which candidate to assign");
+
+    // A PM hold plus a separate PO hold after a verified delivery.
+    var another=(BacklogCycle)Call(s,"StartQueue",Guid.NewGuid().ToString("N"))!;
+    Complete(s,PlanRun(s,another,"sam"),"""{"number":2,"reason":"second scope"}""");
+    var selected=(BacklogCycle)Call(s,"FinishBacklogPlan",another,project)!;
+    Complete(s,PlanRun(s,selected,"squirry"),"""{"analysis":"Test the integration"}""");
+    var spec=(BacklogCycle)Call(s,"FinishBacklogPlan",selected,project)!;
+    Complete(s,PlanRun(s,spec,"steve"),"""{"module":"audit","contract":"AnotherAuditContract","title":"Proof","criteria":"Verify results"}""");
+    var work=(BacklogCycle)Call(s,"FinishBacklogPlan",spec,project)!;
+    var pending=(BacklogCycle)Call(s,"RecordBacklog",work with {Phase="assess",TaskId=accepted.TaskId,
+        Contract=previous.Contract,PrNumber=101,MergeSha=previous.MergeSha})!;
+    Complete(s,PlanRun(s,pending,"kitty"),"""{"decision":"blocked","reason":"Need technical scope"}""");
+    var after=(BacklogCycle)Call(s,"FinishBacklogPlan",pending,project)!;
+    Check(after.Phase=="select","regular queue can pass a PO hold");
+    Call(s,"RecordBacklog",after with {Phase="blocked",Note="Other failure"});
+    var recoveryId=Guid.NewGuid().ToString("N");
+    var repair=(BacklogCycle)Call(s,"StartRecovery",recoveryId)!;
+    Check(repair.Phase=="resolve" && repair.Repair?.Ticket==ticket.Id && repair.ParentId==queuedId &&
+        repair.Equals(Call(s,"StartRecovery",recoveryId)),"recovery accepts original PM assignment only once");
+    Reject(409,()=>Call(s,"StartQueue",recoveryId),"plain request cannot replay recovery");
+    Reject(409,()=>s.ChangeStatus(ticket.Id,"review"),"active technical assignment is reserved");
+    var decision=PlanRun(s,repair,"steve");
+    Complete(s,decision,"""{"resume":"Verified host now available"}""");
+    var runsBefore=s.RuntimeRuns().Length;
+    var retry=(BacklogCycle)Call(s,"FinishBacklogPlan",repair,project)!;
+    Check(retry.Id!=repair.Id && retry.Phase=="analysis" && retry.Repair==repair.Repair &&
+        retry.Reason=="Verified host now available" && s.RuntimeRuns().Length==runsBefore &&
+        s.Snapshot().Tasks.Single(t=>t.Id==ticket.Id).Status=="in_progress","plan alone cannot close an escalation");
+    Complete(s,PlanRun(s,retry,"squirry"),"""{"analysis":"Verify isolation in CI"}""");
+    var leadBack=(BacklogCycle)Call(s,"FinishBacklogPlan",retry,project)!;
+    Complete(s,PlanRun(s,leadBack,"steve"),"""{"module":"content","contract":"WorkspaceScopeContract","title":"Isolation","criteria":"Check results"}""");
+    var resumed=(BacklogCycle)Call(s,"FinishBacklogPlan",leadBack,project)!;
+    Check(resumed.Phase=="delivery" && resumed.ParentId==queuedId && resumed.TaskId!=null,"separate planning lease returns item to engineering");
+    var verifyAgain=(BacklogCycle)Call(s,"RecordBacklog",resumed with {Phase="assess",TaskId=accepted.TaskId,
+        Contract=previous.Contract,PrNumber=101,MergeSha=previous.MergeSha})!;
+    Complete(s,PlanRun(s,verifyAgain,"kitty"),"""{"decision":"done","reason":"verified delivery"}""");
+    var last=(BacklogCycle)Call(s,"FinishBacklogPlan",verifyAgain,project)!;
+    Check(last.Phase=="resolve" && last.ParentId==secondId && last.Repair?.Source==pending.Id &&
+        s.Snapshot().Tasks.Where(t=>t.Id==ticket.Id || t.Id==queuedId).Count(t=>t.Status=="done")==2,
+        "one verified repair closes both cards and advances to PO escalation");
+    Complete(s,PlanRun(s,last,"steve"),"""{"blocked":"Still no access"}""");
+    var deferred=(BacklogCycle)Call(s,"FinishBacklogPlan",last,project)!;
+    Check(!deferred.Active && deferred.Phase=="blocked" && deferred.Assessment=="Still no access" &&
+        s.Snapshot().Tasks.Count(t=>t.AssigneeId=="steve" && t.Title=="Разобрать блокировку цикла "+pending.Id[..8])==1,
+        "same unresolved ticket stays open without a loop or duplicate");
 }
 BacklogContracts.Run(root,schema,project);
 Console.WriteLine($"PASS {count} scoped code store assertions (disposable fixture only)");

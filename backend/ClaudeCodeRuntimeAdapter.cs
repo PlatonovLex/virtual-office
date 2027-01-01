@@ -416,7 +416,7 @@ public sealed class ClaudeCodeRuntimeAdapter : IAgentExecutionAdapter
             if (scopedCodeContext is not null)
                 return clean == result.Trim() && CodeProposalProtocol.TryReadResponse(result, scopedCodeContext, expectedSession, out var codeJson)
                     ? new AgentExecutionResult("succeeded", codeJson, expectedSession, Usage: usage)
-                    : Fail("failed", CodeProposalProtocol.InvalidProposal) with { Usage = usage };
+                    : Fail("failed", CodeProposalProtocol.Rejection(result)) with { Usage = usage };
             if (isEngineeringReview)
             {
                 // No redacted, clipped, nested consultation, or partially parseable result may

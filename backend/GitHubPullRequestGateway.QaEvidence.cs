@@ -7,6 +7,7 @@ public sealed partial class GitHubPullRequestGateway
 {
     // Keep all untrusted runner output out of prompts and storage. Only fixed markers
     // from the build step may cross this boundary, never arbitrary log excerpts.
+    internal const string WorkspaceSignal = "PASS isolated workspace: network, mounts, environment and SQLite";
     internal const string AllowlistSignal = "PASS engineering publication allowlist contract";
     internal static bool HasBuildSignal(string log, DateTimeOffset start, DateTimeOffset end, string signal=AllowlistSignal)
     {
@@ -32,7 +33,10 @@ public sealed partial class GitHubPullRequestGateway
         var checks=await ReadMergeDataAsync(RepoEndpoint+"/commits/"+qa.CommitSha+"/check-runs",ct,"per_page=100");
         if (!TryProperty(checks,"check_runs",out var runs) || runs.ValueKind!=JsonValueKind.Array ||
             !IntEquals(checks,"total_count",runs.GetArrayLength())) return null;
-        var matches=runs.EnumerateArray().Where(r=>StringEquals(r,"name",RequiredCheck)).ToArray();
+        var workspace=signal.StartsWith("PASS backlog contract ",StringComparison.Ordinal);
+        var required=workspace ? "workspace-verify" : RequiredCheck;
+        var step=workspace ? "Run isolated workspace" : "Build API and run offline contracts";
+        var matches=runs.EnumerateArray().Where(r=>StringEquals(r,"name",required)).ToArray();
         if (matches.Length!=1 || !Passed(matches[0]) || !TryProperty(matches[0],"app",out var app) ||
             Id(app,"id")!=15368 || !StringEquals(app,"slug","github-actions")) return null;
         var jobId=Id(matches[0],"id");
@@ -40,9 +44,9 @@ public sealed partial class GitHubPullRequestGateway
         var jobPath=RepoEndpoint+"/actions/jobs/"+jobId.ToString(CultureInfo.InvariantCulture);
         var job=await ReadMergeDataAsync(jobPath,ct);
         var runId=Id(job,"run_id");
-        if (runId<=0 || Id(job,"id")!=jobId || !Passed(job) || !StringEquals(job,"name",RequiredCheck) ||
+        if (runId<=0 || Id(job,"id")!=jobId || !Passed(job) || !StringEquals(job,"name",required) ||
             !TryProperty(job,"steps",out var steps) || steps.ValueKind!=JsonValueKind.Array) return null;
-        var build=steps.EnumerateArray().Where(s=>StringEquals(s,"name","Build API and run offline contracts")).ToArray();
+        var build=steps.EnumerateArray().Where(s=>StringEquals(s,"name",step)).ToArray();
         if (build.Length!=1 || !StringEquals(build[0],"conclusion","success") ||
             !TryProperty(build[0],"started_at",out var from) || from.ValueKind!=JsonValueKind.String || !from.TryGetDateTimeOffset(out var start) ||
             !TryProperty(build[0],"completed_at",out var to) || to.ValueKind!=JsonValueKind.String || !to.TryGetDateTimeOffset(out var end)) return null;
@@ -53,8 +57,14 @@ public sealed partial class GitHubPullRequestGateway
             !prs.EnumerateArray().Any(p=>IntEquals(p,"number",qa.PrNumber))) return null;
         var logs=await InvokeAsync(["api","--hostname","github.com","--method","GET",jobPath+"/logs","--allow-escape-sequences"],ct);
         if (logs.ExitCode!=0 || logs.Truncated || !HasBuildSignal(logs.Output,start,end,signal)) return null;
+        if(workspace && (!HasBuildSignal(logs.Output,start,end,WorkspaceSignal) ||
+            !HasBuildSignal(logs.Output,start,end,"PASS verified store integration: rejection, test event and terminal"))) return null;
+        var proof=workspace ? WorkspaceSignal+" · workspace-verify. "+
+            "Отдельная сеть и корень, тест не достиг контрольного 127.0.0.1:5187, нет Git-переменных, рабочей БД и домашних каталогов. " +
+            "Временная SQLite, DeterministicDemoAdapter. Чтение событий отказа с фиктивным маркером и проверки CI в SQLite, " +
+            "сравнение с Rejected и Tested, отсутствие маркера и вывода тестов в этих записях, привязка терминала к SHA. " : "";
         return $"PASS GitHub Actions · office-verify · {qa.CommitSha} · job {jobId} · PR #{qa.PrNumber}. " +
-            $"Build API and run offline contracts · success. Строка stdout из лога GitHub за время этого шага: {signal}\n"+
+            $"{proof}{step} · success. Строка stdout из лога GitHub за время этого шага: {signal}\n"+
             $"https://github.com/{Repository}/actions/runs/{runId}/job/{jobId}";
     }
 }

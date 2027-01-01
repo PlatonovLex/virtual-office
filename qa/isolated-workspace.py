@@ -41,7 +41,7 @@ command = [
 runtime = subprocess.run(command[:command.index("/app/EngineeringCodeStoreContract.dll")] + ["--list-runtimes"],
                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env={}, timeout=30)
 if runtime.returncode or b"Microsoft.NETCore.App" not in runtime.stdout:
-    print("Runtime bootstrap:", runtime.returncode, repr(runtime.stderr[:350]))
+    print("Runtime bootstrap failed:", runtime.returncode)
     raise SystemExit("Cannot start isolated runtime")
 # Positive control outside the namespace. Never connect to the actual office.
 with socket.socket() as listener:
@@ -52,22 +52,19 @@ with socket.socket() as listener:
     child = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                            env={"GIT_ASKPASS": "fixture", "VO_HOST_CANARY": "fixture"}, timeout=240)
 lines = child.stdout.decode("utf-8", "replace").splitlines()
-if child.returncode or "PASS workspace isolation probe" not in lines or not lines or not re.fullmatch(
+required = {
+    "PASS workspace isolation probe",
+    "PASS trusted SQLite refusal event matches formatter without synthetic marker",
+    "PASS trusted SQLite test event matches formatter without runner output",
+    "PASS terminal requires isolated evidence for current head",
+}
+if child.returncode or not required.issubset(lines) or not lines or not re.fullmatch(
         r"PASS \d+ scoped code store assertions \(disposable fixture only\)", lines[-1]):
     # Never echo arbitrary process output or workflow commands.
-    for line in child.stderr.splitlines():
-        if re.fullmatch(rb"(?:bwrap|setpriv|drop|sudo): [a-zA-Z0-9 /._():,'-]{1,220}",line):
-            print("Namespace setup:",line.decode("ascii"))
-    for hint in [b"Creating new namespace", b"Operation not permitted", b"No such file", b"Permission denied",
-                 b"FileNotFoundException", b"DllNotFoundException", b"SqliteException", b"globalization", b"libhost", b"Unexpected worker", b"unshare", b"map", b"mount", b"capabilities", b"bwrap:", b"setpriv:", b"drop:", b"sudo:", b"socket", b"Exception", b"Access", b"read-only", b"libc", b"could not be found"]:
-        if hint in child.stderr:
-            print("Worker diagnostic:", hint.decode())
     print("Worker exit:", child.returncode)
-    for line in child.stderr.splitlines():
-        if re.fullmatch(rb"[a-zA-Z0-9 /._():,'-]{1,180}",line) and b"Permission denied" in line:
-            print("Worker startup:",line.decode("ascii"))
     print("Last fixture milestone:", sum(line.startswith("PASS ") for line in lines))
     raise SystemExit("Isolated test worker failed")
+print("PASS verified store integration: rejection, test event and terminal")
 print("PASS isolated workspace: network, mounts, environment and SQLite")
 for line in lines:
     if re.fullmatch(r"PASS backlog contract [A-Z][A-Za-z0-9]{1,51}Contract", line):

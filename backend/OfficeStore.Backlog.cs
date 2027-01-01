@@ -7,7 +7,7 @@ public sealed partial class OfficeStore
 {
     private static bool BacklogManaged(SqliteConnection db, SqliteTransaction tx, string id) =>
         Scalar(db,tx,"""
-            SELECT 1 FROM backlog_cycles WHERE active=1 AND (parent_id=$id OR task_id=$id)
+            SELECT 1 FROM backlog_cycles WHERE active=1 AND (parent_id=$id OR task_id=$id OR json_extract(snapshot,'$.Repair.Ticket')=$id)
             UNION ALL SELECT 1 FROM backlog_decisions WHERE card_id=$id LIMIT 1
             """,("$id",id)) is not null;
 
@@ -54,7 +54,7 @@ public sealed partial class OfficeStore
 
     private static string Planner(string phase) => phase switch
     {
-        "select" => "sam", "analysis" => "squirry", "plan" => "steve", "assess" => "kitty", _ => ""
+        "select" => "sam", "analysis" => "squirry", "resolve" or "plan" => "steve", "assess" => "kitty", _ => ""
     };
 
     internal BacklogCycle StartBacklog(string clientId) => Write((db,tx) =>
@@ -84,9 +84,13 @@ public sealed partial class OfficeStore
             """,("$json",JsonSerializer.Serialize(next)),("$active",next.Active?1:0),("$parent",next.ParentId),
             ("$task",next.TaskId),("$id",next.Id),("$rev",state.Revision));
         if(cmd.ExecuteNonQuery()!=1) throw Conflict("Этап бэклога изменился.");
-        Event(db,tx,"backlog."+next.Phase,null,next.Phase switch { "blocked" or "plan" => "steve", "analysis" => "squirry", _ => "sam" },
+        Event(db,tx,"backlog."+next.Phase,null,next.Phase switch { "blocked" or "resolve" or "plan" => "steve", "analysis" => "squirry", _ => "sam" },
             next.TaskId ?? next.ParentId,next.Note,"manual");
-        if(next.Phase=="blocked")
+        if(next.Phase=="blocked" && next.Repair is { } hold)
+        {
+            Event(db,tx,"backlog.repair_pending",null,"steve",hold.Ticket,next.Note,"manual");
+        }
+        else if(next.Phase=="blocked")
         {
             var ticket=InsertTask(db,tx,Guid.NewGuid().ToString("N"),"Разобрать блокировку цикла "+next.Id[..8],
                 $"Цикл {next.Id} · задача {next.TaskId ?? next.ParentId ?? "выбор"}\n{next.Note}","steve","high");
@@ -118,7 +122,7 @@ public sealed partial class OfficeStore
             if(!JsonSerializer.Deserialize<TaskView[]>(prior)!.Contains(candidates.Single()))
                 throw Conflict("Задача изменилась после выбора Сэма.");
         }
-        var card=InsertTask(db,tx,Guid.NewGuid().ToString("N"),sam?"Выбор из бэклога":employee=="squirry"?"Анализ требований":employee=="kitty"?"Приёмка исходной задачи":"Критерии подзадачи",
+        var card=InsertTask(db,tx,Guid.NewGuid().ToString("N"),cycle.Phase=="resolve"?"Разбор технической блокировки":sam?"Выбор из бэклога":employee=="squirry"?"Анализ требований":employee=="kitty"?"Приёмка исходной задачи":"Критерии подзадачи",
             cycle.Note,employee,"high");
         card=UpdateStatus(db,tx,card.Id,"in_progress",employee,"manual");
         var (agent,run)=LeaseReviewCard(db,tx,card,true);
@@ -238,11 +242,17 @@ public sealed partial class OfficeStore
         if(sam && SelectionHold(db,tx,state,candidates,data) is { } hold)
         {
             foreach(var phase in new[]{"review","done"}) UpdateStatus(db,tx,run.TaskId,phase,emp,RuntimeBindings.Origin(run.RuntimeId));
-            return SaveCycle(db,tx,hold);
+            var end=SaveCycle(db,tx,hold);
+            if(end.Pending is not null && end.ParentId is not null &&
+               Scalar(db,tx,"SELECT value FROM settings WHERE key='stop_queue'") as string!=end.Series &&
+               NextRepair(db,tx,new BacklogCycle(Guid.NewGuid().ToString("N"),"select","",Now(),
+                   Series:end.Series,Remaining:end.Remaining,Pending:end.Id)) is { } active)
+                return InsertCycle(db,tx,active);
+            return end;
         }
         var deferred=data.ValueKind==JsonValueKind.Object && !sam && state.Series is not null &&
             data.EnumerateObject().Count()==1 && Field(data,"blocked",2000) is not null;
-        if(data.ValueKind!=JsonValueKind.Object || !deferred && data.EnumerateObject().Count()!=(sam || emp=="kitty"?2:emp=="squirry"?1:4))
+        if(data.ValueKind!=JsonValueKind.Object || !deferred && data.EnumerateObject().Count()!=(sam || emp=="kitty"?2:emp=="squirry" || state.Phase=="resolve"?1:4))
             return Stop("Нет однозначного решения "+emp);
         var n=1;
         if(sam && (!data.TryGetProperty("number",out var choice) || choice.ValueKind!=JsonValueKind.Number ||
@@ -261,6 +271,12 @@ public sealed partial class OfficeStore
             UpdateStatus(db,tx,run.TaskId,"review",emp,RuntimeBindings.Origin(run.RuntimeId));
             UpdateStatus(db,tx,run.TaskId,"done",emp,RuntimeBindings.Origin(run.RuntimeId));
             return FinishItem(db,tx,state,parent,decision,why);
+        }
+        if(state.Phase=="resolve")
+        {
+            if(data.EnumerateObject().Count()!=1 || Field(data,"resume",2000) is not string plan ||
+               !EngineeringCodeGateway.TryCodeBytes(plan,out _,out _)) return Stop("Стив не подтвердил путь возврата.");
+            return ResolveHold(db,tx,state,parent,run,plan);
         }
         BacklogCycle next;
         if(sam)

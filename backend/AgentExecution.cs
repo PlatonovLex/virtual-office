@@ -91,6 +91,22 @@ internal static class CodeProposalProtocol
 
     internal const string InvalidProposal = "Ответ разработчика не прошёл проверку формата JSON, состава файлов или содержимого. Файлы не изменены. Автоматического повтора нет.";
 
+    // The only extra information crossing the adapter boundary is a fixed rejection category.
+    internal const string Restricted = "Проверка содержимого обнаружила запрещённый маркер. Публикация отклонена.";
+    internal static string Rejection(string? output)
+    {
+        if(output is not {Length:>0 and <=ResponseLimit}) return InvalidProposal;
+        try
+        {
+            using var doc=JsonDocument.Parse(SourceResponseEnvelope.Unwrap(output),new JsonDocumentOptions{MaxDepth=4});
+            if(doc.RootElement.TryGetProperty("changes",out var files) && files.ValueKind==JsonValueKind.Array &&
+               files.EnumerateArray().Any(f=>f.TryGetProperty("content",out var text) && text.ValueKind==JsonValueKind.String &&
+                  EngineeringCodeGateway.ContainsRestrictedMarker(text.GetString()!))) return Restricted;
+        }
+        catch(Exception e) when(e is JsonException or InvalidOperationException or ArgumentException) { }
+        return InvalidProposal;
+    }
+
     internal static bool TryReadResponse(string? output, string? context, string? sessionRef, out string proposal)
     {
         proposal = string.Empty;

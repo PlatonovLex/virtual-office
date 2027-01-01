@@ -194,7 +194,7 @@ if (phase==='overflow-seed') {
 
 const health=await get('/api/health');
 assert.equal(health.pid,Number(pidArg),'Refuse testing unidentified API');assert.equal(health.status,'ok');
-assert.equal(health.build,'V8.30');
+assert.equal(health.build,'V8.31');
 assert.equal((await get('/api/runtime')).providers.find(p=>p.id==='codex-cli-victor-v1')?.available,false,'Victor is unavailable in the token fixture');
 if(phase==='setup') {
   const initial=counts();

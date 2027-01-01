@@ -24,6 +24,10 @@ public sealed partial class OfficeStore
             Acceptance:[{Employee:"steve",Status:"approve"},{Employee:"kitty",Status:"approve"},{Employee:"sam",Status:"ready"}]} &&
             q.PrNumber==pr && q.Report.CommitSha==q.CommitSha && FindTask(db,tx,q.CardId).Status=="done" &&
             q.Evidence?.Contains("PASS backlog contract "+cycle.Contract,StringComparison.Ordinal)==true &&
+            (cycle.Repair is null ||
+                q.Evidence.StartsWith("PASS GitHub Actions · office-verify · "+q.CommitSha+" · job ",StringComparison.Ordinal) &&
+                q.Evidence.Contains(GitHubPullRequestGateway.WorkspaceSignal,StringComparison.Ordinal) &&
+                q.Evidence.Contains("PASS backlog contract "+cycle.Contract+"\n",StringComparison.Ordinal)) &&
             FindCodeReview(db,tx,task)?.Pr is {Status:"commented",Decision:"approve"} review &&
             review.PrNumber==pr && review.CommitSha==q.CommitSha;
     }
@@ -36,13 +40,15 @@ public sealed partial class OfficeStore
             AND NOT EXISTS(SELECT 1 FROM engineering_tasks WHERE task_id=t.id)
             """,("$id",id)) is not null;
 
-    internal BacklogCycle StartQueue(string clientId) => Write((db,tx) =>
+    internal BacklogCycle StartQueue(string clientId) => BeginQueue(clientId,false);
+    internal BacklogCycle StartRecovery(string clientId) => BeginQueue(clientId,true);
+    private BacklogCycle BeginQueue(string clientId,bool repair) => Write((db,tx) =>
     {
         var id=NormalizeEngineeringClientId(clientId);
         if(Scalar(db,tx,"SELECT snapshot FROM backlog_cycles WHERE id=$id",("$id",id)) is string saved)
         {
             var prior=JsonSerializer.Deserialize<BacklogCycle>(saved)!;
-            if(prior.Series!=id) throw Conflict("Другой режим запуска.");
+            if(prior.Series!=id || (prior.Pending is not null)!=repair) throw Conflict("Другой режим запуска.");
             return prior;
         }
         if(Scalar(db,tx,"SELECT 1 FROM backlog_cycles WHERE active=1") is not null)
@@ -51,6 +57,11 @@ public sealed partial class OfficeStore
             throw Conflict("Проверьте привязки команды.");
         var waiting=BacklogCandidates(db,tx).Where(t=>t.ProjectId is null).Select(t=>t.Id).ToArray();
         var queue=new BacklogCycle(id,"select","Сэм выбирает следующую задачу.",Now(),Series:id,Remaining:string.Join(',',waiting));
+        if(repair)
+        {
+            queue=queue with {Pending=string.Join(',',PendingRepairs(db,tx))};
+            if(NextRepair(db,tx,queue) is { } active) return InsertCycle(db,tx,active);
+        }
         // Only resume the last accepted delivery. Never silently continue a failed or ambiguous attempt.
         if(Scalar(db,tx,"SELECT snapshot FROM backlog_cycles ORDER BY rowid DESC LIMIT 1") is string last &&
             JsonSerializer.Deserialize<BacklogCycle>(last) is {Phase:"merged",ParentId:string parent} previous &&
@@ -88,11 +99,12 @@ public sealed partial class OfficeStore
     private static TaskView[] CycleCandidates(SqliteConnection db,SqliteTransaction tx,BacklogCycle cycle)
     {
         if(cycle.ParentId is string id && cycle.Series is not null && cycle.ParentSnapshot is string snapshot &&
-           EligibleParent(db,tx,id))
+           (EligibleParent(db,tx,id) || (cycle.Repair?.Parent==id && BacklogCandidates(db,tx).Any(t=>t.Id==id))))
         {
             var parent=FindTask(db,tx,id);
             return JsonSerializer.Serialize(parent)==snapshot ? [parent] : [];
         }
+        if(cycle.ParentSnapshot is not null && cycle.Repair is not null) return [];
         return BacklogCandidates(db,tx).Where(t=>(cycle.ParentId is null || t.Id==cycle.ParentId) &&
             (cycle.Series is null || cycle.Remaining!.Split(',').Contains(t.Id))).ToArray();
     }
@@ -112,7 +124,7 @@ public sealed partial class OfficeStore
             var q=ReadCodeQa(db,tx,entry.TaskId).Single(x=>x.Merge?.MergeSha==entry.MergeSha);
             var child=FindTask(db,tx,entry.TaskId!);
             notes.Add($"PR #{entry.PrNumber} · {entry.MergeSha}, push и проверка SHA {q.CommitSha}, ревью, CI, QA, приёмка, слияние подтверждены. " +
-                $"{child.Title}. {entry.Contract}. Луис: {string.Join(" ",q.Report!.Checks)}. {entry.Assessment}");
+                $"{child.Title}. {entry.Contract}. {q.Evidence} Луис: {string.Join(" ",q.Report!.Checks)}. {entry.Assessment}");
         }
         return string.Join("\n",notes);
     }
@@ -128,6 +140,13 @@ public sealed partial class OfficeStore
                 throw Conflict("Нет подтверждения результата по родительской задаче.");
             UpdateStatus(db,tx,parent.Id,"review","kitty","codex-cli");
             UpdateStatus(db,tx,parent.Id,"done","kitty","codex-cli");
+            if(state.Repair is { } hold)
+            {
+                if(hold.Parent!=parent.Id || FindTask(db,tx,hold.Ticket) is not {Status:"in_progress",AssigneeId:"steve"})
+                    throw Conflict("Назначение Стива изменилось.");
+                foreach(var phase in new[]{"review","done"}) UpdateStatus(db,tx,hold.Ticket,phase,"steve","manual");
+                Event(db,tx,"backlog.repaired","kitty","steve",hold.Ticket,reason,"codex-cli");
+            }
             Event(db,tx,"backlog.parent_done","kitty","sam",parent.Id,reason,"codex-cli");
         }
         var summary=done ? $"Китти приняла задачу «{parent.Title}» целиком. PR #{state.PrNumber} в main." :
@@ -137,11 +156,18 @@ public sealed partial class OfficeStore
             return end;
         var remaining=string.Join(',',state.Remaining!.Split(',').Where(id=>id.Length>0 && id!=parent.Id));
         var next=new BacklogCycle(Guid.NewGuid().ToString("N"),"select","Сэм выбирает следующую задачу.",Now(),
-            Series:state.Series,Remaining:remaining);
+            Series:state.Series,Remaining:remaining,Pending:state.Pending);
         if(more)
-            next=next with {Phase="analysis",Iteration=state.Iteration+1,Reason=reason,Note="Сквирри проверяет оставшиеся критерии.",
+            next=next with {Phase="analysis",Repair=state.Repair,Iteration=state.Iteration+1,Reason=reason,Note="Сквирри проверяет оставшиеся критерии.",
                 ParentId=parent.Id,ParentTitle=parent.Title,ParentSnapshot=JsonSerializer.Serialize(parent)};
-        else if(CycleCandidates(db,tx,next).Length==0) return end;
+        else
+        {
+            if(!done && state.Pending is not null && state.Repair is null && state.Iteration<3)
+                next=next with {Pending=state.Id+","+state.Pending,Remaining=state.Remaining};
+            if(NextRepair(db,tx,next) is { } active) return InsertCycle(db,tx,active);
+            next=next with {Remaining=remaining,Pending=state.Pending is null?null:""};
+            if(CycleCandidates(db,tx,next).Length==0) return end;
+        }
         return InsertCycle(db,tx,next);
     }
 }

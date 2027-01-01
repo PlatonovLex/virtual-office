@@ -5,7 +5,24 @@ namespace VirtualOffice.Api;
 
 public sealed record CodeQaView(string TaskId, string CardId, string CommitSha, int PrNumber, string Status,
     string? RunId, string? Evidence, CodeQaReport? Report, string? Error, string? ChangedHead, string UpdatedAt, AcceptanceStep[]? Acceptance = null, CodeMergeView? Merge = null,
-    string? PreviousRunId = null, CodeQaReport? PreviousReport = null);
+    string? PreviousRunId = null, CodeQaReport? PreviousReport = null)
+{
+    // Never pass free-form CI output to product code or the workspace terminal.
+    public string? Terminal
+    {
+        get
+        {
+            const string marker="PASS backlog contract ";
+            if(ChangedHead is not null || Evidence is not string evidence ||
+               !evidence.StartsWith("PASS GitHub Actions · office-verify · "+CommitSha+" · job ",StringComparison.Ordinal) ||
+               !evidence.Contains(GitHubPullRequestGateway.WorkspaceSignal,StringComparison.Ordinal)) return null;
+            var position=evidence.IndexOf(marker,StringComparison.Ordinal);
+            if(position<0) return null;
+            var contract=evidence[(position+marker.Length)..].Split('\n')[0].Trim();
+            return BacklogPrompt.ValidName(contract) ? WorkspaceReport.Describe(CommitSha,PrNumber,contract,true) : null;
+        }
+    }
+}
 public sealed record CodeQaReport(string CommitSha, string Decision, string[] Checks, string[] Defects);
 public sealed record QueueQaRequest(string ExpectedCommit);
 public sealed record CodeQaRequest(string CardId, string CommitSha, string PrUrl, string TaskId, string Task,
@@ -216,6 +233,9 @@ public sealed partial class OfficeStore
                 UPDATE engineering_code_qa SET status='running',run_id=$run,work_item_id=$work,evidence=$evidence,updated_at=$now
                 WHERE card_id=$card AND status='queued'
                 """, ("$run",run.Id), ("$work",run.WorkItemId), ("$card",card.Id), ("$evidence",evidence), ("$now",Now()));
+            var author=EngineeringPair(db,tx,q.TaskId).AuthorId;
+            Event(db,tx,"engineering.code.tests",author,"luis",q.TaskId,
+                PublicationAudit.Tested(q.TaskId,author,q.CommitSha,evidence.StartsWith("PASS ",StringComparison.Ordinal)),"manual");
             Event(db,tx,"engineering.code.qa_running","luis",null,q.TaskId,$"QA PR #{q.PrNumber} · {q.CommitSha}", "codex-cli");
             var qa = new CodeQaRequest(card.Id,q.CommitSha,pr.PrUrl,q.TaskId,FindTask(db,tx,q.TaskId).Description,card.Description,diff,evidence);
             return new(run, new(run.Id,run.Attempt,agent,card,ReadContext(db,tx,"luis"),run.SessionRef,CodeQa:qa));
