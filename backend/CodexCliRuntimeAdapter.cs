@@ -73,9 +73,9 @@ public sealed class CodexCliRuntimeAdapter : IAgentExecutionAdapter
 
     public async Task<AgentExecutionResult> ExecuteAsync(AgentExecutionRequest request, CancellationToken cancellationToken)
     {
-        if (request.Backlog is { } backlog && (Id != RuntimeBindings.SquirryCodex || request.Agent.Role != "System Analyst" ||
-            !OwnIdentity(request) || !backlog.Valid(request, Id)))
-            return new("failed", "Неверный контекст аналитика.");
+        if (request.Backlog is { } backlog && (!OwnIdentity(request) || !backlog.Valid(request, Id) ||
+            (Id,request.Agent.Role) is not ((RuntimeBindings.SquirryCodex,"System Analyst") or (RuntimeBindings.KittyCodex,"Product Owner"))))
+            return new("failed", "Неверный контекст работы с бэклогом.");
         if (request.CodeQa is { } qa && (Id != RuntimeBindings.LuisCodex || request.Agent.Role != "QA Engineer" ||
             request.IsConsultation || request.IsOwnerChat || request.EngineeringPrReview is not null ||
             request.EngineeringReviewContext is not null || request.EngineeringDocumentContext is not null ||

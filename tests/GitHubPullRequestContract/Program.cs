@@ -31,6 +31,13 @@ static CliResult Ok(string json) => new(0, json, false);
 Check(BacklogPrompt.ValidName("WorkspaceRestartContract") && !BacklogPrompt.ValidName("../EscapeContract") &&
     !BacklogPrompt.ValidName("PrivateKeyContract"),"planner cannot select arbitrary files");
 var signalTime=DateTimeOffset.Parse("2026-12-31T18:41:38Z");
+const string inventory="backend/PublicationHistory.cs,frontend/usage.js,backend/PublicationAudit.cs,backend/PublicationContent.cs";
+Check(BacklogPrompt.ValidSelection("backend/PublicationHistory.cs, frontend/usage.js",inventory) &&
+    !BacklogPrompt.ValidSelection("backend/PublicationHistory.cs,backend/PublicationHistory.cs",inventory) &&
+    !BacklogPrompt.ValidSelection("backend/Program.cs","backend/Program.cs") &&
+    !BacklogPrompt.ValidSelection("backend/OfficeStore.CodeMerge.cs","backend/OfficeStore.CodeMerge.cs") &&
+    !BacklogPrompt.ValidSelection("audit",inventory) && !BacklogPrompt.ValidSelection(inventory,inventory) &&
+    !BacklogPrompt.ValidSelection("frontend/missing.js",inventory), "bounded product inventory and immutable controls");
 var evidenceLine="2026-12-31T18:41:38.5631091Z PASS engineering publication allowlist contract";
 Check(HasBuildSignal(evidenceLine+"\r\n",signalTime,signalTime),"only the exact timed build marker");
 var backlogMarker="PASS backlog contract IsolatedStoreContract";

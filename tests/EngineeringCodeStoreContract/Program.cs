@@ -81,7 +81,7 @@ var recovery = Seed("foxy"); var publishing = Seed("victor");
 var a = Seed("victor"); var b = Seed("foxy"); var rejected = Seed("victor"); var interrupted = Seed("victor"); var partial = Seed("foxy");
 using (var store = OpenStore())
 {
-    using (var migration = OpenDb()) Check((string?)Scalar(migration,"SELECT value FROM settings WHERE key='schema_version'") == "34", "additive V23 to V34 migration");
+    using (var migration = OpenDb()) Check((string?)Scalar(migration,"SELECT value FROM settings WHERE key='schema_version'") == "35", "additive V23 to V35 migration");
     Check(View(store,a) is null, "new task initially has no code run");
     var first = Start(store,a);
     Check(first.Run is { AgentId: "victor", RuntimeId:"codex-cli-victor-v1" } && first.View is { Status:"proposing", AuthorId:"victor", ReviewerId:"foxy" }, "immutable Victor/Foxy author/reviewer and claimed native run");
@@ -255,7 +255,8 @@ using (var store = OpenStore())
         "repeated QA event preserves reservation");
     RuntimeRunView TakeQa(CodeQaView q)
     {
-        var job = Call(store,"ClaimCodeQa",project,q,"verified diff","PASS synthetic test")!;
+        var job = Call(store,"ClaimCodeQa",project,q,"verified diff",q.PrNumber==101 ?
+            "PASS backlog contract FixtureSeriesContract" : "PASS synthetic test")!;
         var request = (AgentExecutionRequest)job.GetType().GetProperty("Request")!.GetValue(job)!;
         Check(request.Agent.Id=="luis" && request.Agent.RuntimeId=="codex-cli-luis-v1" &&
             request.CodeQa?.CommitSha==q.CommitSha && request.Task.Id==q.CardId &&
@@ -581,7 +582,7 @@ using(var old=OpenDb())
 using(var s=OpenStore())
 {
     using(var migrated=OpenDb())
-        Check((string?)Scalar(migrated,"SELECT value FROM settings WHERE key='schema_version'")=="34" &&
+        Check((string?)Scalar(migrated,"SELECT value FROM settings WHERE key='schema_version'")=="35" &&
             Scalar(migrated,"PRAGMA foreign_key_check") is null,"V33 planning upgrade preserves references");
     Check(cycle.Equals(Call(s,"LatestBacklog")) && Call(s,"ClaimBacklog",cycle)==null,"restart never resends a paid planning request");
     var countBefore=s.RuntimeRuns().Length;
@@ -632,6 +633,52 @@ using(var s=OpenStore())
     Check(!stopped.Active && stopped.Equals(Call(s,"StartBacklog",cycleId)) &&
         s.Snapshot().Tasks.Any(t=>t.AssigneeId=="steve" && t.Description.Contains("Fixture stop")),"persistent escalation without replay");
     Reject(409,()=>Call(s,"StartBacklog",Guid.NewGuid().ToString("N")),"no dispatch of parent or successor");
+}
+// The queue resumes only an accepted PM parent, with no new run on replay.
+using(var s=OpenStore())
+{
+    var seriesId=Guid.NewGuid().ToString("N");
+    var queuedId=Guid.NewGuid().ToString("N");
+    Reject(409,()=>Call(s,"StartQueue",seriesId),"no automatic replay of blocked work");
+    var accepted=s.Snapshot().Tasks.Single(t=>t.CodeQa?.PrNumber==101).CodeQa!;
+    var previous=new BacklogCycle(Guid.NewGuid().ToString("N"),"merged","Fixture","now",
+        ParentId:sourceId,TaskId:accepted.TaskId,Contract:"FixtureSeriesContract",MergeSha:accepted.Merge!.MergeSha,PrNumber:101);
+    using(var c=OpenDb()) Exec(c,"""
+        INSERT INTO backlog_cycles VALUES($id,0,0,$parent,$child,$snapshot);
+        INSERT INTO tasks VALUES($queued,'Fixture backlog next','queued','backlog','anna','medium','now','now');
+        INSERT INTO product_workflow_tasks SELECT workflow_id,2,$queued FROM product_workflow_tasks WHERE task_id=$parent;
+        """,("$id",previous.Id),("$parent",sourceId),("$child",accepted.TaskId),
+        ("$snapshot",JsonSerializer.Serialize(previous)),("$queued",queuedId));
+    var first=(BacklogCycle)Call(s,"StartQueue",seriesId)!;
+    Check(first.Phase=="analysis" && first.ParentId==sourceId && first.Remaining==queuedId &&
+        first.Equals(Call(s,"StartQueue",seriesId)),"continue last accepted parent before frozen PM list");
+    Reject(409,()=>Call(s,"StartBacklog",seriesId),"queue cannot replay as single cycle");
+    var analyst=PlanRun(s,first,"squirry");
+    Complete(s,analyst,"""{"analysis":"One missing scenario"}""");
+    var planning=(BacklogCycle)Call(s,"FinishBacklogPlan",first,project)!;
+    planning=(BacklogCycle)Call(s,"RecordBacklog",planning with {Inventory="backend/PublicationHistory.cs,frontend/usage.js"})!;
+    var lead=PlanRun(s,planning,"steve");
+    Complete(s,lead,"""{"module":"backend/PublicationHistory.cs","title":"Validate series","criteria":"Check history","contract":"AnotherSeriesContract"}""");
+    var slice=(BacklogCycle)Call(s,"FinishBacklogPlan",planning,project)!;
+    Check(slice.Phase=="delivery" && slice.Paths[0]=="backend/PublicationHistory.cs","planning beyond original modules");
+    var verify=(BacklogCycle)Call(s,"RecordBacklog",slice with {Phase="assess",TaskId=accepted.TaskId,
+        Contract=previous.Contract,PrNumber=101,MergeSha=previous.MergeSha})!;
+    Reject(409,()=>Call(s,"ClaimBacklog",verify with {MergeSha=new string('a',40)}),"no assessment on wrong proof");
+    var po=PlanRun(s,verify,"kitty");
+    Complete(s,po,"""{"decision":"done","reason":"verified scope"}""");
+    var next=(BacklogCycle)Call(s,"FinishBacklogPlan",verify,project)!;
+    Check(next.Phase=="select" && next.Series==seriesId && next.Id!=seriesId &&
+        s.Snapshot().Tasks.Single(t=>t.Id==sourceId).Status=="done","verified owner acceptance starts next PM selection");
+    Reject(409,()=>Call(s,"StopQueue",Guid.NewGuid().ToString("N")),"stop locked to current queue");
+    Check((bool)Call(s,"StopQueue",seriesId)! && (bool)Call(s,"QueueStopping",seriesId)!,"durable stop request");
+    var pm=PlanRun(s,next,"sam");
+    Complete(s,pm,"""{"number":1,"reason":"ready now"}""");
+    var check=(BacklogCycle)Call(s,"FinishBacklogPlan",next,project)!;
+    var analysis=PlanRun(s,check,"squirry");
+    Complete(s,analysis,"""{"blocked":"Missing proof"}""");
+    var held=(BacklogCycle)Call(s,"FinishBacklogPlan",check,project)!;
+    Check(!held.Active && held.Phase=="blocked" && s.Snapshot().Tasks.Single(t=>t.Id==queuedId).Status=="backlog",
+        "unsupported item is not marked done and cannot cause an infinite replay");
 }
 BacklogContracts.Run(root,schema,project);
 Console.WriteLine($"PASS {count} scoped code store assertions (disposable fixture only)");

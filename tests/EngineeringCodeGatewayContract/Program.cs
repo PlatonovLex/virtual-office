@@ -141,6 +141,32 @@ void Init(string directory)
     Git(directory, "commit", "-m", "Synthetic baseline");
 }
 Init(source); Init(copy);
+var syncRepo=Path.Combine(root,"sync");
+Init(syncRepo);
+var repository=new GitRepositoryGateway(configuration);
+var syncProject=project with {RepositoryPath=syncRepo};
+var syncBase=Git(syncRepo,"rev-parse","HEAD").Trim();
+var catalog=await repository.BacklogSourcesAsync(syncProject,syncBase,default);
+Check(catalog?.Inventory=="frontend/other.js","source inventory is built from validated Git blobs");
+Git(syncRepo,"switch","-c","vo/fixture");
+Write(syncRepo,sourcePath,replacement);
+Write(syncRepo,newPath,add);
+Git(syncRepo,"add","--",sourcePath,newPath);
+Git(syncRepo,"commit","-m","fixture");
+var syncHead=Git(syncRepo,"rev-parse","HEAD").Trim();
+var syncTree=Git(syncRepo,"rev-parse","HEAD^{tree}").Trim();
+var syncTarget=Git(syncRepo,"commit-tree",syncTree,"-p",syncBase,"-p",syncHead,"-m","test merge").Trim();
+Git(syncRepo,"switch","main");
+Git(syncRepo,"update-ref","refs/remotes/origin/main",syncTarget);
+var readConfig=typeof(GitRepositoryGateway).GetMethod("InspectCloneSourceAsync",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic)!;
+var localConfig=await (Task<string?>)readConfig.Invoke(repository,[executable,Path.Combine(syncRepo,".git"),CancellationToken.None])!;
+Task<bool> FF(string sha)=>repository.FastForwardBacklogAsync(syncProject,syncBase,syncTarget,sha,baseline,changes!,localConfig!,default);
+Write(syncRepo,"frontend/other.js","unrelated");
+Check(!await FF(syncHead) && Git(syncRepo,"rev-parse","HEAD").Trim()==syncBase,"dirty source preserved");
+Write(syncRepo,"frontend/other.js","const unchanged = true;\n");
+Check(!await FF(syncTarget) && Git(syncRepo,"rev-parse","HEAD").Trim()==syncBase,"mismatched merge proof rejected");
+Check(await FF(syncHead) && await FF(syncHead) && Git(syncRepo,"rev-parse","HEAD").Trim()==syncTarget,
+    "verified clean fast forward and read-only recovery after synchronization");
 var pin = Git(source, "rev-parse", "HEAD").Trim();
 Check(Git(copy, "rev-parse", "HEAD").Trim() == pin, "independent identical pinned Git fixtures");
 Git(copy, "switch", "-c", branch);

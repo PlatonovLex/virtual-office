@@ -36,7 +36,7 @@ async function note(agent,text) {
 }
 const availability=(s,id)=>s.providers.find(p=>p.id===id)?.available;
 const prior=['claude-code-sonnet-v1','codex-cli-v1','claude-code-sam-sonnet-v1','codex-cli-kitty-v1'];
-const health=await get('/api/health'); assert.equal(health.build,'V8.29'); assert.equal(health.pid,Number(pid));
+const health=await get('/api/health'); assert.equal(health.build,'V8.30'); assert.equal(health.pid,Number(pid));
 if (phase==='missing-auth') {
   const r=await runtime();
   assert(prior.every(id=>availability(r,id)===true)); assert.equal(availability(r,victor),false);

@@ -42,7 +42,9 @@ public sealed partial class GitRepositoryGateway
         foreach (var prior in previousCommits ?? [])
         {
             var earlier = await ReadCodeCommitTreeAsync(executable, repository, task, prior, parent, token);
-            if (earlier is null || earlier == priorTree || !PriorCodeTree(pinnedTree, earlier, changes)) return null;
+            if (earlier is null || earlier == priorTree ||
+                !await PublicationHistory.AcceptsAsync(pinnedTree, earlier, changes,
+                    oid => ReadSourceBlobAsync(executable, repository, oid, token))) return null;
             priorTree = earlier;
             parent = prior;
         }

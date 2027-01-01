@@ -68,7 +68,7 @@ function Start-Office([string]$phase) {
         if ($script:server.HasExited) { throw "QA API exited: see $run" }
         try {
             $health = Invoke-RestMethod "$base/api/health" -TimeoutSec 1
-            if ($health.status -eq 'ok' -and $health.pid -eq $script:server.Id -and $health.build -eq 'V8.29') { return }
+            if ($health.status -eq 'ok' -and $health.pid -eq $script:server.Id -and $health.build -eq 'V8.30') { return }
         } catch {}
         Start-Sleep -Milliseconds 100
     } while ((Get-Date) -lt $deadline)
@@ -96,7 +96,7 @@ try {
     [IO.File]::WriteAllText((Join-Path $dirs['foxy-config'] '.credentials.json'),'{}')
     Start-Office 'configured'; Run-Phase 'configured'; Stop-Office
     Start-Office 'restart'; Run-Phase 'restart'; Stop-Office
-    Write-Output "PASS V8.29 synthetic Foxy runtime isolation, accounting, restart. Evidence: $run"
+    Write-Output "PASS V8.30 synthetic Foxy runtime isolation, accounting, restart. Evidence: $run"
 } finally {
     Stop-Office
     foreach ($key in $saved.Keys) { [Environment]::SetEnvironmentVariable($key,$saved[$key],'Process') }
