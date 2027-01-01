@@ -63,6 +63,27 @@ static (GitHubPullRequestGateway Gateway, List<string[]> Calls) Fixture(params C
         return Task.FromResult(queue.Dequeue());
     }), calls);
 }
+{
+    async Task<bool> Verified(string head,string expectedBranch,int appId,string step)
+    {
+        var (remote,calls)=Fixture(
+            Ok(JsonSerializer.Serialize(new { total_count=1,check_runs=new[]{new {id=100L,head_sha=commit,
+                name="workspace-verify",status="completed",conclusion="failure",app=new{id=appId,slug="github-actions"}}} })),
+            Ok(JsonSerializer.Serialize(new {id=100L,run_id=300L,name="workspace-verify",head_sha=commit,
+                status="completed",conclusion="failure",steps=new[]{new{name=step,conclusion="failure"}}})),
+            Ok(JsonSerializer.Serialize(new {id=300L,head_sha=commit,status="completed",conclusion="failure",
+                @event="pull_request",path=".github/workflows/office-verify.yml",head_branch=expectedBranch,
+                pull_requests=new[]{new {number=42}}})),
+            Ok(Pull(shaOverride:head).Insert(1,"\"merged\":false,")));
+        var ok=await remote.FailedWorkspaceAsync(taskId,42,commit,default);
+        Check(calls.All(a=>a.Contains("GET")),"failed workspace proof is read only");
+        return ok;
+    }
+    const string step="Run isolated workspace";
+    Check(await Verified(commit,branch,15368,step) && !await Verified(baseCommit,branch,15368,step) &&
+        !await Verified(commit,branch+"-other",15368,step) && !await Verified(commit,branch,36,step) &&
+        !await Verified(commit,branch,15368,"Checkout"),"review follow-up requires exact SHA, task, job and failed test step");
+}
 static GitHubPullRequestGateway Configure(bool enabled, string? exe) => new(new ConfigurationBuilder().AddInMemoryCollection(
     new Dictionary<string, string?> { ["VirtualOffice:Engineering:AllowDocumentPublication"] = enabled.ToString(),
         ["VirtualOffice:Engineering:GitHubCliExecutable"] = exe }).Build());

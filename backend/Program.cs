@@ -169,8 +169,17 @@ app.MapGet("/api/engineering/backlog", () =>
     var cycle=store.LatestBacklog();
     return Results.Ok(new { cycle, stopping=store.QueueStopping(cycle?.Series) });
 });
-app.MapPost("/api/engineering/backlog/resume", (JsonElement request) =>
-    Results.Ok(store.ResumeLeadPlan(ReadEngineeringFields(request,"cycle")["cycle"])));
+app.MapPost("/api/engineering/backlog/resume", async (JsonElement request, EngineeringProjectRegistry projects,
+    GitHubPullRequestGateway github, CancellationToken ct) =>
+{
+    var id=ReadEngineeringFields(request,"cycle")["cycle"];
+    var last=store.LatestBacklog();
+    if(last?.Followup?.Cycle==id) return Results.Ok(last);
+    if(last is {Phase:"blocked",TaskId:not null} && last.Id==id &&
+        await store.ReviewRepairAsync(last,projects.Get("virtual-office"),github,ct) is {} resumed)
+        return Results.Ok(resumed);
+    return Results.Ok(store.ResumeLeadPlan(id));
+});
 app.MapPost("/api/engineering/backlog/stop", (JsonElement request) =>
     Results.Ok(new { stopping=store.StopQueue(ReadEngineeringFields(request,"series")["series"]) }));
 app.MapPost("/api/engineering/backlog", (JsonElement request, EngineeringWorkspaceProvisioner workspaces,

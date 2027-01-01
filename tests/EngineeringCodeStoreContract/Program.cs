@@ -584,6 +584,40 @@ using (var restarted = OpenStore())
 // One-shot permission. A manual card, demo card or hidden conversation cannot enter the PM list.
 var cycleId=Guid.NewGuid().ToString("N");
 var sourceId=Guid.NewGuid().ToString("N");
+{
+    const string earlier="tests/EngineeringCodeStoreContract/PriorLabelContract.cs";
+    const string initial="  RequireEqual($\"{expected} · {label}\", value, \"check\");\n  Check(other);\n";
+    const string suffix=" · READY";
+    var expected=initial.Replace("{label}","{label}"+suffix);
+    var scope=new ReviewRepair("cycle","task",10,baseCommit,"backend/Example.cs",Hash("module"),
+        "NewLabelContract","PriorLabelContract",Hash(initial),suffix);
+    string? Parse(string finding)=>(string?)typeof(ReviewRepair).GetMethod("RequestedSuffix",
+        BindingFlags.Static|BindingFlags.NonPublic)!.Invoke(null,[earlier,finding]);
+    bool Allowed(string after)=>(bool)typeof(ReviewRepair).GetMethod("PreservesTest",
+        BindingFlags.Instance|BindingFlags.NonPublic)!.Invoke(scope,[initial,after])!;
+    var finding=earlier+" (unchanged) — append «"+suffix+"»";
+    Check(Parse(finding)==suffix && Parse("other/"+finding)==null && Parse(finding+" « · EXTRA»")==null &&
+        Parse(finding.Replace("READY","R\\\""))==null,"one literal display suffix on the prior path only");
+    Check(Allowed(expected) && Allowed(expected.ReplaceLineEndings("\r\n")) &&
+        !Allowed(initial) && !Allowed(expected.Replace("RequireEqual","Contains")) &&
+        !Allowed(expected.Replace("Check(other);","")) && !Allowed(initial.Replace("check","check"+suffix)) &&
+        !Allowed(expected.Replace("READY","OTHER")),"preserve exact assertions, comments and negative cases");
+    var redo=new BacklogCycle("id","delivery","Review","now",Contract:scope.Contract,Module:scope.Module,
+        Analysis:"ok",Inventory:scope.Module,Followup:scope);
+    EngineeringCodeBaseline[] files=[new(scope.Module,Hash("module"),"module"),new(earlier,Hash(initial),initial),
+        new(redo.Path!,null,null)];
+    bool Matches(BacklogCycle item,EngineeringCodeBaseline[] input)=>(bool)typeof(BacklogCycle).GetMethod("Matches",
+        BindingFlags.Instance|BindingFlags.NonPublic)!.Invoke(item,[input])!;
+    Check(Matches(redo,files) && Matches(JsonSerializer.Deserialize<BacklogCycle>(JsonSerializer.Serialize(redo))!,files) &&
+        !Matches(redo with {Followup=null},files) && !Matches(redo with {Contract="OtherNewContract"},files) &&
+        !Matches(redo,[files[0],files[1] with {BeforeSha256=Hash("other")},files[2]]) &&
+        !Matches(redo,[files[0],files[2]]),"only the original module, earlier accepted test bytes and new contract");
+    var proof=new CodeQaView("task","card",baseCommit,11,"passed",null,
+        $"PASS GitHub Actions · office-verify · {baseCommit} · job 10 PASS isolated workspace: network, mounts, environment and SQLite\n"+
+        "PASS backlog contract NewLabelContract\nPASS backlog contract PriorLabelContract\n",null,null,null,"now");
+    Check(proof.Terminal==WorkspaceReport.Describe(baseCommit,11,"NewLabelContract",true),
+        "both tests are recorded while the terminal identifies the new contract");
+}
 BacklogCycle cycle;
 RuntimeRunView PlanRun(OfficeStore s,BacklogCycle state,string employee)
 {
