@@ -7,11 +7,34 @@ permissions:
   contents: read
 
 jobs:
+  workspace:
+    name: workspace-verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          global-json-file: global.json
+      - name: Prepare test bundle
+        run: |
+          if ! test -x /usr/bin/bwrap; then sudo apt-get update && sudo apt-get install -y bubblewrap; fi
+          dotnet publish tests/EngineeringCodeStoreContract -c Release -r linux-x64 --self-contained false -o "$RUNNER_TEMP/bundle"
+          cp backend/schema.sql "$RUNNER_TEMP/bundle/schema.sql"
+      - name: Run isolated workspace
+        run: python3 -I qa/isolated-workspace.py "$RUNNER_TEMP/bundle"
   verify:
+    needs: workspace
+    if: always()
     name: office-verify
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
+      - name: Require isolated workspace
+        if: needs.workspace.result != 'success'
+        run: exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false

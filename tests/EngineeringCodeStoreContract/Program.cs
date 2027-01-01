@@ -13,6 +13,20 @@ if (!Directory.Exists(root) || !Path.GetFileName(root).StartsWith("code-store-",
     throw new ArgumentException("Expected disposable code-store directory.");
 for (var d = new DirectoryInfo(root); d is not null; d = d.Parent)
     if ((d.Attributes & FileAttributes.ReparsePoint) != 0) throw new ArgumentException("Reparse fixture path.");
+if(Environment.GetEnvironmentVariable("VO_ISOLATED")=="1")
+{
+    if(!OperatingSystem.IsLinux() || root!="/tmp/qa/.runs/code-store-isolated" ||
+        Environment.GetEnvironmentVariables().Keys.Cast<string>().Any(k=>k is not ("HOME" or "DOTNET_EnableDiagnostics" or "VO_ISOLATED" or "PWD")) ||
+        Directory.EnumerateFileSystemEntries("/").Any(p=>p is not ("/usr" or "/lib" or "/lib64" or "/runtime" or "/app" or "/tmp" or "/dev" or "/proc")) ||
+        File.ReadLines("/proc/net/dev").Skip(2).Any(line=>!line.TrimStart().StartsWith("lo:",StringComparison.Ordinal)) ||
+        File.Exists("/app/virtual-office.db") || Directory.Exists("/app/.git") || Directory.Exists("/home"))
+        throw new Exception("Unexpected worker environment");
+    using var client=new System.Net.Sockets.TcpClient();
+    try { client.Connect(System.Net.IPAddress.Loopback,5187); throw new Exception("Host listener reached"); }
+    catch(System.Net.Sockets.SocketException e) when(e.SocketErrorCode is System.Net.Sockets.SocketError.ConnectionRefused or
+        System.Net.Sockets.SocketError.NetworkUnreachable or System.Net.Sockets.SocketError.HostUnreachable) { }
+    Console.WriteLine("PASS workspace isolation probe");
+}
 var db = Path.Combine(root, "fixture.db");
 if (File.Exists(db)) throw new ArgumentException("Fixture already exists.");
 var schema = Path.GetFullPath(args[1]);
