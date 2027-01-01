@@ -1,8 +1,9 @@
 # Find only a separately installed, user-facing Codex CLI, not desktop internal tooling.
-param([switch]$Login, [switch]$Kitty, [switch]$Victor, [switch]$Luis)
+param([switch]$Login, [switch]$Kitty, [switch]$Victor, [switch]$Luis, [switch]$Squirry)
 $ErrorActionPreference = 'Stop'
+if ($Squirry) { $env:VirtualOffice__SquirryCodex__Enabled = 'false' }
 if ($Luis) { $env:VirtualOffice__LuisCodex__Enabled = 'false' }
-if (($Kitty -and $Victor) -or ($Luis -and ($Kitty -or $Victor))) { throw 'Choose only one Codex employee slot.' }
+if (($Kitty -and $Victor) -or ($Luis -and ($Kitty -or $Victor)) -or ($Squirry -and ($Kitty -or $Victor -or $Luis))) { throw 'Choose only one Codex employee slot.' }
 if ($Kitty) { $env:VirtualOffice__KittyCodex__Enabled = 'false' }
 if ($Victor) { $env:VirtualOffice__VictorCodex__Enabled = 'false' }
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
@@ -31,10 +32,10 @@ if (-not $exe -or $exe -notmatch '^(?:[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+[\\/
     throw 'Standalone Codex CLI not found. Install with npm install -g @openai/codex; open a new terminal and run the login script again.'
 }
 $exe = (Resolve-Path -LiteralPath $exe).Path
-$employee = if ($Kitty) { 'kitty' } elseif ($Luis) { 'luis' } elseif ($Victor) { 'victor' } else { 'anna' }
-$name = if ($Kitty) { 'Kitty' } elseif ($Luis) { 'Luis' } elseif ($Victor) { 'Victor' } else { 'Anna' }
-$optionalPrefix = if ($Kitty) { 'KittyCodex' } elseif ($Luis) { 'LuisCodex' } elseif ($Victor) { 'VictorCodex' } else { $null }
-$loginLauncher = if ($Kitty) { 'Login-Kitty-Codex.cmd' } elseif ($Luis) { 'Login-Luis-Codex.cmd' } elseif ($Victor) { 'Setup-Victor-Codex.cmd' } else { 'Login-Anna-Codex.cmd' }
+$employee = if ($Kitty) { 'kitty' } elseif ($Luis) { 'luis' } elseif ($Squirry) { 'squirry' } elseif ($Victor) { 'victor' } else { 'anna' }
+$name = if ($Kitty) { 'Kitty' } elseif ($Luis) { 'Luis' } elseif ($Squirry) { 'Squirry' } elseif ($Victor) { 'Victor' } else { 'Anna' }
+$optionalPrefix = if ($Kitty) { 'KittyCodex' } elseif ($Luis) { 'LuisCodex' } elseif ($Squirry) { 'SquirryCodex' } elseif ($Victor) { 'VictorCodex' } else { $null }
+$loginLauncher = if ($Kitty) { 'Login-Kitty-Codex.cmd' } elseif ($Luis) { 'Login-Luis-Codex.cmd' } elseif ($Squirry) { 'Login-Squirry-Codex.cmd' } elseif ($Victor) { 'Setup-Victor-Codex.cmd' } else { 'Login-Anna-Codex.cmd' }
 if ($optionalPrefix) {
     . (Join-Path $PSScriptRoot 'Configure-RuntimePaths.ps1')
     $codexHome = New-OfficeRuntimeDirectory (Join-Path $root "backend\data\codex-${employee}-home")

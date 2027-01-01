@@ -217,7 +217,7 @@ using(var s=OpenStore())
 }
 using(var conn=OpenDb())
 {
-    Check((string?)Scalar(conn,"SELECT value FROM settings WHERE key='schema_version'")=="33"&&
+    Check((string?)Scalar(conn,"SELECT value FROM settings WHERE key='schema_version'")=="34"&&
         (string?)Scalar(conn,"PRAGMA integrity_check")=="ok"&&Scalar(conn,"PRAGMA foreign_key_check") is null,"V23 migration and integrity");
     Check((string?)Scalar(conn,$"SELECT status FROM agent_runs WHERE id='{old.Id}'")=="timeout"&&
         (string?)Scalar(conn,$"SELECT error FROM agent_runs WHERE id='{old.Id}'")==old.Error&&
@@ -466,7 +466,7 @@ using(var s=OpenStore())
     Check(snapshot.Revision==snapshot.History.Last()&&snapshot.Campaign?.LastRound==6,"atomic latest/history/campaign snapshot agrees");
 }
 using(var conn=OpenDb())
-    Check((string?)Scalar(conn,"SELECT value FROM settings WHERE key='schema_version'")=="33" &&
+    Check((string?)Scalar(conn,"SELECT value FROM settings WHERE key='schema_version'")=="34" &&
         (string?)Scalar(conn,"PRAGMA integrity_check")=="ok"&&Scalar(conn,"PRAGMA foreign_key_check") is null,"V21 migration, campaign history and multiple rounds retain FK integrity");
 
 // Reproduce V21 terminal history + a failed exact author pass. A V22 retry
@@ -564,7 +564,7 @@ using(var conn=OpenDb())
         (long)Scalar(conn,"SELECT COUNT(*) FROM engineering_revision_author_retries")! ==2,"original claim and both immutable retry audit records preserved");
     try { Exec(conn,"UPDATE engineering_revision_author_retries SET previous_error='tampered'"); throw new Exception("Audit mutation accepted"); }
     catch(SqliteException){Check(true,"retry audit immutable at SQL level");}
-    Check((string?)Scalar(conn,"SELECT value FROM settings WHERE key='schema_version'")=="33"&&
+    Check((string?)Scalar(conn,"SELECT value FROM settings WHERE key='schema_version'")=="34"&&
         (string?)Scalar(conn,"PRAGMA integrity_check")=="ok"&&Scalar(conn,"PRAGMA foreign_key_check") is null,"V23 bounded retries preserve integrity and all FK evidence");
 }
 

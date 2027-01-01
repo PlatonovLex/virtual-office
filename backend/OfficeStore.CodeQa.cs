@@ -252,7 +252,7 @@ public sealed partial class OfficeStore
     {
         try
         {
-            using var json = JsonDocument.Parse(output, new JsonDocumentOptions { MaxDepth = 3 });
+            using var json = JsonDocument.Parse(SourceResponseEnvelope.Unwrap(output), new JsonDocumentOptions { MaxDepth = 3 });
             var names = json.RootElement.EnumerateObject().Select(p => p.Name).Order(StringComparer.Ordinal);
             if (!names.SequenceEqual(new[]{"checks","commitSha","decision","defects"})) return null;
             var report = json.RootElement.Deserialize<CodeQaReport>(CodeJson);

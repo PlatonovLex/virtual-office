@@ -62,6 +62,21 @@ internal static class PeerRuntimeContract
                 !Prompt(luis,qa).Contains("PRIVATE-HISTORY") && Prompt(luis,own).Contains("Луис") &&
                 (await victor.ExecuteAsync(vic with { CodeQa=qa.CodeQa },default)).Outcome=="failed" &&
                 (await luis.ExecuteAsync(qa with { IsOwnerChat=true },default)).Outcome=="failed","pinned QA, private history isolated");
+            config["VirtualOffice:SquirryCodex:Enabled"]="true";
+            config["VirtualOffice:SquirryCodex:Executable"]=Environment.ProcessPath;
+            config["VirtualOffice:SquirryCodex:WorkingDirectory"]=Dir("squirry-workspace");
+            config["VirtualOffice:SquirryCodex:Home"]=luisHome;
+            Check(CodexCliRuntimeAdapter.TryCreate(config,squirry:true) is null,"analyst cannot share QA home");
+            var analystHome=Dir("analyst-home");
+            config["VirtualOffice:SquirryCodex:Home"]=analystHome;
+            Check(CodexCliRuntimeAdapter.TryCreate(config,squirry:true) is null,"analyst requires own login");
+            File.WriteAllText(Path.Combine(analystHome,"auth.json"),"fixture-only");
+            var analyst=CodexCliRuntimeAdapter.TryCreate(config,squirry:true)!;
+            var analysis=Request("squirry",analyst) with { Backlog=new("squirry","selected candidate") };
+            Check(analyst.Id=="codex-cli-squirry-v1" && Prompt(analyst,analysis)=="selected candidate" &&
+                Prompt(analyst,analysis with {Backlog=null}).Contains("Сквирри") &&
+                (await luis.ExecuteAsync(own with {Backlog=analysis.Backlog},default)).Outcome=="failed" &&
+                (await analyst.ExecuteAsync(analysis,default)).Outcome=="failed","analyst context, role and binding isolated");
             var report = new CodeQaReport(qa.CodeQa!.CommitSha,"passed",["Verified coverage"],[]);
             foreach(var stage in new[]{1,2,3})
             {

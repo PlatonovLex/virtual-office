@@ -111,11 +111,15 @@ public sealed partial class RuntimeOrchestrator
         try
         {
             if (!await github.PassedOfficeChecksAsync(qa.CommitSha,timeout.Token)) return null;
+            var contracts = code.Changes?.Where(c => c.BeforeSha256 is null &&
+                c.Path == BacklogPrompt.Directory + Path.GetFileNameWithoutExtension(c.Path) + ".cs" &&
+                BacklogPrompt.ValidName(Path.GetFileNameWithoutExtension(c.Path))).ToArray();
+            if(contracts is {Length:>1}) return null;
+            if(contracts is [var test])
+                return await github.ReadBuildEvidenceAsync(qa,timeout.Token,
+                    "PASS backlog contract "+Path.GetFileNameWithoutExtension(test.Path));
             if(code.Changes is [var change])
             {
-                var name=Path.GetFileNameWithoutExtension(change.Path);
-                if(BacklogPrompt.ValidName(name) && change.Path==BacklogPrompt.Directory+name+".cs")
-                    return await github.ReadBuildEvidenceAsync(qa,timeout.Token,"PASS backlog contract "+name);
                 if(change.Path==BacklogPrompt.Directory+"AllowlistContractTests.cs")
                 {
                     var build=await github.ReadBuildEvidenceAsync(qa,timeout.Token);

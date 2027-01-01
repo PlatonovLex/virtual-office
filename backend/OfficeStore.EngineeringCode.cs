@@ -140,9 +140,8 @@ public sealed partial class OfficeStore
                 return new EngineeringCodeStart(existing.View, null);
             }
             if (Scalar(connection,tx,"SELECT snapshot FROM backlog_cycles WHERE task_id=$id AND active=1",("$id",taskId)) is string snapshot &&
-                (client!=taskId || baselines is not [{BeforeSha256:null, Content:null} baseline] ||
-                 baseline.Path!=JsonSerializer.Deserialize<BacklogCycle>(snapshot)!.Path))
-                throw Conflict("Циклу разрешён только один новый файл согласованного контракта.");
+                (client!=taskId || !JsonSerializer.Deserialize<BacklogCycle>(snapshot)!.Matches(baselines)))
+                throw Conflict("Область изменений не совпадает с заданием цикла.");
             var pair = ReserveEngineeringPair(connection, tx, engineering, peerReview: true);
             if (!EngineeringDocumentProjectMatches(project, engineering, fingerprint) ||
                 !CodeWorkspaceAuthorized(connection, tx, engineering, fingerprint, expectedWorkspaceId) ||
@@ -199,10 +198,13 @@ public sealed partial class OfficeStore
         return task.TaskStatus == "in_progress" && CodeWorkspaceAuthorized(connection, tx, task, fingerprint, row.View.WorkspaceId, row);
     }
 
-    private static bool TryParseCodeProposal(string output, RuntimeRunView run, string? sessionRef, EngineeringCodeRow row,
+    private static bool TryParseCodeProposal(SqliteConnection db, SqliteTransaction tx, string output, RuntimeRunView run, string? sessionRef, EngineeringCodeRow row,
         out EngineeringCodeChange[]? changes)
     {
         if (!EngineeringCodeGateway.TryParseProposal(output, row.View.Baselines, out changes) || changes is null) return false;
+        if (changes.Length != row.View.Baselines.Length &&
+            Scalar(db,tx,"SELECT 1 FROM backlog_cycles WHERE task_id=$id OR json_extract(snapshot,'$.FirstTaskId')=$id",
+                ("$id",row.View.TaskId)) is not null) return false;
         if (changes.Any(f => ContainsEngineeringSessionReference(f.Content, run.SessionRef, sessionRef)))
         {
             changes = null;

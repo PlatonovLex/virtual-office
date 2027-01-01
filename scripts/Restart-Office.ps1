@@ -124,6 +124,8 @@ try {
     catch { $env:VirtualOffice__VictorCodex__Enabled = 'false'; Write-Warning 'Optional Victor slot could not be prepared. Anna and Kitty remain unchanged.' }
     try { & (Join-Path $PSScriptRoot 'Configure-Codex.ps1') -Luis }
     catch { $env:VirtualOffice__LuisCodex__Enabled = 'false'; Write-Warning 'Optional Luis slot unavailable.' }
+    try { & (Join-Path $PSScriptRoot 'Configure-Codex.ps1') -Squirry }
+    catch { $env:VirtualOffice__SquirryCodex__Enabled = 'false'; Write-Warning 'Optional Squirry slot unavailable.' }
     $node = Get-Command node.exe -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($node) { $env:VirtualOffice__QaNode = $node.Source }
     # Configure-Codex is dot-sourced and uses its own $exe variable; restore the backend path.
@@ -221,11 +223,12 @@ try {
     $kittyReady = @($newRuntime.providers | Where-Object { $_.id -eq 'codex-cli-kitty-v1' -and $_.available -eq $true }).Count -eq 1
     $samReady = @($newRuntime.providers | Where-Object { $_.id -eq 'claude-code-sam-sonnet-v1' -and $_.available -eq $true }).Count -eq 1
     $luisReady = @($newRuntime.providers | Where-Object { $_.id -eq 'codex-cli-luis-v1' -and $_.available -eq $true }).Count -eq 1
+    $squirryReady = @($newRuntime.providers | Where-Object { $_.id -eq 'codex-cli-squirry-v1' -and $_.available -eq $true }).Count -eq 1
     $victorReady = @($newRuntime.providers | Where-Object { $_.id -eq 'codex-cli-victor-v1' -and $_.available -eq $true }).Count -eq 1
     $foxyReady = @($newRuntime.providers | Where-Object { $_.id -eq 'claude-code-foxy-sonnet-v1' -and $_.available -eq $true }).Count -eq 1
     [IO.File]::WriteAllText($activePath,(@{instance=$instance;pid=$child.Id;exe=$exe;startedAt=(Get-Date).ToString('o')}|ConvertTo-Json -Compress),$encoding)
     $phase='ready'
-    Write-State 'ready' "Virtual Office $($newHealth.build) is serving port 5187. PID $($child.Id). Steve/Anna adapters available. Kitty configured: $kittyReady; Sam configured: $samReady; Victor configured: $victorReady; Foxy configured: $foxyReady. Luis configured: $luisReady."
+    Write-State 'ready' "Virtual Office $($newHealth.build) is serving port 5187. PID $($child.Id). Steve/Anna adapters available. Kitty configured: $kittyReady; Sam configured: $samReady; Victor configured: $victorReady; Foxy configured: $foxyReady. Luis configured: $luisReady. Squirry configured: $squirryReady."
     # The prepared build is consumed; next restart must create a new marker/release.
     if (Test-Path -LiteralPath $preparedPath) { Remove-Item -LiteralPath $preparedPath }
 } catch {

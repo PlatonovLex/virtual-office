@@ -8,7 +8,7 @@
   const total = byId('usage-total'), coverage = byId('usage-coverage'), range = byId('usage-range');
   const fmt = new Intl.NumberFormat('ru-RU');
   const number = value => value == null ? '—' : fmt.format(value);
-  const providers = { 'claude-code-sonnet-v1': 'Claude Code', 'codex-cli-v1': 'OpenAI Codex', 'codex-cli-kitty-v1': 'OpenAI Codex', 'claude-code-sam-sonnet-v1': 'Claude Code', 'codex-cli-victor-v1': 'OpenAI Codex', 'codex-cli-luis-v1': 'OpenAI Codex', 'claude-code-foxy-sonnet-v1': 'Claude Code' };
+  const providers = { 'claude-code-sonnet-v1': 'Claude Code', 'codex-cli-v1': 'OpenAI Codex', 'codex-cli-kitty-v1': 'OpenAI Codex', 'claude-code-sam-sonnet-v1': 'Claude Code', 'codex-cli-victor-v1': 'OpenAI Codex', 'codex-cli-luis-v1': 'OpenAI Codex', 'codex-cli-squirry-v1': 'OpenAI Codex', 'claude-code-foxy-sonnet-v1': 'Claude Code' };
   const node = (tag, text, css) => {
     const el = document.createElement(tag);
     el.textContent = text;

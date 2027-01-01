@@ -43,7 +43,7 @@ function Start-Office([string]$phase) {
     do {
         $script:server.Refresh()
         if ($script:server.HasExited) { throw "QA API exited: see $run" }
-        try { $health = Invoke-RestMethod "$base/api/health" -TimeoutSec 1; if ($health.status -eq 'ok' -and $health.pid -eq $script:server.Id -and $health.build -eq 'V8.28') { return } } catch {}
+        try { $health = Invoke-RestMethod "$base/api/health" -TimeoutSec 1; if ($health.status -eq 'ok' -and $health.pid -eq $script:server.Id -and $health.build -eq 'V8.29') { return } } catch {}
         Start-Sleep -Milliseconds 100
     } while ((Get-Date) -lt $deadline)
     throw 'QA API identity/version not verified.'

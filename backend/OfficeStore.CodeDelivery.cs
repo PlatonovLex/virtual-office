@@ -61,7 +61,7 @@ public sealed partial class OfficeStore
             var run = FindRun(db, tx, row.View.RunId);
             if (!row.View.CanRecover || run != input.Run || FindTask(db, tx, id) != input.Task ||
                 !row.View.Baselines.SequenceEqual(input.Code.Baselines) ||
-                !TryParseCodeProposal(json, run, run.SessionRef, row, out var changes) || changes is null)
+                !TryParseCodeProposal(db, tx, json, run, run.SessionRef, row, out var changes) || changes is null)
                 throw Conflict("Не удалось подтвердить сохранённый ответ и его связь с исходной попыткой.");
             var digest = CodeHash(row.View.Baselines, changes);
             Execute(db, tx, """
@@ -163,7 +163,7 @@ public sealed partial class OfficeStore
         if (verified) _ = UpdateStatus(db, tx, code.TaskId, "review", code.AuthorId, "manual");
         Event(db, tx, verified ? "engineering.code.published" : "engineering.code.publication_blocked",
             code.AuthorId, verified ? code.ReviewerId : null, code.TaskId,
-            verified ? $"PR #{result.Number} опубликован. Коммит {pub.CommitSha} ожидает независимого ревью." : error!, "manual");
+            PublicationAudit.Describe(code.TaskId, code.AuthorId, pub.CommitSha, verified ? result.Number : null, error), "manual");
         if (verified && withReview)
             return EnqueueCodeReview(db, tx, project, code.TaskId, code.WorkspaceId, code.RunId,
                 code.ProposalSha256!, pub.CommitSha!, result.Number!.Value, automatic);

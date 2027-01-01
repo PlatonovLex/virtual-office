@@ -21,6 +21,7 @@ builder.Services.AddSingleton(sp => new ClaudeRuntimeCapability(ClaudeCodeRuntim
 builder.Services.AddSingleton(sp => new CodexRuntimeCapability(CodexCliRuntimeAdapter.TryCreate(sp.GetRequiredService<IConfiguration>())));
 builder.Services.AddSingleton(sp => new KittyCodexRuntimeCapability(CodexCliRuntimeAdapter.TryCreate(sp.GetRequiredService<IConfiguration>(), kitty: true)));
 builder.Services.AddSingleton(sp => new LuisCodexRuntimeCapability(CodexCliRuntimeAdapter.TryCreate(sp.GetRequiredService<IConfiguration>(), luis: true)));
+builder.Services.AddSingleton(sp => new SquirryCodexRuntimeCapability(CodexCliRuntimeAdapter.TryCreate(sp.GetRequiredService<IConfiguration>(), squirry: true)));
 builder.Services.AddSingleton(sp => new VictorCodexRuntimeCapability(CodexCliRuntimeAdapter.TryCreate(sp.GetRequiredService<IConfiguration>(), victor: true)));
 builder.Services.AddSingleton(sp => new SamClaudeRuntimeCapability(ClaudeCodeRuntimeAdapter.TryCreate(sp.GetRequiredService<IConfiguration>(), sam: true)));
 builder.Services.AddSingleton(sp => new FoxyClaudeRuntimeCapability(ClaudeCodeRuntimeAdapter.TryCreate(sp.GetRequiredService<IConfiguration>(), foxy: true)));
@@ -97,6 +98,7 @@ app.Use(async (context, next) =>
     else if (context.Request.Path.StartsWithSegments("/api/runtime/claude") || context.Request.Path.StartsWithSegments("/api/runtime/codex") ||
         context.Request.Path.StartsWithSegments("/api/runtime/kitty-codex") || context.Request.Path.StartsWithSegments("/api/runtime/sam-claude") ||
         context.Request.Path.StartsWithSegments("/api/runtime/luis-codex") ||
+        context.Request.Path.StartsWithSegments("/api/runtime/squirry-codex") ||
         context.Request.Path.StartsWithSegments("/api/runtime/victor-codex") || context.Request.Path.StartsWithSegments("/api/runtime/foxy-claude") ||
         context.Request.Path.StartsWithSegments("/api/chat") ||
         (HttpMethods.IsPost(context.Request.Method) && context.Request.Path.StartsWithSegments("/api/consultations")))
@@ -119,7 +121,7 @@ else
     app.MapGet("/", () => Results.Ok(new { name = "Virtual Office", mode = "demo", office = "/api/office" }));
 }
 
-app.MapGet("/api/health", () => Results.Ok(new { status = "ok", mode = "demo", build = "V8.28", managedInstance, pid = Environment.ProcessId }));
+app.MapGet("/api/health", () => Results.Ok(new { status = "ok", mode = "demo", build = "V8.29", managedInstance, pid = Environment.ProcessId }));
 app.MapGet("/api/office", () => store.Snapshot());
 app.MapGet("/api/usage", (string? period) => store.ReportUsage(period));
 // The bounded discussion is launched only by an explicit local JSON POST.
@@ -171,8 +173,8 @@ app.MapPost("/api/engineering/backlog", (JsonElement request, EngineeringWorkspa
     var fields=ReadEngineeringFields(request,"clientId");
     var cap=runtime.CodePublicationCapability(code,github);
     if(!workspaces.Enabled || !cap.Available || !runtime.CodeQaCapability(github).Available ||
-       !runtime.AcceptanceCapability(github).Available)
-        throw new OfficeApiException(409,cap.Reason ?? "Не готовы рабочие копии, QA или приёмка.");
+       !runtime.AcceptanceCapability(github).Available || !runtime.AnalystAvailable)
+        throw new OfficeApiException(409,cap.Reason ?? "Не готовы рабочие копии, аналитик, QA или приёмка.");
     return Results.Ok(store.StartBacklog(fields["clientId"]));
 });
 app.MapGet("/api/engineering/projects", (EngineeringProjectRegistry projects) => Results.Ok(projects.List()));
@@ -584,6 +586,14 @@ app.MapPost("/api/runtime/luis-codex/bind", async (ClaudeBindRequest request, IH
 });
 app.MapPost("/api/runtime/luis-codex/step", async (RuntimeStepRequest request, CancellationToken cancellationToken) =>
     Results.Ok(new RuntimeStepResponse(await runtime.ProductEmployeeStepAsync(request.WorkItemId, RuntimeBindings.LuisCodex, cancellationToken))));
+app.MapPost("/api/runtime/squirry-codex/bind", async (ClaudeBindRequest request, IHubContext<OfficeHub> hub) =>
+{
+    var agent = runtime.BindProductEmployee(request.AgentId, RuntimeBindings.SquirryCodex);
+    await Notify(hub, app.Logger);
+    return Results.Ok(agent);
+});
+app.MapPost("/api/runtime/squirry-codex/step", async (RuntimeStepRequest request, CancellationToken cancellationToken) =>
+    Results.Ok(new RuntimeStepResponse(await runtime.ProductEmployeeStepAsync(request.WorkItemId, RuntimeBindings.SquirryCodex, cancellationToken))));
 app.MapPost("/api/runtime/sam-claude/bind", async (ClaudeBindRequest request, IHubContext<OfficeHub> hub) =>
 {
     var agent = runtime.BindProductEmployee(request.AgentId, RuntimeBindings.SamClaude);

@@ -81,7 +81,7 @@ var recovery = Seed("foxy"); var publishing = Seed("victor");
 var a = Seed("victor"); var b = Seed("foxy"); var rejected = Seed("victor"); var interrupted = Seed("victor"); var partial = Seed("foxy");
 using (var store = OpenStore())
 {
-    using (var migration = OpenDb()) Check((string?)Scalar(migration,"SELECT value FROM settings WHERE key='schema_version'") == "33", "additive V23 to V33 migration");
+    using (var migration = OpenDb()) Check((string?)Scalar(migration,"SELECT value FROM settings WHERE key='schema_version'") == "34", "additive V23 to V34 migration");
     Check(View(store,a) is null, "new task initially has no code run");
     var first = Start(store,a);
     Check(first.Run is { AgentId: "victor", RuntimeId:"codex-cli-victor-v1" } && first.View is { Status:"proposing", AuthorId:"victor", ReviewerId:"foxy" }, "immutable Victor/Foxy author/reviewer and claimed native run");
@@ -561,6 +561,8 @@ using(var s=OpenStore())
         INSERT INTO product_workflows VALUES($flow,'planned',NULL,'now','now');
         INSERT INTO product_workflow_tasks VALUES($flow,1,$source);
         """,("$source",sourceId),("$flow",Guid.NewGuid().ToString("N")));
+    Reject(409,()=>Call(s,"StartBacklog",cycleId),"analyst required before any dispatch");
+    Call(s,"BindLive","squirry","codex-cli-squirry-v1");
     cycle=(BacklogCycle)Call(s,"StartBacklog",cycleId)!;
     Check(cycle.Phase=="select" && cycle.Equals(Call(s,"StartBacklog",cycleId)),"same client returns same cycle");
     Reject(409,()=>Call(s,"StartBacklog",Guid.NewGuid().ToString("N")),"single active cycle");
@@ -568,8 +570,19 @@ using(var s=OpenStore())
     Complete(s,pm,JsonSerializer.Serialize(new {number=1,reason=new string('я',520)}));
     cycle=(BacklogCycle)Call(s,"RecordBacklog",cycle with {Phase="blocked",Note="Не подтверждено обоснование Сэма."})!;
 }
+// Exercise the V33 constraint migration with a completed PM lease and an untouched ticket.
+using(var old=OpenDb())
+{
+    var oldDdl=(string)Scalar(old,"SELECT sql FROM sqlite_master WHERE name='backlog_decisions'")!;
+    Exec(old,"ALTER TABLE backlog_decisions RENAME TO decisions_fixture;");
+    Exec(old,oldDdl.Replace("'squirry',","",StringComparison.Ordinal));
+    Exec(old,"INSERT INTO backlog_decisions SELECT * FROM decisions_fixture; DROP TABLE decisions_fixture; UPDATE settings SET value='33' WHERE key='schema_version';");
+}
 using(var s=OpenStore())
 {
+    using(var migrated=OpenDb())
+        Check((string?)Scalar(migrated,"SELECT value FROM settings WHERE key='schema_version'")=="34" &&
+            Scalar(migrated,"PRAGMA foreign_key_check") is null,"V33 planning upgrade preserves references");
     Check(cycle.Equals(Call(s,"LatestBacklog")) && Call(s,"ClaimBacklog",cycle)==null,"restart never resends a paid planning request");
     var countBefore=s.RuntimeRuns().Length;
     Check(!(bool)Call(s,"ReconcileBacklogDecision",cycle with {Note="other failure"},project)!,"unrelated stop is not eligible");
@@ -579,10 +592,15 @@ using(var s=OpenStore())
     Check(s.RuntimeRuns().Length==countBefore && plan.Reason?.Length==520 &&
         s.Snapshot().Tasks.Any(t=>t.AssigneeId=="steve" && t.Description.Contains(cycle.Note) && t.Status=="done"),
         "no replay, truncation or stale ticket");
-    Check(plan.ParentId==sourceId && plan.Phase=="plan","decision linked to original specialist card");
+    Check(plan.ParentId==sourceId && plan.Phase=="analysis","decision linked to original specialist card");
     Reject(409,()=>s.ChangeStatus(sourceId,"in_progress"),"parent reserved");
+    var analyst=PlanRun(s,plan,"squirry");
+    Check(analyst.RuntimeId=="codex-cli-squirry-v1","analyst uses dedicated GPT");
+    Complete(s,analyst,"""{"analysis":"Verify clean and blocked content"}""");
+    plan=(BacklogCycle)Call(s,"FinishBacklogPlan",plan,project)!;
+    Check(plan.Phase=="plan" && plan.Analysis=="Verify clean and blocked content","analysis persisted for lead");
     var lead=PlanRun(s,plan,"steve");
-    Complete(s,lead,"""{"contract":"IsolatedStoreContract","title":"Store regression","criteria":"Verify isolation"}""");
+    Complete(s,lead,"""{"module":"content","contract":"IsolatedStoreContract","title":"Store regression","criteria":"Verify isolation"}""");
     var delivery=(BacklogCycle)Call(s,"FinishBacklogPlan",plan,project)!;
     Check(delivery.Phase=="delivery" && delivery.Path=="tests/EngineeringCodeStoreContract/IsolatedStoreContract.cs" &&
         s.Snapshot().Tasks.Single(t=>t.Id==sourceId).Status=="in_progress","bounded slice leaves full task open");
@@ -592,13 +610,24 @@ using(var s=OpenStore())
     s.FinishEngineeringWorkspace(id,ws,true,"vo/task-"+id,baseCommit,null);
     Reject(409,()=>Start(s,(id,ws,id),baselines),"no scope substitution");
     Reject(409,()=>Start(s,(id,ws,id),[new(delivery.Path!,Hash("a"),"a")]),"new file only");
-    var proposalRun=Start(s,(id,ws,id),[new(delivery.Path!,null,null)]).Run!;
+    Reject(409,()=>Start(s,(id,ws,id),[new(delivery.Path!,null,null)]),"test alone cannot replace product change");
+    var product = new EngineeringCodeBaseline("backend/PublicationContent.cs",Hash("before"),"before");
+    Reject(409,()=>Start(s,(id,ws,id),[product,new(delivery.Path!,Hash("a"),"a")]),"cannot overwrite prior test");
+    Reject(409,()=>Start(s,(id,ws,id),[product with { Path="backend/Program.cs" },new(delivery.Path!,null,null)]),"cannot substitute product");
+    var proposalRun=Start(s,(id,ws,id),[product,new(delivery.Path!,null,null)]).Run!;
     Reject(409,()=>Call(s,"TransferBacklog",delivery,project),"no transfer of active proposal");
     Call(s,"CompleteRun",proposalRun.Id,new AgentExecutionResult("timeout","No proposal"));
     var alternative=(BacklogCycle)Call(s,"TransferBacklog",delivery,project)!;
     Check(alternative.FirstTaskId==id && alternative.Path==delivery.Path &&
         s.GetEngineeringTask(alternative.TaskId!).AssigneeId=="foxy","timeout transfers same scope only once");
     Reject(409,()=>Call(s,"TransferBacklog",delivery,project),"no duplicate successor");
+    var successor=alternative.TaskId!;
+    var successorWs=s.ReserveEngineeringWorkspace(successor,project).Task.WorkspaceId!;
+    s.FinishEngineeringWorkspace(successor,successorWs,true,"vo/task-"+successor,baseCommit,null);
+    var retry=Start(s,(successor,successorWs,successor),[product,new(delivery.Path!,null,null)]).Run!;
+    var subset=JsonSerializer.Serialize(new { changes=new[]{new {path=delivery.Path!,content="only a test"}} });
+    Check(Complete(s,retry,subset).Status=="failed" && s.GetEngineeringTask(successor).TaskStatus=="in_progress",
+        "developer cannot drop the product file from the proposal");
     var stopped=(BacklogCycle)Call(s,"RecordBacklog",alternative with { Phase="blocked",Note="Fixture stop" })!;
     Check(!stopped.Active && stopped.Equals(Call(s,"StartBacklog",cycleId)) &&
         s.Snapshot().Tasks.Any(t=>t.AssigneeId=="steve" && t.Description.Contains("Fixture stop")),"persistent escalation without replay");
