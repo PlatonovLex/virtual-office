@@ -12,7 +12,7 @@ public sealed class WorkspaceTerminalReportContract : IBacklogContract
         var expected = $"PR #{pr} · {commit} · Контракт: {contract}";
 
         var isolated = WorkspaceReport.Describe(commit, pr, contract, isolated: true);
-        RequireEqual($"{expected} · {isolationLabel}", isolated, "отчёт для изолированной среды");
+        RequireEqual($"{expected} · {isolationLabel} · PASS", isolated, "отчёт для изолированной среды");
 
         var ordinary = WorkspaceReport.Describe(commit, pr, contract, isolated: false);
         RequireEqual(expected, ordinary, "отчёт без метки изоляции");
