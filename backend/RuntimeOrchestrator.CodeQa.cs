@@ -116,8 +116,15 @@ public sealed partial class RuntimeOrchestrator
                 BacklogPrompt.ValidName(Path.GetFileNameWithoutExtension(c.Path))).ToArray();
             if(contracts is {Length:>1}) return null;
             if(contracts is [var test])
+            {
+                var existing=code.Changes!.Where(c=>c.BeforeSha256 is not null &&
+                    c.Path.StartsWith(BacklogPrompt.Directory,StringComparison.Ordinal) &&
+                    BacklogPrompt.ValidName(Path.GetFileNameWithoutExtension(c.Path))).ToArray();
+                if(existing.Length>1) return null;
                 return await github.ReadBuildEvidenceAsync(qa,timeout.Token,
-                    "PASS backlog contract "+Path.GetFileNameWithoutExtension(test.Path));
+                    "PASS backlog contract "+Path.GetFileNameWithoutExtension(test.Path),
+                    existing is [var earlier] ? "PASS backlog contract "+Path.GetFileNameWithoutExtension(earlier.Path) : null);
+            }
             if(code.Changes is [var change])
             {
                 if(change.Path==BacklogPrompt.Directory+"AllowlistContractTests.cs")

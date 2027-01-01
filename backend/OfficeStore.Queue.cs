@@ -24,6 +24,7 @@ public sealed partial class OfficeStore
             Acceptance:[{Employee:"steve",Status:"approve"},{Employee:"kitty",Status:"approve"},{Employee:"sam",Status:"ready"}]} &&
             q.PrNumber==pr && q.Report.CommitSha==q.CommitSha && FindTask(db,tx,q.CardId).Status=="done" &&
             q.Evidence?.Contains("PASS backlog contract "+cycle.Contract,StringComparison.Ordinal)==true &&
+            (cycle.Followup is null || q.Evidence.Contains("\nPASS backlog contract "+cycle.Followup.Earlier+"\n",StringComparison.Ordinal)) &&
             (cycle.Repair is null ||
                 q.Evidence.StartsWith("PASS GitHub Actions · office-verify · "+q.CommitSha+" · job ",StringComparison.Ordinal) &&
                 q.Evidence.Contains(GitHubPullRequestGateway.WorkspaceSignal,StringComparison.Ordinal) &&
@@ -138,6 +139,13 @@ public sealed partial class OfficeStore
         {
             if(state.Phase!="assess" || !MergedSlice(db,tx,state) || !EligibleParent(db,tx,parent.Id))
                 throw Conflict("Нет подтверждения результата по родительской задаче.");
+            if(state.Followup is {} scope)
+            {
+                UpdateStatus(db,tx,scope.Task,"review","kitty","codex-cli");
+                UpdateStatus(db,tx,scope.Task,"done","kitty","codex-cli",state);
+                Event(db,tx,"backlog.superseded","kitty","steve",scope.Task,
+                    $"PR #{scope.Pr} не принят. Замена в PR #{state.PrNumber} · {state.MergeSha}.","codex-cli");
+            }
             UpdateStatus(db,tx,parent.Id,"review","kitty","codex-cli");
             UpdateStatus(db,tx,parent.Id,"done","kitty","codex-cli");
             if(state.Repair is { } hold)

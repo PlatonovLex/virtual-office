@@ -23,11 +23,38 @@ public sealed partial class GitHubPullRequestGateway
         return false;
     }
 
-    internal async Task<string?> ReadBuildEvidenceAsync(CodeQaView qa, CancellationToken ct, string signal=AllowlistSignal)
+    private static long Id(JsonElement data,string name) =>
+        TryProperty(data,name,out var v) && v.ValueKind==JsonValueKind.Number && v.TryGetInt64(out var n) ? n : 0;
+
+    internal async Task<bool> FailedWorkspaceAsync(string task,int pr,string sha,CancellationToken ct)
+    {
+        if(!_codeEnabled || !Available || !LowerHex(task,32) || pr<1 || !LowerHex(sha,40)) return false;
+        bool Failed(JsonElement data)=>StringEquals(data,"head_sha",sha) && StringEquals(data,"status","completed") &&
+            StringEquals(data,"conclusion","failure");
+        var checks=await ReadMergeDataAsync(RepoEndpoint+"/commits/"+sha+"/check-runs",ct,"per_page=100");
+        if(!TryProperty(checks,"check_runs",out var runs) || runs.ValueKind!=JsonValueKind.Array ||
+           !IntEquals(checks,"total_count",runs.GetArrayLength()) ||
+           runs.EnumerateArray().Where(r=>StringEquals(r,"name","workspace-verify")).ToArray() is not [var check] ||
+           !Failed(check) || !TryProperty(check,"app",out var app) || Id(app,"id")!=15368 ||
+           !StringEquals(app,"slug","github-actions") || Id(check,"id")<=0) return false;
+        var job=await ReadMergeDataAsync(RepoEndpoint+"/actions/jobs/"+Id(check,"id").ToString(CultureInfo.InvariantCulture),ct);
+        if(!Failed(job) || Id(job,"id")!=Id(check,"id") || Id(job,"run_id")<=0 || !StringEquals(job,"name","workspace-verify") ||
+           !TryProperty(job,"steps",out var steps) || steps.ValueKind!=JsonValueKind.Array ||
+           steps.EnumerateArray().Where(s=>StringEquals(s,"name","Run isolated workspace")).ToArray() is not [var step] ||
+           !StringEquals(step,"conclusion","failure")) return false;
+        var run=await ReadMergeDataAsync(RepoEndpoint+"/actions/runs/"+Id(job,"run_id").ToString(CultureInfo.InvariantCulture),ct);
+        if(!Failed(run) || Id(run,"id")!=Id(job,"run_id") || !StringEquals(run,"event","pull_request") ||
+           !StringEquals(run,"path",".github/workflows/office-verify.yml") || !StringEquals(run,"head_branch","vo/task-"+task) ||
+           !TryProperty(run,"pull_requests",out var prs) || prs.ValueKind!=JsonValueKind.Array ||
+           !prs.EnumerateArray().Any(p=>IntEquals(p,"number",pr))) return false;
+        var pull=await ReadMergeDataAsync(PullsEndpoint+"/"+pr.ToString(CultureInfo.InvariantCulture),ct);
+        return Validate(pull,"vo/task-"+task,sha)?.Number==pr && Flag(pull,"merged",false) && Flag(pull,"draft",false);
+    }
+
+    internal async Task<string?> ReadBuildEvidenceAsync(CodeQaView qa, CancellationToken ct, string signal=AllowlistSignal,
+        string? earlier=null)
     {
         if (!_codeEnabled || !Available || !LowerHex(qa.CommitSha,40) || qa.PrNumber<1 || !LowerHex(qa.TaskId,32)) return null;
-        static long Id(JsonElement data,string name) =>
-            TryProperty(data,name,out var v) && v.ValueKind==JsonValueKind.Number && v.TryGetInt64(out var n) ? n : 0;
         bool Passed(JsonElement data) => StringEquals(data,"head_sha",qa.CommitSha) &&
             StringEquals(data,"status","completed") && StringEquals(data,"conclusion","success");
         var checks=await ReadMergeDataAsync(RepoEndpoint+"/commits/"+qa.CommitSha+"/check-runs",ct,"per_page=100");
@@ -57,6 +84,7 @@ public sealed partial class GitHubPullRequestGateway
             !prs.EnumerateArray().Any(p=>IntEquals(p,"number",qa.PrNumber))) return null;
         var logs=await InvokeAsync(["api","--hostname","github.com","--method","GET",jobPath+"/logs","--allow-escape-sequences"],ct);
         if (logs.ExitCode!=0 || logs.Truncated || !HasBuildSignal(logs.Output,start,end,signal)) return null;
+        if(earlier!=null && (!workspace || earlier==signal || !HasBuildSignal(logs.Output,start,end,earlier))) return null;
         if(workspace && (!HasBuildSignal(logs.Output,start,end,WorkspaceSignal) ||
             !HasBuildSignal(logs.Output,start,end,"PASS verified store integration: rejection, test event and terminal"))) return null;
         var proof=workspace ? WorkspaceSignal+" · workspace-verify. "+
@@ -65,6 +93,7 @@ public sealed partial class GitHubPullRequestGateway
             "сравнение с Rejected и Tested, отсутствие маркера и вывода тестов в этих записях, привязка терминала к SHA. " : "";
         return $"PASS GitHub Actions · office-verify · {qa.CommitSha} · job {jobId} · PR #{qa.PrNumber}. " +
             $"{proof}{step} · success. Строка stdout из лога GitHub за время этого шага: {signal}\n"+
+            (earlier is null ? "" : earlier+"\n")+
             $"https://github.com/{Repository}/actions/runs/{runId}/job/{jobId}";
     }
 }

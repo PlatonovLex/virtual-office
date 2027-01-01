@@ -485,7 +485,7 @@ public sealed partial class OfficeStore : IDisposable
     }
 
     private static TaskView UpdateStatus(SqliteConnection connection, SqliteTransaction tx, string id, string target,
-        string? from, string origin)
+        string? from, string origin, BacklogCycle? replacement=null)
     {
         var task = FindTask(connection, tx, id);
         if (target == task.Status) return task;
@@ -495,7 +495,7 @@ public sealed partial class OfficeStore : IDisposable
                 WHERE q.changed_head IS NULL AND m.status='merged' AND (q.task_id=$id OR EXISTS(
                     SELECT 1 FROM engineering_code_handoffs h WHERE h.original_id=$id AND h.successor_id=q.task_id
                     AND h.commit_sha=q.commit_sha))
-                """,("$id",id)) is null)
+                """,("$id",id)) is null && !VerifiedReplacement(connection,tx,id,replacement))
             throw Conflict("Инженерную задачу нельзя завершить без инженерных проверок.");
         if (!CanTransition(task.Status, target)) throw Bad($"Недопустимый переход {task.Status} → {target}.");
         var now = Now();

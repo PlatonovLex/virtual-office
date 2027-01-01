@@ -172,6 +172,14 @@ internal sealed class EngineeringBacklogWorker(IServiceProvider services,Runtime
             c=store.RecordBacklog(c with {PrNumber=pr,Note=$"PR #{pr} опубликован. Независимое ревью и CI.",Retries=0});
         var round=code.Rounds?.LastOrDefault();
         if(code.Review?.Status=="blocked" && store.RetryBacklogReview(c,project)) return;
+        if(round is {Status:"blocked",Error:CodeProposalProtocol.InvalidProposal} && c is {Repair:not null,Iteration:2} &&
+            code.Review is {Decision:"changes_requested",Findings:[var finding]} &&
+            finding.StartsWith(BacklogPrompt.Directory,StringComparison.Ordinal))
+        {
+            if(await store.ReviewRepairAsync(c,project,github,stop) is not null) return;
+            // The review may finish first. Only poll for proof, never repeat the failed correction.
+            if(c.Retries<3) { Wait(c,"Ожидаем подтверждение замечания и результата CI."); return; }
+        }
         if(round?.Status is "blocked" or "escalated" || code.Review?.Status=="blocked")
         { Block(c,round?.Error ?? code.Review?.Error ?? "Исчерпаны раунды исправлений."); return; }
         if(code.Review is not {Status:"commented",Decision:"approve"} review)

@@ -192,7 +192,7 @@ public sealed partial class OfficeStore
         var map = edits.ToDictionary(f => f.Path, StringComparer.Ordinal);
         var cumulative = c.Changes!.Select(f => map.TryGetValue(f.Path, out var change)
             ? change with { BeforeSha256 = f.BeforeSha256 } : f).ToArray();
-        if (!EngineeringCodeGateway.ValidChanges(c.Baselines, cumulative)) return false;
+        if (!EngineeringCodeGateway.ValidChanges(c.Baselines, cumulative) || !PreservesEarlierContract(db,tx,c,cumulative)) return false;
         var hash = CodeHash(c.Baselines, cumulative);
         if (hash == c.ProposalSha256 || c.Rounds.Any(r => r.PriorReview.DocumentSha256 == hash)) return false;
         changes = cumulative;

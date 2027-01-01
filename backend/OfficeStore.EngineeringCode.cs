@@ -241,7 +241,8 @@ public sealed partial class OfficeStore
                 !CodeWorkspaceAuthorized(connection, tx, task, fingerprint, expectedWorkspaceId, row) || task.TaskStatus != "in_progress")
                 throw Conflict("Рабочая копия или подтверждение изменились.");
             if (row.View.Status is "applying" or "applied") return new EngineeringCodeApply(row.View, false, null, null);
-            if (row.View.Status != "proposal_ready" || row.View.Changes is null) throw Conflict("Предложение недоступно; автоматического повтора нет.");
+            if (row.View.Status != "proposal_ready" || row.View.Changes is null ||
+                !PreservesEarlierContract(connection,tx,row.View,row.View.Changes)) throw Conflict("Предложение недоступно; автоматического повтора нет.");
             var pair = EngineeringPair(connection, tx, taskId);
             CheckCodeProvenance(connection, tx, row);
             var table = row.View.Recovered ? "engineering_code_recoveries" : "engineering_code_runs";

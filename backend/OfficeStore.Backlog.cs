@@ -7,7 +7,7 @@ public sealed partial class OfficeStore
 {
     private static bool BacklogManaged(SqliteConnection db, SqliteTransaction tx, string id) =>
         Scalar(db,tx,"""
-            SELECT 1 FROM backlog_cycles WHERE active=1 AND (parent_id=$id OR task_id=$id OR json_extract(snapshot,'$.Repair.Ticket')=$id)
+            SELECT 1 FROM backlog_cycles WHERE active=1 AND (parent_id=$id OR task_id=$id OR json_extract(snapshot,'$.Followup.Task')=$id OR json_extract(snapshot,'$.Repair.Ticket')=$id)
             UNION ALL SELECT 1 FROM backlog_decisions WHERE card_id=$id LIMIT 1
             """,("$id",id)) is not null;
 
@@ -306,7 +306,10 @@ public sealed partial class OfficeStore
             if(state.Analysis is null || Field(data,"module",450) is not string module || !BacklogPrompt.ValidSelection(module,state.Inventory) ||
                !BacklogPrompt.ValidName(name) || Field(data,"title",150) is not string title ||
                Field(data,"criteria",2000) is not string criteria) return Stop("Стив не подтвердил допустимый объём и критерии.");
+            if(state.Followup is {} scope && (scope.Module!=module || scope.Contract!=name))
+                return Stop("План выходит за границы проверенной доработки.");
             var description=BacklogPrompt.Assignment(parent.Id,module,name!,criteria);
+            if(state.Followup is {} replacement) description=replacement.Instructions+"\n"+description;
             if(description.Length>3900 || !EngineeringCodeGateway.TryCodeBytes(title,out _,out _) || !EngineeringCodeGateway.TryCodeBytes(description,out _,out _))
                 return Stop("Описание не прошло проверку объёма или содержимого.");
             parent=UpdateStatus(db,tx,parent.Id,"in_progress",emp,"claude-code");
