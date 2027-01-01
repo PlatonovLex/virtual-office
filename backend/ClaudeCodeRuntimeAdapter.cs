@@ -354,6 +354,8 @@ public sealed class ClaudeCodeRuntimeAdapter : IAgentExecutionAdapter
         string expectedSession, string employeeId, string context) =>
         ParseResultCore(stdout, stderr, exitCode, expectedSession, employeeId, false, false, false, scopedCodeContext: context);
 
+    internal const string UnconfirmedTurn = "Claude Code не подтвердил ожидаемую сессию и единственный завершённый ответ.";
+
     private static AgentExecutionResult ParseResultCore(string stdout, string stderr, int exitCode,
         string expectedSession, string employeeId, bool isConsultation, bool isProductPlanning, bool isEngineeringReview,
         bool isEngineeringDocument = false, bool isRevision = false, string? scopedCodeContext = null, bool isCodeReview = false, bool acceptance = false)
@@ -404,7 +406,7 @@ public sealed class ClaudeCodeRuntimeAdapter : IAgentExecutionAdapter
             if (string.IsNullOrWhiteSpace(result) || !sessionMatches ||
                 !root.TryGetProperty("num_turns", out var turns) || turns.ValueKind != JsonValueKind.Number ||
                 !turns.TryGetInt32(out var count) || count != 1)
-                return Fail("failed", "Claude Code не подтвердил ожидаемую сессию и единственный завершённый ответ.") with { Usage = usage };
+                return Fail("failed", UnconfirmedTurn) with { Usage = usage };
             if ((acceptance || isCodeReview) && !ToolFreeReview(root))
                 return Fail("failed", "Claude Code не подтвердил ревью исходников без инструментов.") with { Usage = usage };
             // Session identifiers are private provider handles, not user-facing output.

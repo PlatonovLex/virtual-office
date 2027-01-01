@@ -229,6 +229,15 @@ public sealed partial class OfficeStore
         var run=FindRun(db,tx,runId);
         if(run.Status=="running") return state;
         BacklogCycle Stop(string reason) => SaveCycle(db,tx,state with { Phase="blocked",Note=reason });
+        if(state.Phase=="plan" && run.Status=="failed" && FailedLeadPlan(db,tx,state))
+        {
+            var previous=SaveCycle(db,tx,state with {Phase="superseded",Note="Стив не получил подтверждённого плана."});
+            return ReplaceLeadPlan(db,tx,previous);
+        }
+        if(state.Phase=="plan" && state.PreviousPlan is not null && run is {Status:"failed",Output:null,
+             AgentId:"steve",RuntimeId:RuntimeBindings.Claude,Error:ClaudeCodeRuntimeAdapter.UnconfirmedTurn} &&
+           CycleCandidates(db,tx,state) is [var current] && candidates is [var candidate] && current==candidate)
+            return FinishItem(db,tx,state,current,"blocked","Нет подтверждения повторного плана Стива. Поставка не начата.");
         if(run.Status!="succeeded" || run.Output is null || run.AgentId!=emp ||
            run.RuntimeId!=RuntimeBindings.RuntimeIdForEmployee(emp) || !PlannerBound(db,tx,emp))
             return Stop($"Нет подтверждённого решения {emp} ({run.Status}). Повтора нет.");
