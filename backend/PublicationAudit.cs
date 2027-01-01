@@ -8,7 +8,7 @@ public static class PublicationAudit
         $"{safeReason} Сотрудник: {authorId}. Задача: {taskId}. Ветка: vo/task-{taskId}.";
 
     public static string Tested(string taskId, string authorId, string commit, bool passed) =>
-        $"CI {(passed ? "PASS" : "FAIL")}. Сотрудник: {authorId}. Задача: {taskId}. SHA: {commit}.";
+        $"CI {(passed ? "PASS" : "FAIL")}. Сотрудник: {authorId}. Задача: {taskId}. SHA: {commit}. Ветка: vo/task-{taskId}.";
 
     public static string Describe(string taskId, string authorId, string? commit, int? verifiedPr, string? error)
     {
