@@ -2,6 +2,8 @@ namespace VirtualOffice.Api;
 
 public sealed partial class RuntimeOrchestrator
 {
+    internal bool AnalystAvailable => _squirryCodexAdapter is CodexCliRuntimeAdapter;
+
     internal async Task PlanBacklogAsync(BacklogCycle cycle,EngineeringProject project,CancellationToken stop)
     {
         if (!await _dispatch.WaitAsync(0,stop)) return;
@@ -88,7 +90,7 @@ internal sealed class EngineeringBacklogWorker(IServiceProvider services,Runtime
         var gateway=services.GetRequiredService<EngineeringCodeGateway>();
         var github=services.GetRequiredService<GitHubPullRequestGateway>();
         var workspaces=services.GetRequiredService<EngineeringWorkspaceProvisioner>();
-        if(c.Phase is "select" or "plan")
+        if(c.Phase is "select" or "analysis" or "plan")
         {
             var cap=runtime.CodePublicationCapability(gateway,github);
             if(cap.Busy) return;
@@ -122,10 +124,10 @@ internal sealed class EngineeringBacklogWorker(IServiceProvider services,Runtime
             if(runtime.EngineeringCodeCapability(gateway).Busy) return;
             if(c.FirstTaskId is string first && store.GetEngineeringTask(first).BaseCommit!=task.BaseCommit)
             { Block(c,"Базовый коммит изменился при передаче."); return; }
-            code=await runtime.ProposeEngineeringCodeAsync(id,id,workspace,[c.Path!],project,gateway,stop);
+            code=await runtime.ProposeEngineeringCodeAsync(id,id,workspace,c.Paths,project,gateway,stop);
         }
-        if(code.ClientId!=id || code.WorkspaceId!=workspace || code.Baselines is not [{BeforeSha256:null, Content:null} file] ||
-           file.Path!=c.Path || !BacklogPrompt.ValidName(c.Contract))
+        if(code.ClientId!=id || code.WorkspaceId!=workspace || !c.Matches(code.Baselines) ||
+           code.Changes is { } changes && changes.Length!=code.Baselines.Length)
         { Block(c,"Нарушены границы задания."); return; }
         if(code.CanRecover)
         {

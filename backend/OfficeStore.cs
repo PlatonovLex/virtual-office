@@ -319,7 +319,18 @@ public sealed partial class OfficeStore : IDisposable
                 DROP INDEX IF EXISTS ux_code_review_active;
                 ALTER TABLE engineering_code_reviews RENAME TO engineering_code_reviews_v26;
                 """);
+        var migratePlanning = Scalar(connection, tx,
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='backlog_decisions'") is string ddl &&
+            !ddl.Contains("'squirry'", StringComparison.Ordinal);
+        if (migratePlanning)
+            Execute(connection, tx, "ALTER TABLE backlog_decisions RENAME TO backlog_decisions_v33");
         Execute(connection, tx, schema);
+        if (migratePlanning)
+            Execute(connection, tx, """
+                INSERT INTO backlog_decisions(cycle_id,employee,card_id,run_id,candidates)
+                SELECT cycle_id,employee,card_id,run_id,candidates FROM backlog_decisions_v33;
+                DROP TABLE backlog_decisions_v33;
+                """);
         if (migrateCodeReviews)
         {
             Execute(connection, tx, """
@@ -350,7 +361,7 @@ public sealed partial class OfficeStore : IDisposable
                 """);
             Execute(connection, tx, schema);
         }
-        Execute(connection, tx, "INSERT OR IGNORE INTO settings(key,value) VALUES('schema_version','33')");
+        Execute(connection, tx, "INSERT OR IGNORE INTO settings(key,value) VALUES('schema_version','34')");
         var version = Scalar(connection, tx, "SELECT value FROM settings WHERE key='schema_version'") as string;
         if (version is "1" or "2" or "3" or "4" or "5")
         {
@@ -378,9 +389,9 @@ public sealed partial class OfficeStore : IDisposable
             // Renamed tables carried original index names until removed; restore indexes now.
             Execute(connection, tx, schema);
         }
-        else if (version is not ("6" or "7" or "8" or "9" or "10" or "11" or "12" or "13" or "14" or "15" or "16" or "17" or "18" or "19" or "20" or "21" or "22" or "23" or "24" or "25" or "26" or "27" or "28" or "29" or "30" or "31" or "32" or "33"))
+        else if (version is not ("6" or "7" or "8" or "9" or "10" or "11" or "12" or "13" or "14" or "15" or "16" or "17" or "18" or "19" or "20" or "21" or "22" or "23" or "24" or "25" or "26" or "27" or "28" or "29" or "30" or "31" or "32" or "33" or "34"))
             throw new InvalidOperationException("Unsupported office schema version.");
-        Execute(connection, tx, "UPDATE settings SET value='33' WHERE key='schema_version'");
+        Execute(connection, tx, "UPDATE settings SET value='34' WHERE key='schema_version'");
 
         Execute(connection, tx, "INSERT OR IGNORE INTO settings(key,value) VALUES('demo_step','0')");
         SeedAgent(connection, tx, "kitty", "Китти", "Product Owner",

@@ -186,7 +186,8 @@ public sealed class EngineeringCodeGateway(IConfiguration configuration, GitRepo
                 if (path is null || !byPath.TryGetValue(path, out var baseline) || !TryCodeBytes(content, out _, out var hash)) return false;
                 parsed.Add(new EngineeringCodeChange(path, baseline.BeforeSha256, content!, hash!));
             }
-            if (!ValidChanges(baselines, parsed.ToArray())) return false;
+            if (!ValidChanges(baselines, parsed.ToArray()) || parsed.Any(file => !PublicationContent.Allows(file.Content)))
+                return false;
             changes = parsed.ToArray();
             return true;
         }

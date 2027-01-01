@@ -250,7 +250,7 @@ public sealed partial class OfficeStore
                 (originalOutput != output || (correctionParent is not null
                     ? !ParseCorrection(connection, tx, codeRow!, run, sessionRef, output, out codeChanges)
                     : !CodeProposalAuthorized(connection, tx, run, codeRow!) ||
-                      !TryParseCodeProposal(output, run, sessionRef, codeRow!, out codeChanges))))
+                      !TryParseCodeProposal(connection, tx, output, run, sessionRef, codeRow!, out codeChanges))))
             {
                 outcome = "failed";
                 output = "Предложение исходников не соответствует разрешённому набору файлов.";

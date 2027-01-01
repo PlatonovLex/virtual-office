@@ -2,7 +2,7 @@
 (() => {
   const el = id => document.getElementById('backlog-' + id);
   const path = '/api/engineering/backlog';
-  const labels = {select:'Выбор задачи', plan:'Критерии подзадачи', delivery:'В работе', merged:'В main', blocked:'Передано Стиву'};
+  const labels = {select:'Выбор задачи', analysis:'Анализ требований', plan:'Критерии подзадачи', delivery:'В работе', merged:'В main', blocked:'Передано Стиву'};
   let current, sending = false, pendingId, serial = 0;
   function render(cycle) {
     current = cycle;
@@ -12,7 +12,7 @@
     el('state').textContent = note;
     el('note').textContent = note;
     el('choice').textContent = cycle?.parentTitle || '';
-    el('reason').textContent = cycle?.reason || '';
+    el('reason').textContent = [cycle?.reason, cycle?.analysis && 'Анализ Сквирри. ' + cycle.analysis].filter(Boolean).join(' ');
     el('form').hidden = Boolean(cycle?.active);
     const pr = el('pr');
     pr.hidden = !Number.isSafeInteger(cycle?.prNumber);

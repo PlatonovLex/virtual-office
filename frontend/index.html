@@ -167,6 +167,22 @@
         <p id="luis-codex-result" class="context-muted" role="status"></p>
         <p class="context-muted">Заключения по PR сохраняются отдельно от чата. Проверка кода не даёт права на слияние.</p>
       </section>
+      <section class="runtime-block claude-block" aria-label="OpenAI Codex — Сквирри">
+        <div class="runtime-heading"><h3>OpenAI Codex · Сквирри</h3><span id="squirry-codex-status" class="queue-badge" role="status">Подключение…</span></div>
+        <p id="squirry-codex-notice" class="context-muted" role="status"></p>
+        <div id="squirry-codex-bind-panel" hidden>
+          <p class="context-muted">У Сквирри собственные авторизация и сессии Codex. Личный контекст сохраняется; привязка не запускает модель.</p>
+          <label class="runtime-consent"><input id="squirry-codex-bind-consent" type="checkbox" disabled>Подтверждаю постоянную привязку Сквирри к OpenAI Codex.</label>
+          <button id="squirry-codex-bind" type="button" class="button secondary" disabled>Подключить Сквирри</button>
+        </div>
+        <form id="squirry-codex-step-form" hidden>
+          <label class="claude-work-label">Текстовая работа Сквирри<select id="squirry-codex-work" required disabled><option value="">Выберите элемент очереди</option></select></label>
+          <label class="runtime-consent"><input id="squirry-codex-step-consent" type="checkbox" disabled>Подтверждаю отправку выбранной задачи и ограниченного личного контекста Сквирри в OpenAI Codex. Запуск может расходовать лимит подписки или квоту.</label>
+          <button id="squirry-codex-step" type="submit" class="button primary" disabled>Получить текстовый результат</button>
+        </form>
+        <p id="squirry-codex-result" class="context-muted" role="status"></p>
+        <p class="context-muted">Сквирри разбирает требования выбранной задачи и передаёт критерии Стиву.</p>
+      </section>
       <section class="runtime-block claude-block" aria-label="Claude Code — Фокси">
         <div class="runtime-heading"><h3>Claude Code · Фокси</h3><span id="foxy-claude-status" class="queue-badge" role="status">Подключение…</span></div>
         <p id="foxy-claude-notice" class="context-muted" role="status"></p>
@@ -220,7 +236,7 @@
       <p id="backlog-note" role="status"></p>
       <a id="backlog-pr" target="_blank" rel="noopener noreferrer" hidden></a>
       <form id="backlog-form">
-        <p>Сэм выберет одну задачу из согласованного бэклога. Стив выделит подзадачу для одного нового регрессионного теста. Команда создаст публичный PR и проверит его. После успешного CI, ревью, QA и приёмки офис выполнит слияние в main.</p>
+        <p>Сэм выберет одну задачу из согласованного бэклога. Сквирри разберёт требования. Стив определит изменение продукта и проверку для CI. Команда создаст публичный PR и проверит его. После успешного CI, ревью, QA и приёмки офис выполнит слияние в main.</p>
         <label class="team-work-consent"><input type="checkbox" required id="backlog-allow"><span>Разрешаю этот цикл с реальными запросами AI, публикацией и слиянием. Возможна передача работы другому разработчику, один повтор ревью при сбое до получения решения, до трёх доработок и одна дополнительная проверка Луиса.</span></label>
         <button class="button primary" type="submit" id="backlog-start" disabled>Начать один цикл</button>
       </form>

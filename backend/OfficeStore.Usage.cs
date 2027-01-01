@@ -64,17 +64,17 @@ public sealed partial class OfficeStore
                     -- Codex reports session totals. Find the preceding attempt even outside
                     -- the calendar window. Missing telemetry must not bridge two attempts.
                     SELECT cur.id,cur.agent_id,cur.runtime_id,
-                        CASE WHEN cur.runtime_id IN ($codex,$kitty,$victor,$luis) AND cur.session_ref IS NOT NULL THEN (
+                        CASE WHEN cur.runtime_id IN ($codex,$kitty,$victor,$luis,$squirry) AND cur.session_ref IS NOT NULL THEN (
                             SELECT prev.id FROM agent_runs prev
                             WHERE prev.agent_id=cur.agent_id AND prev.runtime_id=cur.runtime_id
                               AND prev.session_ref=cur.session_ref AND prev.rowid<cur.rowid
                             ORDER BY prev.rowid DESC LIMIT 1
                         ) END AS prior_id
                     FROM agent_runs cur
-                    WHERE runtime_id IN ($claude,$codex,$kitty,$sam,$victor,$foxy,$luis) AND status<>'running'
+                    WHERE runtime_id IN ($claude,$codex,$kitty,$sam,$victor,$foxy,$luis,$squirry) AND status<>'running'
                       AND created_at >= $from AND created_at < $to
                 ), bindings AS (
-                    SELECT id AS agent_id,runtime_id FROM agents WHERE runtime_id IN ($claude,$codex,$kitty,$sam,$victor,$foxy,$luis)
+                    SELECT id AS agent_id,runtime_id FROM agents WHERE runtime_id IN ($claude,$codex,$kitty,$sam,$victor,$foxy,$luis,$squirry)
                     UNION SELECT agent_id,runtime_id FROM attempts
                 )
                 SELECT b.agent_id,a.name,b.runtime_id,r.id,u.total_tokens,
@@ -88,7 +88,7 @@ public sealed partial class OfficeStore
                 LEFT JOIN agent_run_usage p ON p.run_id=r.prior_id
                 ORDER BY a.rowid,b.runtime_id,r.id
                 """, ("$claude", RuntimeBindings.Claude), ("$codex", RuntimeBindings.Codex),
-                    ("$kitty", RuntimeBindings.KittyCodex), ("$sam", RuntimeBindings.SamClaude), ("$victor", RuntimeBindings.VictorCodex), ("$foxy", RuntimeBindings.FoxyClaude), ("$luis", RuntimeBindings.LuisCodex), ("$from", from), ("$to", to)))
+                    ("$kitty", RuntimeBindings.KittyCodex), ("$sam", RuntimeBindings.SamClaude), ("$victor", RuntimeBindings.VictorCodex), ("$foxy", RuntimeBindings.FoxyClaude), ("$luis", RuntimeBindings.LuisCodex), ("$squirry", RuntimeBindings.SquirryCodex), ("$from", from), ("$to", to)))
             using (var reader = cmd.ExecuteReader())
             {
                 while (reader.Read())

@@ -212,6 +212,7 @@ public sealed record SamClaudeRuntimeCapability(IAgentExecutionAdapter? Adapter)
 public sealed record FoxyClaudeRuntimeCapability(IAgentExecutionAdapter? Adapter);
 public sealed record KittyCodexRuntimeCapability(IAgentExecutionAdapter? Adapter);
 public sealed record LuisCodexRuntimeCapability(IAgentExecutionAdapter? Adapter);
+public sealed record SquirryCodexRuntimeCapability(IAgentExecutionAdapter? Adapter);
 public sealed record VictorCodexRuntimeCapability(IAgentExecutionAdapter? Adapter);
 
 internal sealed record ClaimedRun(RuntimeRunView Run, AgentExecutionRequest Request);
@@ -227,7 +228,9 @@ internal static class RuntimeBindings
     internal const string CodexEmployee = "anna";
     internal const string KittyCodex = "codex-cli-kitty-v1";
     internal const string LuisCodex = "codex-cli-luis-v1";
+    internal const string SquirryCodex = "codex-cli-squirry-v1";
     internal const string LuisEmployee = "luis";
+    internal const string SquirryEmployee = "squirry";
     internal const string VictorCodex = "codex-cli-victor-v1";
     internal const string SamClaude = "claude-code-sam-sonnet-v1";
     internal const string FoxyClaude = "claude-code-foxy-sonnet-v1";
@@ -236,26 +239,26 @@ internal static class RuntimeBindings
     internal const string VictorEmployee = "victor";
     internal const string SamEmployee = "sam";
 
-    internal static bool IsLive(string runtimeId) => runtimeId is Claude or Codex or SamClaude or KittyCodex or VictorCodex or FoxyClaude or LuisCodex;
+    internal static bool IsLive(string runtimeId) => runtimeId is Claude or Codex or SamClaude or KittyCodex or VictorCodex or FoxyClaude or LuisCodex or SquirryCodex;
     internal static string? Employee(string runtimeId) => runtimeId switch
     {
-        Claude => ClaudeEmployee, Codex => CodexEmployee, SamClaude => SamEmployee, FoxyClaude => FoxyEmployee, KittyCodex => KittyEmployee, VictorCodex => VictorEmployee, LuisCodex => LuisEmployee, _ => null
+        Claude => ClaudeEmployee, Codex => CodexEmployee, SamClaude => SamEmployee, FoxyClaude => FoxyEmployee, KittyCodex => KittyEmployee, VictorCodex => VictorEmployee, LuisCodex => LuisEmployee, SquirryCodex => SquirryEmployee, _ => null
     };
     internal static string? RuntimeIdForEmployee(string agentId) => agentId switch
     {
-        ClaudeEmployee => Claude, CodexEmployee => Codex, SamEmployee => SamClaude, FoxyEmployee => FoxyClaude, KittyEmployee => KittyCodex, VictorEmployee => VictorCodex, LuisEmployee => LuisCodex, _ => null
+        ClaudeEmployee => Claude, CodexEmployee => Codex, SamEmployee => SamClaude, FoxyEmployee => FoxyClaude, KittyEmployee => KittyCodex, VictorEmployee => VictorCodex, LuisEmployee => LuisCodex, SquirryEmployee => SquirryCodex, _ => null
     };
     internal static string Provider(string runtimeId) => runtimeId switch
     {
-        Claude or SamClaude or FoxyClaude => ClaudeProvider, Codex or KittyCodex or VictorCodex or LuisCodex => CodexProvider, _ => "ДЕМО"
+        Claude or SamClaude or FoxyClaude => ClaudeProvider, Codex or KittyCodex or VictorCodex or LuisCodex or SquirryCodex => CodexProvider, _ => "ДЕМО"
     };
     internal static string Origin(string runtimeId) => runtimeId switch
     {
-        Claude or SamClaude or FoxyClaude => "claude-code", Codex or KittyCodex or VictorCodex or LuisCodex => "codex-cli", _ => "scripted-demo"
+        Claude or SamClaude or FoxyClaude => "claude-code", Codex or KittyCodex or VictorCodex or LuisCodex or SquirryCodex => "codex-cli", _ => "scripted-demo"
     };
     internal static string Label(string runtimeId) => runtimeId switch
     {
-        Claude or SamClaude or FoxyClaude => "Claude Code", Codex or KittyCodex or VictorCodex or LuisCodex => "OpenAI Codex", _ => "ДЕМО"
+        Claude or SamClaude or FoxyClaude => "Claude Code", Codex or KittyCodex or VictorCodex or LuisCodex or SquirryCodex => "OpenAI Codex", _ => "ДЕМО"
     };
     internal static RuntimeRunView PublicRun(RuntimeRunView run) => IsLive(run.RuntimeId) ? run with { SessionRef = null } : run;
 }
@@ -308,9 +311,9 @@ internal static class RuntimeSlotPaths
     internal static bool NewSlotIsolated(IConfiguration config, string prefix, string workingDirectory, string nativeHome)
     {
         if (!Disjoint(workingDirectory, nativeHome)) return false;
-        // Victor is the newest optional slot: validate it against all previous slots,
-        // but an invalid Victor configuration must never disable an earlier employee.
-        foreach (var other in prefix == "LuisCodex"
+        foreach (var other in prefix == "SquirryCodex"
+                     ? new[] { "Claude", "Codex", "SamClaude", "KittyCodex", "VictorCodex", "FoxyClaude", "LuisCodex" }
+                     : prefix == "LuisCodex"
                      ? new[] { "Claude", "Codex", "SamClaude", "KittyCodex", "VictorCodex", "FoxyClaude" }
                      : prefix == "FoxyClaude"
                      ? new[] { "Claude", "Codex", "SamClaude", "KittyCodex", "VictorCodex" }

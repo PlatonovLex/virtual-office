@@ -16,6 +16,7 @@ public sealed partial class RuntimeOrchestrator : BackgroundService
     private readonly IAgentExecutionAdapter? _codexAdapter;
     private readonly IAgentExecutionAdapter? _kittyCodexAdapter;
     private readonly IAgentExecutionAdapter? _luisCodexAdapter;
+    private readonly IAgentExecutionAdapter? _squirryCodexAdapter;
     private readonly IAgentExecutionAdapter? _victorCodexAdapter;
     private readonly IAgentExecutionAdapter? _samClaudeAdapter;
     private readonly IAgentExecutionAdapter? _foxyClaudeAdapter;
@@ -27,7 +28,8 @@ public sealed partial class RuntimeOrchestrator : BackgroundService
     public RuntimeOrchestrator(OfficeStore store, IEnumerable<IAgentExecutionAdapter> adapters, ClaudeRuntimeCapability claude, CodexRuntimeCapability codex,
         KittyCodexRuntimeCapability kittyCodex, SamClaudeRuntimeCapability samClaude, VictorCodexRuntimeCapability victorCodex, FoxyClaudeRuntimeCapability foxyClaude,
         IHubContext<OfficeHub> hub, ILogger<RuntimeOrchestrator> logger, IHostApplicationLifetime lifetime,
-        LuisCodexRuntimeCapability? luisCodex = null)
+        LuisCodexRuntimeCapability? luisCodex = null,
+        SquirryCodexRuntimeCapability? squirryCodex = null)
     {
         _store = store;
         _hub = hub;
@@ -39,6 +41,7 @@ public sealed partial class RuntimeOrchestrator : BackgroundService
         _codexAdapter = codex.Adapter is { IsSimulation: false, Id: RuntimeBindings.Codex } ? codex.Adapter : null;
         _kittyCodexAdapter = kittyCodex.Adapter is { IsSimulation: false, Id: RuntimeBindings.KittyCodex } ? kittyCodex.Adapter : null;
         _luisCodexAdapter = luisCodex?.Adapter is { IsSimulation: false, Id: RuntimeBindings.LuisCodex } ? luisCodex.Adapter : null;
+        _squirryCodexAdapter = squirryCodex?.Adapter is { IsSimulation: false, Id: RuntimeBindings.SquirryCodex } ? squirryCodex.Adapter : null;
         _victorCodexAdapter = victorCodex.Adapter is { IsSimulation: false, Id: RuntimeBindings.VictorCodex } ? victorCodex.Adapter : null;
         _samClaudeAdapter = samClaude.Adapter is { IsSimulation: false, Id: RuntimeBindings.SamClaude } ? samClaude.Adapter : null;
         _foxyClaudeAdapter = foxyClaude.Adapter is { IsSimulation: false, Id: RuntimeBindings.FoxyClaude } ? foxyClaude.Adapter : null;
@@ -50,6 +53,7 @@ public sealed partial class RuntimeOrchestrator : BackgroundService
         RuntimeBindings.Codex => _codexAdapter,
         RuntimeBindings.KittyCodex => _kittyCodexAdapter,
         RuntimeBindings.LuisCodex => _luisCodexAdapter,
+        RuntimeBindings.SquirryCodex => _squirryCodexAdapter,
         RuntimeBindings.VictorCodex => _victorCodexAdapter,
         RuntimeBindings.SamClaude => _samClaudeAdapter,
         RuntimeBindings.FoxyClaude => _foxyClaudeAdapter,
@@ -63,6 +67,7 @@ public sealed partial class RuntimeOrchestrator : BackgroundService
          new RuntimeProviderView(RuntimeBindings.Codex, RuntimeBindings.CodexProvider, false, _codexAdapter is not null),
          new RuntimeProviderView(RuntimeBindings.KittyCodex, RuntimeBindings.Provider(RuntimeBindings.KittyCodex), false, _kittyCodexAdapter is not null),
          new RuntimeProviderView(RuntimeBindings.LuisCodex, RuntimeBindings.CodexProvider, false, _luisCodexAdapter is not null),
+         new RuntimeProviderView(RuntimeBindings.SquirryCodex, RuntimeBindings.CodexProvider, false, _squirryCodexAdapter is not null),
          new RuntimeProviderView(RuntimeBindings.VictorCodex, RuntimeBindings.Provider(RuntimeBindings.VictorCodex), false, _victorCodexAdapter is not null),
          new RuntimeProviderView(RuntimeBindings.SamClaude, RuntimeBindings.Provider(RuntimeBindings.SamClaude), false, _samClaudeAdapter is not null,
             (_samClaudeAdapter as ClaudeCodeRuntimeAdapter)?.MaxBudgetUsd),
@@ -121,7 +126,7 @@ public sealed partial class RuntimeOrchestrator : BackgroundService
 
     public AgentView BindProductEmployee(string? agentId, string runtimeId)
     {
-        if (runtimeId is not (RuntimeBindings.KittyCodex or RuntimeBindings.SamClaude or RuntimeBindings.VictorCodex or RuntimeBindings.FoxyClaude or RuntimeBindings.LuisCodex) || LiveAdapter(runtimeId) is null)
+        if (runtimeId is not (RuntimeBindings.KittyCodex or RuntimeBindings.SamClaude or RuntimeBindings.VictorCodex or RuntimeBindings.FoxyClaude or RuntimeBindings.LuisCodex or RuntimeBindings.SquirryCodex) || LiveAdapter(runtimeId) is null)
             throw new OfficeApiException(409, "Отдельный AI сотрудника ещё не настроен или не авторизован.");
         return _store.BindLive(agentId, runtimeId);
     }
@@ -240,7 +245,7 @@ public sealed partial class RuntimeOrchestrator : BackgroundService
     public Task<RuntimeRunView?> ProductEmployeeStepAsync(string? workItemId, string runtimeId, CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(workItemId)) throw new OfficeApiException(400, "Укажите конкретный workItemId.");
-        if (runtimeId is not (RuntimeBindings.KittyCodex or RuntimeBindings.SamClaude or RuntimeBindings.VictorCodex or RuntimeBindings.FoxyClaude or RuntimeBindings.LuisCodex) || LiveAdapter(runtimeId) is null)
+        if (runtimeId is not (RuntimeBindings.KittyCodex or RuntimeBindings.SamClaude or RuntimeBindings.VictorCodex or RuntimeBindings.FoxyClaude or RuntimeBindings.LuisCodex or RuntimeBindings.SquirryCodex) || LiveAdapter(runtimeId) is null)
             throw new OfficeApiException(409, "Закреплённый runtime сотрудника недоступен.");
         return RunOneAsync(workItemId, false, cancellationToken, runtimeId);
     }

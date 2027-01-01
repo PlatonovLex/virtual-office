@@ -38,7 +38,8 @@ const liveSlots=[
  {key:'sam-claude',agentId:'sam',runtimeId:samRuntimeId,name:'Сэм',genitive:'Сэма',provider:'Claude Code',state:samState},
  {key:'victor-codex',agentId:'victor',runtimeId:victorRuntimeId,name:'Виктор',genitive:'Виктора',provider:'OpenAI Codex',state:victorState},
  {key:'foxy-claude',agentId:'foxy',runtimeId:foxyRuntimeId,name:'Фокси',genitive:'Фокси',provider:'Claude Code',state:foxyState},
- {key:'luis-codex',agentId:'luis',runtimeId:'codex-cli-luis-v1',name:'Луис',genitive:'Луиса',provider:'OpenAI Codex',state:newLiveState()}
+ {key:'luis-codex',agentId:'luis',runtimeId:'codex-cli-luis-v1',name:'Луис',genitive:'Луиса',provider:'OpenAI Codex',state:newLiveState()},
+ {key:'squirry-codex',agentId:'squirry',runtimeId:'codex-cli-squirry-v1',name:'Сквирри',genitive:'Сквирри',provider:'OpenAI Codex',state:newLiveState()}
 ];
 function liveSlotForAgent(agent){return liveSlots.find(slot=>slot.agentId===agent?.id&&slot.runtimeId===agent.runtimeId);}
 function liveSlotForRuntime(id){return liveSlots.find(slot=>slot.runtimeId===id);}
@@ -550,7 +551,7 @@ function slotNotice(slot){
  if(mode!=='live')return 'Требуется связь с локальным сервером. Реальные запросы отключены.';
  if(!runtimeState.fresh||runtimeState.loading)return 'Ожидается подтверждение состояния сервера.';
  if(!provider)return 'Этот сервер ещё не объявляет адаптер для '+slot.genitive+'.';
- if(!provider.available)return name+' недоступен для '+slot.genitive+' в локальной конфигурации. Реальные запросы отключены.'+(slot.agentId==='victor'?' Однократная настройка: Setup-Victor-Codex.cmd.':slot.agentId==='luis'?' Однократная авторизация: Login-Luis-Codex.cmd.':slot.agentId==='foxy'?' Однократная авторизация: Login-Foxy-Claude.cmd.':'');
+ if(!provider.available)return name+' недоступен для '+slot.genitive+' в локальной конфигурации. Реальные запросы отключены.'+(slot.agentId==='victor'?' Однократная настройка: Setup-Victor-Codex.cmd.':slot.agentId==='squirry'?' Однократная авторизация через Login-Squirry-Codex.cmd.':slot.agentId==='luis'?' Однократная авторизация: Login-Luis-Codex.cmd.':slot.agentId==='foxy'?' Однократная авторизация: Login-Foxy-Claude.cmd.':'');
  if(runtimeState.snapshot?.enabled)return 'Остановите ДЕМО-воркер перед подключением или ручным вызовом '+name+'.';
  if(liveRequestBusy())return 'Оркестратор выполняет другой реальный запрос.';
  if(slotBound(slot))return queueState.error?'Привязка сохранена, но очередь недоступна.':queueState.items&&!slotEligibleItems(slot).length?'Привязка сохранена. Нет ожидающей текстовой работы: можно назначить задачу и поставить её в очередь на доске.':'Привязка сохранена. Выберите поставленную в очередь текстовую работу и подтвердите отправку.';
