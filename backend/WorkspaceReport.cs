@@ -5,5 +5,6 @@ namespace VirtualOffice.Api;
 public static class WorkspaceReport
 {
     public static string Describe(string commit, int pr, string contract, bool isolated) =>
-        $"PR #{pr} · {commit}";
+        $"PR #{pr} · {commit} · Контракт: {contract}" +
+        (isolated ? " · Изолированная среда" : "");
 }
