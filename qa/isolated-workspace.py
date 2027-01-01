@@ -13,6 +13,7 @@ dotnet = pathlib.Path(shutil.which("dotnet")).resolve()
 payload = pathlib.Path(sys.argv[1]).resolve(strict=True)
 if not payload.is_relative_to(pathlib.Path(os.environ["RUNNER_TEMP"]).resolve()) or not (payload / "EngineeringCodeStoreContract.dll").is_file():
     raise SystemExit("Not a published test bundle")
+payload.chmod(0o755)
 for path in payload.rglob("*"):
     if path.is_symlink() or path.name.startswith(".") or path.suffix in {".db", ".sqlite", ".pem", ".key"}:
         raise SystemExit("Unexpected file in bundle")
@@ -21,14 +22,16 @@ command = [
     "/usr/bin/sudo", "-n", "/usr/bin/bwrap", "--unshare-net", "--unshare-ipc",
     "--unshare-pid", "--unshare-uts", "--new-session", "--die-with-parent", "--ro-bind", "/usr/bin/setpriv", "/drop",
     "--cap-add", "CAP_SETUID", "--cap-add", "CAP_SETGID", "--cap-add", "CAP_SETPCAP",
-    "--clearenv", "--ro-bind", "/usr/lib", "/usr/lib", "--symlink", "usr/lib", "/lib",
-    "--ro-bind", "/usr/lib64", "/usr/lib64", "--symlink", "usr/lib64", "/lib64",
+    "--clearenv", "--ro-bind", "/usr/lib", "/usr/lib", "--ro-bind", "/usr/lib", "/lib",
+    "--ro-bind", "/usr/lib64", "/lib64",
     "--ro-bind", str(dotnet), "/runtime/dotnet",
     "--ro-bind", str(dotnet.parent / "host"), "/runtime/host",
     "--ro-bind", str(dotnet.parent / "shared"), "/runtime/shared",
     "--ro-bind", str(payload), "/app", "--proc", "/proc", "--dev", "/dev",
     "--perms", "1777", "--tmpfs", "/tmp", "--perms", "0777", "--dir", "/tmp/qa/.runs/code-store-isolated",
     "--chmod", "1777", "/tmp", "--chmod", "0777", "/tmp/qa/.runs/code-store-isolated", "--chdir", "/tmp",
+    "--chmod", "0755", "/", "--chmod", "0755", "/usr", "--chmod", "0755", "/runtime",
+    "--chmod", "0755", "/tmp/qa", "--chmod", "0755", "/tmp/qa/.runs",
     "--setenv", "HOME", "/tmp", "--setenv", "DOTNET_EnableDiagnostics", "0",
     "--setenv", "VO_ISOLATED", "1", "--", "/drop", "--reuid=65534", "--regid=65534", "--clear-groups",
     "--no-new-privs", "--bounding-set=-all", "--inh-caps=-all", "--ambient-caps=-all", "--", "/runtime/dotnet", "/app/EngineeringCodeStoreContract.dll",
