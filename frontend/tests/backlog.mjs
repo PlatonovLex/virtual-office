@@ -15,6 +15,15 @@ vm.runInNewContext(readFileSync(new URL('../backlog.js',import.meta.url),'utf8')
   document:{getElementById:id=>node(id.slice(8))},
   crypto:{randomUUID}, AbortSignal, setInterval(fn) { tick=fn; },
   async fetch(url,opts) {
+    if (url==='/api/engineering/backlog/queue') {
+      posts.push(JSON.parse(opts.body));
+      cycle={series:'batch',phase:'assess',active:true,iteration:2,note:'PO review'};
+      return {ok:true,json:async()=>cycle};
+    }
+    if (url==='/api/engineering/backlog/stop') {
+      posts.push(JSON.parse(opts.body));
+      return {ok:true};
+    }
     assert.equal(url,'/api/engineering/backlog');
     if (opts.method === 'POST') {
       posts.push(JSON.parse(opts.body));
@@ -48,4 +57,17 @@ assert.equal(node('state').textContent,'<b>OK</b>');
 assert.equal(node('pr').href,'https://github.com/PlatonovLex/virtual-office/pull/42');
 assert.equal(node('form').hidden,false);
 assert.equal(node('start').disabled,true);
+node('allow').checked=true;
+node('queue').checked=true;
+node('queue').change();
+assert.equal(node('allow').checked,false);
+node('allow').checked=true;
+await submit();
+await settle();
+assert.equal(posts.length,3);
+assert.notEqual(posts[2].clientId,posts[0].clientId);
+assert.equal(node('stop').hidden,false);
+assert.match(node('progress').textContent,/2 из 3/);
+await node('stop').click();
+assert.deepEqual(posts[3],{series:'batch'});
 console.log('PASS backlog UI consent, idempotent submission and merge status');

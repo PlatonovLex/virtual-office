@@ -57,25 +57,6 @@ public sealed partial class GitRepositoryGateway
     private static string CodeRevisionMessage(EngineeringTaskView task) =>
         "fix: address peer review for Virtual Office task " + task.TaskId;
 
-    // Each historical commit must have precisely the initial changed path set.
-    // The SHA list comes from durable review evidence and is never read from HEAD.
-    private static bool PriorCodeTree(string pinnedTree, string tree, EngineeringCodeChange[] changes)
-    {
-        var expected = changes.Select(c => c.Path).ToHashSet(StringComparer.Ordinal);
-        var pinned = pinnedTree.Split('\0', StringSplitOptions.RemoveEmptyEntries).ToHashSet(StringComparer.Ordinal);
-        foreach (var entry in tree.Split('\0', StringSplitOptions.RemoveEmptyEntries))
-        {
-            var name = entry[(entry.IndexOf('\t') + 1)..];
-            if (expected.Remove(name))
-            {
-                if (!entry.StartsWith("100644 blob ", StringComparison.Ordinal) || pinned.Contains(entry)) return false;
-            }
-            else if (!pinned.Remove(entry)) return false;
-        }
-        var replaced = changes.Where(c => c.BeforeSha256 is not null).Select(c => c.Path).ToHashSet(StringComparer.Ordinal);
-        return expected.Count == 0 && replaced.SetEquals(pinned.Select(e => e[(e.IndexOf('\t') + 1)..]));
-    }
-
     private async Task<string?> ReadCodeCommitTreeAsync(string executable, string repo, EngineeringTaskView task,
         string commit, string parent, CancellationToken token)
     {

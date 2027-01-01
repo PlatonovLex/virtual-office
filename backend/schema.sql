@@ -1121,7 +1121,7 @@ CREATE TABLE IF NOT EXISTS backlog_cycles (
 CREATE UNIQUE INDEX IF NOT EXISTS backlog_single_active ON backlog_cycles(active) WHERE active=1;
 CREATE TABLE IF NOT EXISTS backlog_decisions (
     cycle_id TEXT NOT NULL REFERENCES backlog_cycles(id),
-    employee TEXT NOT NULL CHECK(employee IN ('sam','squirry','steve')),
+    employee TEXT NOT NULL CHECK(employee IN ('sam','squirry','steve','kitty')),
     card_id TEXT UNIQUE NOT NULL REFERENCES tasks(id),
     run_id TEXT UNIQUE NOT NULL REFERENCES agent_runs(id),
     candidates TEXT NOT NULL,

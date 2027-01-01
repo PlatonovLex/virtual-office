@@ -21,7 +21,7 @@ public sealed partial class RuntimeOrchestrator
                 try { await ExecuteClaimedAsync(claim,CancellationToken.None); }
                 catch { _store.CancelRun(claim.Run.Id); throw; }
             }
-            _store.FinishBacklogPlan(cycle,project);
+            _store.FinishBacklogPlan(cycle with {SourceContext=null},project);
             await NotifyAsync();
         }
         finally { _dispatch.Release(); }
@@ -90,7 +90,20 @@ internal sealed class EngineeringBacklogWorker(IServiceProvider services,Runtime
         var gateway=services.GetRequiredService<EngineeringCodeGateway>();
         var github=services.GetRequiredService<GitHubPullRequestGateway>();
         var workspaces=services.GetRequiredService<EngineeringWorkspaceProvisioner>();
-        if(c.Phase is "select" or "analysis" or "plan")
+        var git=services.GetRequiredService<GitRepositoryGateway>();
+        if(c.Phase=="sync")
+        {
+            if(c.Series is null || c.TaskId is null || c.MergeSha is null) { Block(c,"Нет данных слияния."); return; }
+            var delivered=store.GetEngineeringCode(c.TaskId)!;
+            var proof=delivered.Qa!.Single(q=>q.Merge?.MergeSha==c.MergeSha);
+            if(!await github.MainReadyAsync(c.MergeSha,stop) ||
+               !await git.AdvanceMainAsync(project,store.GetEngineeringTask(c.TaskId),delivered,proof,stop))
+            { Wait(c,"Не подтверждена синхронизация чистой main с результатом PR."); return; }
+            store.RecordBacklog(c with {Phase="assess",BaseSha=c.MergeSha,Retries=0,
+                Note=$"PR #{c.PrNumber} в main. Китти сверяет требования исходной задачи."});
+            return;
+        }
+        if(c.Phase is "select" or "analysis" or "plan" or "assess")
         {
             var cap=runtime.CodePublicationCapability(gateway,github);
             if(cap.Busy) return;
@@ -99,7 +112,13 @@ internal sealed class EngineeringBacklogWorker(IServiceProvider services,Runtime
             if(source is not {State:"ready",IsClean:true,Branch:"main",RemoteMatches:true} ||
                !(await github.PreflightAsync(project,stop)).Success || !await github.MainReadyAsync(source.Head,stop))
             { Wait(c,"Нужны чистая main на актуальном SHA, защита ветки и доступ к GitHub."); return; }
-            await runtime.PlanBacklogAsync(c,project,stop);
+            if(c.BaseSha is not null && c.BaseSha!=source.Head)
+            { Block(c,"База планирования изменилась."); return; }
+            var catalog=await git.BacklogSourcesAsync(project,source.Head!,stop);
+            if(catalog is null) { Wait(c,"Не подтверждён состав исходников."); return; }
+            if(c.BaseSha is null || c.Inventory!=catalog.Value.Inventory)
+                c=store.RecordBacklog(c with {BaseSha=source.Head,Inventory=catalog.Value.Inventory,Retries=0});
+            await runtime.PlanBacklogAsync(c with {SourceContext=catalog.Value.Context},project,stop);
             return;
         }
 
@@ -118,6 +137,8 @@ internal sealed class EngineeringBacklogWorker(IServiceProvider services,Runtime
         if(task.WorkspaceState=="preparing") return;
         if(task is not {WorkspaceState:"ready",WorkspaceId:string workspace})
         { Block(c,task.Error ?? "Не подтверждена копия."); return; }
+        if(c.BaseSha is not null && c.BaseSha!=task.BaseCommit)
+        { Block(c,"Рабочая копия не соответствует проверенному плану."); return; }
         var code=store.GetEngineeringCode(id);
         if(code is null)
         {
@@ -170,7 +191,9 @@ internal sealed class EngineeringBacklogWorker(IServiceProvider services,Runtime
         var last=q.Acceptance?.LastOrDefault();
         if(q.Merge is {Status:"merged",MergeSha:string merged} && store.GetEngineeringTask(id).TaskStatus=="done")
         {
-            store.RecordBacklog(c with {Phase="merged",MergeSha=merged,Note=$"PR #{pr} в main. Подзадача завершена, исходная задача остаётся в работе."});
+            store.RecordBacklog(c with {Phase=c.Series is null ? "merged" : "sync",MergeSha=merged,Retries=0,
+                Note=c.Series is null ? $"PR #{pr} в main. Подзадача завершена, исходная задача остаётся в работе." :
+                $"PR #{pr} в main. Сверяем локальную копию с результатом слияния."});
             return;
         }
         if(q.Status is "defect" or "blocked" || last?.Status is "changes_requested" or "hold" or "blocked")

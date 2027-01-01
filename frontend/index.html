@@ -235,9 +235,12 @@
       <p id="backlog-reason"></p>
       <p id="backlog-note" role="status"></p>
       <a id="backlog-pr" target="_blank" rel="noopener noreferrer" hidden></a>
+      <p id="backlog-progress" role="status"></p>
+      <button class="button secondary" id="backlog-stop" type="button" hidden>Остановить после текущей доработки</button>
       <form id="backlog-form">
         <p>Сэм выберет одну задачу из согласованного бэклога. Сквирри разберёт требования. Стив определит изменение продукта и проверку для CI. Команда создаст публичный PR и проверит его. После успешного CI, ревью, QA и приёмки офис выполнит слияние в main.</p>
-        <label class="team-work-consent"><input type="checkbox" required id="backlog-allow"><span>Разрешаю этот цикл с реальными запросами AI, публикацией и слиянием. Возможна передача работы другому разработчику, один повтор ревью при сбое до получения решения, до трёх доработок и одна дополнительная проверка Луиса.</span></label>
+        <label class="team-work-consent"><input type="checkbox" id="backlog-queue"><span>Продолжить последнюю принятую задачу и разобрать текущий бэклог. До трёх доработок на задачу. После слияния офис обновляет чистую main, Китти принимает задачу целиком.</span></label>
+        <label class="team-work-consent"><input type="checkbox" required id="backlog-allow"><span>Разрешаю выбранный режим с реальными запросами AI, публикацией и слиянием. Возможна передача работы другому разработчику, один повтор ревью при сбое до получения решения, до трёх доработок и одна дополнительная проверка Луиса.</span></label>
         <button class="button primary" type="submit" id="backlog-start" disabled>Начать один цикл</button>
       </form>
       <p id="backlog-error" role="alert"></p>

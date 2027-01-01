@@ -47,30 +47,32 @@ public sealed partial class OfficeStore
     {
         "sam" => BoundForAcceptance(db,tx,3),
         "squirry" => AnalystBound(db,tx),
+        "kitty" => BoundForAcceptance(db,tx,2),
         "steve" => BoundForAcceptance(db,tx,1),
         _ => false
     };
 
     private static string Planner(string phase) => phase switch
     {
-        "select" => "sam", "analysis" => "squirry", "plan" => "steve", _ => ""
+        "select" => "sam", "analysis" => "squirry", "plan" => "steve", "assess" => "kitty", _ => ""
     };
 
     internal BacklogCycle StartBacklog(string clientId) => Write((db,tx) =>
     {
         var id=NormalizeEngineeringClientId(clientId);
         if (Scalar(db,tx,"SELECT snapshot FROM backlog_cycles WHERE id=$id",("$id",id)) is string prior)
-            return JsonSerializer.Deserialize<BacklogCycle>(prior)!;
+        {
+            var existing=JsonSerializer.Deserialize<BacklogCycle>(prior)!;
+            if(existing.Series is not null) throw Conflict("Другой режим запуска.");
+            return existing;
+        }
         if (Scalar(db,tx,"SELECT 1 FROM backlog_cycles WHERE active=1") is not null)
             throw Conflict("Офис уже выполняет задачу бэклога.");
         if (BacklogCandidates(db,tx).Length==0) throw Conflict("Нет свободных задач из декомпозиции Сэма.");
         if (!Enumerable.Range(1,3).All(i=>BoundForAcceptance(db,tx,i)) || !LuisBound(db,tx) || !AnalystBound(db,tx))
             throw Conflict("Проверьте привязки команды.");
         var cycle=new BacklogCycle(id,"select","Сэм выбирает задачу из бэклога.",Now());
-        Execute(db,tx,"INSERT INTO backlog_cycles(id,active,revision,snapshot) VALUES($id,1,0,$state)",
-            ("$id",id),("$state",JsonSerializer.Serialize(cycle)));
-        Event(db,tx,"backlog.started",null,"sam",null,cycle.Note,"manual");
-        return cycle;
+        return InsertCycle(db,tx,cycle);
     });
 
     private static BacklogCycle SaveCycle(SqliteConnection db,SqliteTransaction tx,BacklogCycle state)
@@ -106,15 +108,17 @@ public sealed partial class OfficeStore
         if(!PlannerBound(db,tx,employee) || IsTeamContextProtected(db,tx,employee) ||
            Scalar(db,tx,"SELECT 1 FROM work_items WHERE assignee_id=$id AND status='running'",("$id",employee)) is not null)
             throw Conflict("Планировщик занят.");
-        var candidates=BacklogCandidates(db,tx).Where(t=>sam || t.Id==cycle.ParentId).ToArray();
+        var candidates=CycleCandidates(db,tx,cycle);
         if(candidates.Length==0) throw Conflict("Бэклог изменился.");
-        if(!sam)
+        if(cycle.Phase=="assess" && (!MergedSlice(db,tx,cycle) || cycle.Series is null))
+            throw Conflict("Нет проверенного слияния.");
+        if(!sam && cycle.ParentSnapshot is null)
         {
             var prior=(string)Scalar(db,tx,"SELECT candidates FROM backlog_decisions WHERE cycle_id=$id AND employee='sam'",("$id",cycle.Id))!;
             if(!JsonSerializer.Deserialize<TaskView[]>(prior)!.Contains(candidates.Single()))
                 throw Conflict("Задача изменилась после выбора Сэма.");
         }
-        var card=InsertTask(db,tx,Guid.NewGuid().ToString("N"),sam?"Выбор из бэклога":employee=="squirry"?"Анализ требований":"Критерии подзадачи",
+        var card=InsertTask(db,tx,Guid.NewGuid().ToString("N"),sam?"Выбор из бэклога":employee=="squirry"?"Анализ требований":employee=="kitty"?"Приёмка исходной задачи":"Критерии подзадачи",
             cycle.Note,employee,"high");
         card=UpdateStatus(db,tx,card.Id,"in_progress",employee,"manual");
         var (agent,run)=LeaseReviewCard(db,tx,card,true);
@@ -123,7 +127,7 @@ public sealed partial class OfficeStore
             """,("$id",cycle.Id),("$agent",employee),("$card",card.Id),("$run",run.Id),("$candidates",JsonSerializer.Serialize(candidates)));
         Event(db,tx,"backlog.planning",employee,null,cycle.ParentId,card.Title,RuntimeBindings.Origin(run.RuntimeId));
         return new(run,new(run.Id,1,agent,card,ReadContext(db,tx,employee),run.SessionRef,
-            Backlog:BacklogPrompt.For(employee,candidates,cycle)));
+            Backlog:BacklogPrompt.For(employee,candidates,cycle,PriorEvidence(db,tx,cycle))));
     });
 
     // V8.27 treated the PM's suggested prose length as an authorization boundary.
@@ -183,15 +187,28 @@ public sealed partial class OfficeStore
         JsonElement data;
         try { data=JsonSerializer.Deserialize<JsonElement>(SourceResponseEnvelope.Unwrap(run.Output)); }
         catch(JsonException) { return Stop("Ошибка формата решения "+emp); }
-        if(data.ValueKind!=JsonValueKind.Object || data.EnumerateObject().Count()!=(sam?2:emp=="squirry"?1:4))
+        var deferred=data.ValueKind==JsonValueKind.Object && !sam && state.Series is not null &&
+            data.EnumerateObject().Count()==1 && Field(data,"blocked",2000) is not null;
+        if(data.ValueKind!=JsonValueKind.Object || !deferred && data.EnumerateObject().Count()!=(sam || emp=="kitty"?2:emp=="squirry"?1:4))
             return Stop("Нет однозначного решения "+emp);
         var n=1;
         if(sam && (!data.TryGetProperty("number",out var choice) || choice.ValueKind!=JsonValueKind.Number ||
                    !choice.TryGetInt32(out n) || n<1 || n>candidates.Length)) return Stop("Сэм не выбрал доступную задачу.");
         var parent=candidates[n-1];
-        if(!BacklogCandidates(db,tx).Contains(parent) || (!sam && parent.Id!=state.ParentId) ||
+        if(!CycleCandidates(db,tx,state).Contains(parent) || (!sam && parent.Id!=state.ParentId) ||
            (parent.ProjectId is not null && ReadEngineeringTask(db,tx,parent.Id).Fingerprint!=ProjectFingerprint(project)))
             return Stop("Исходная карточка или проект изменились. Решение устарело.");
+        if(deferred || emp=="kitty")
+        {
+            var decision=deferred ? "blocked" : Field(data,"decision",16);
+            var why=Field(data,deferred?"blocked":"reason",3000);
+            if(decision is not ("done" or "continue" or "blocked") || why is null ||
+                !EngineeringCodeGateway.TryCodeBytes(why,out _,out _) || state.Series is null ||
+                emp=="kitty" && !MergedSlice(db,tx,state)) return Stop("Нет решения по исходной задаче.");
+            UpdateStatus(db,tx,run.TaskId,"review",emp,RuntimeBindings.Origin(run.RuntimeId));
+            UpdateStatus(db,tx,run.TaskId,"done",emp,RuntimeBindings.Origin(run.RuntimeId));
+            return FinishItem(db,tx,state,parent,decision,why);
+        }
         BacklogCycle next;
         if(sam)
         {
@@ -208,17 +225,17 @@ public sealed partial class OfficeStore
         else
         {
             var name=Field(data,"contract",60);
-            if(state.Analysis is null || Field(data,"module",32) is not string module || BacklogPrompt.ProductPath(module) is null ||
+            if(state.Analysis is null || Field(data,"module",450) is not string module || !BacklogPrompt.ValidSelection(module,state.Inventory) ||
                !BacklogPrompt.ValidName(name) || Field(data,"title",150) is not string title ||
                Field(data,"criteria",2000) is not string criteria) return Stop("Стив не подтвердил допустимый объём и критерии.");
             var description=BacklogPrompt.Assignment(parent.Id,module,name!,criteria);
             if(description.Length>3900 || !EngineeringCodeGateway.TryCodeBytes(title,out _,out _) || !EngineeringCodeGateway.TryCodeBytes(description,out _,out _))
                 return Stop("Описание не прошло проверку объёма или содержимого.");
-            UpdateStatus(db,tx,parent.Id,"in_progress",emp,"claude-code");
+            parent=UpdateStatus(db,tx,parent.Id,"in_progress",emp,"claude-code");
             var child=BindEngineeringTask(db,tx,InsertTask(db,tx,Guid.NewGuid().ToString("N"),title,
                 description,"victor",parent.Priority),project);
             Event(db,tx,"task.assigned",emp,child.AssigneeId,child.Id,child.Title,"claude-code");
-            next=state with { Phase="delivery",TaskId=child.Id,Module=module,Contract=name,Retries=0,Note="Стив передал Виктору задачу «"+title+"»." };
+            next=state with { Phase="delivery",TaskId=child.Id,Module=module,ParentSnapshot=JsonSerializer.Serialize(parent),Contract=name,Retries=0,Note="Стив передал Виктору задачу «"+title+"»." };
         }
         UpdateStatus(db,tx,run.TaskId,"review",emp,RuntimeBindings.Origin(run.RuntimeId));
         UpdateStatus(db,tx,run.TaskId,"done",emp,RuntimeBindings.Origin(run.RuntimeId));
