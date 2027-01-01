@@ -679,6 +679,47 @@ using(var s=OpenStore())
     var held=(BacklogCycle)Call(s,"FinishBacklogPlan",check,project)!;
     Check(!held.Active && held.Phase=="blocked" && s.Snapshot().Tasks.Single(t=>t.Id==queuedId).Status=="backlog",
         "unsupported item is not marked done and cannot cause an infinite replay");
+
+    BacklogCycle RefuseSelection(string output,bool legacy=false)
+    {
+        var current=(BacklogCycle)Call(s,"StartQueue",Guid.NewGuid().ToString("N"))!;
+        Complete(s,PlanRun(s,current,"sam"),output);
+        return legacy
+            ? (BacklogCycle)Call(s,"RecordBacklog",current with {Phase="blocked",Note="Нет однозначного решения sam"})!
+            : (BacklogCycle)Call(s,"FinishBacklogPlan",current,project)!;
+    }
+    var invalid=RefuseSelection("""{"blocked":"conflict","number":1}""");
+    Check(invalid.Phase=="blocked" && invalid.Assessment is null && invalid.ParentId is null,
+        "mixed selection and refusal cannot select a parent");
+    var unsafeReason=RefuseSelection(JsonSerializer.Serialize(new {blocked="gh"+"p_"+"test-marker"}));
+    Check(unsafeReason.Assessment is null && !unsafeReason.Note.Contains("test-marker"),"unsafe reason stays out of ticket");
+    var refusal=RefuseSelection("""{"blocked":"Host proof required"}""");
+    Check(refusal.Phase=="blocked" && refusal.Assessment=="Host proof required" && refusal.ParentId==queuedId &&
+        s.Snapshot().Tasks.Count(t=>t.AssigneeId=="steve" && t.Description.Contains("Host proof required"))==1,
+        "explicit PM refusal reaches lead and leaves the selected item in backlog");
+    var stale=RefuseSelection("""{"blocked":"Stale explanation"}""",true);
+    using(var c=OpenDb()) Exec(c,"UPDATE tasks SET description='new scope' WHERE id=$id",("$id",queuedId));
+    Check(!(bool)Call(s,"ReconcileBacklogDecision",stale,project)!,"changed PM snapshot prevents reconciliation");
+    var legacy=RefuseSelection("""{"blocked":"Environment evidence missing"}""",true);
+    var ticket=s.Snapshot().Tasks.Single(t=>t.AssigneeId=="steve" && t.Description.Contains(legacy.Id));
+    var before=s.RuntimeRuns().Length;
+    Check((bool)Call(s,"ReconcileBacklogDecision",legacy,project)! && !(bool)Call(s,"ReconcileBacklogDecision",legacy,project)!,
+        "restore reason exactly once");
+    var restored=(BacklogCycle)Call(s,"LatestBacklog")!;
+    var open=s.Snapshot().Tasks;
+    Check(restored.Phase=="blocked" && restored.ParentId==queuedId && restored.Assessment=="Environment evidence missing" &&
+        open.Count(t=>t.AssigneeId=="steve" && t.Description.Contains(legacy.Id))==1 &&
+        open.Any(t=>t.Id==ticket.Id && t.Status=="backlog" && t.Description.Contains(restored.Assessment)) &&
+        open.Single(t=>t.Id==queuedId).Status=="backlog" && s.RuntimeRuns().Length==before,
+        "same open ticket, no delivery, no paid replay");
+    var secondId=Guid.NewGuid().ToString("N");
+    using(var c=OpenDb()) Exec(c,"""
+        INSERT INTO tasks VALUES($second,'Fixture backlog other','queued','backlog','anna','medium','now','now');
+        INSERT INTO product_workflow_tasks SELECT workflow_id,3,$second FROM product_workflow_tasks WHERE task_id=$first;
+        """,("$second",secondId),("$first",queuedId));
+    var all=RefuseSelection("""{"blocked":"No ready candidates"}""");
+    Check(all.Phase=="blocked" && all.ParentId is null && all.Assessment=="No ready candidates",
+        "a queue-wide refusal never guesses which candidate to assign");
 }
 BacklogContracts.Run(root,schema,project);
 Console.WriteLine($"PASS {count} scoped code store assertions (disposable fixture only)");
