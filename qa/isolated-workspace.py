@@ -27,12 +27,19 @@ command = [
     "--ro-bind", str(dotnet.parent / "host"), "/runtime/host",
     "--ro-bind", str(dotnet.parent / "shared"), "/runtime/shared",
     "--ro-bind", str(payload), "/app", "--proc", "/proc", "--dev", "/dev",
-    "--perms", "1777", "--tmpfs", "/tmp", "--perms", "0777", "--dir", "/tmp/qa/.runs/code-store-isolated", "--chdir", "/tmp",
+    "--perms", "1777", "--tmpfs", "/tmp", "--perms", "0777", "--dir", "/tmp/qa/.runs/code-store-isolated",
+    "--chmod", "1777", "/tmp", "--chmod", "0777", "/tmp/qa/.runs/code-store-isolated", "--chdir", "/tmp",
     "--setenv", "HOME", "/tmp", "--setenv", "DOTNET_EnableDiagnostics", "0",
     "--setenv", "VO_ISOLATED", "1", "--", "/drop", "--reuid=65534", "--regid=65534", "--clear-groups",
     "--no-new-privs", "--bounding-set=-all", "--inh-caps=-all", "--ambient-caps=-all", "--", "/runtime/dotnet", "/app/EngineeringCodeStoreContract.dll",
     "/tmp/qa/.runs/code-store-isolated", "/app/schema.sql"
 ]
+# Verify the runtime alone before executing any project code.
+runtime = subprocess.run(command[:command.index("/app/EngineeringCodeStoreContract.dll")] + ["--list-runtimes"],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env={}, timeout=30)
+if runtime.returncode or b"Microsoft.NETCore.App" not in runtime.stdout:
+    print("Runtime bootstrap:", runtime.returncode, repr(runtime.stderr[:350]))
+    raise SystemExit("Cannot start isolated runtime")
 # Positive control outside the namespace. Never connect to the actual office.
 with socket.socket() as listener:
     listener.bind(("127.0.0.1", 5187))
@@ -52,6 +59,10 @@ if child.returncode or "PASS workspace isolation probe" not in lines or not line
                  b"FileNotFoundException", b"DllNotFoundException", b"SqliteException", b"globalization", b"libhost", b"Unexpected worker", b"unshare", b"map", b"mount", b"capabilities", b"bwrap:", b"setpriv:", b"drop:", b"sudo:", b"socket", b"Exception", b"Access", b"read-only", b"libc", b"could not be found"]:
         if hint in child.stderr:
             print("Worker diagnostic:", hint.decode())
+    print("Worker exit:", child.returncode)
+    for line in child.stderr.splitlines():
+        if re.fullmatch(rb"[a-zA-Z0-9 /._():,'-]{1,180}",line) and b"Permission denied" in line:
+            print("Worker startup:",line.decode("ascii"))
     print("Last fixture milestone:", sum(line.startswith("PASS ") for line in lines))
     raise SystemExit("Isolated test worker failed")
 print("PASS isolated workspace: network, mounts, environment and SQLite")
