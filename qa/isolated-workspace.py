@@ -18,17 +18,18 @@ for path in payload.rglob("*"):
         raise SystemExit("Unexpected file in bundle")
 command = [
     # Runner bootstrap enters the namespaces before dropping all capabilities.
-    "/usr/bin/sudo", "-n", "/usr/bin/bwrap", "--unshare-user", "--uid", "65534", "--gid", "65534", "--disable-userns", "--unshare-net", "--unshare-ipc",
-    "--unshare-pid", "--unshare-uts", "--new-session", "--die-with-parent", "--cap-drop", "ALL",
+    "/usr/bin/sudo", "-n", "/usr/bin/bwrap", "--unshare-net", "--unshare-ipc",
+    "--unshare-pid", "--unshare-uts", "--new-session", "--die-with-parent", "--ro-bind", "/usr/bin/setpriv", "/drop",
     "--clearenv", "--ro-bind", "/usr/lib", "/usr/lib", "--symlink", "usr/lib", "/lib",
     "--ro-bind", "/usr/lib64", "/usr/lib64", "--symlink", "usr/lib64", "/lib64",
     "--ro-bind", str(dotnet), "/runtime/dotnet",
     "--ro-bind", str(dotnet.parent / "host"), "/runtime/host",
     "--ro-bind", str(dotnet.parent / "shared"), "/runtime/shared",
     "--ro-bind", str(payload), "/app", "--proc", "/proc", "--dev", "/dev",
-    "--tmpfs", "/tmp", "--dir", "/tmp/qa/.runs/code-store-isolated", "--chdir", "/tmp",
+    "--perms", "1777", "--tmpfs", "/tmp", "--perms", "0777", "--dir", "/tmp/qa/.runs/code-store-isolated", "--chdir", "/tmp",
     "--setenv", "HOME", "/tmp", "--setenv", "DOTNET_EnableDiagnostics", "0",
-    "--setenv", "VO_ISOLATED", "1", "--", "/runtime/dotnet", "/app/EngineeringCodeStoreContract.dll",
+    "--setenv", "VO_ISOLATED", "1", "--", "/drop", "--reuid=65534", "--regid=65534", "--clear-groups",
+    "--no-new-privs", "--bounding-set=-all", "--inh-caps=-all", "--ambient-caps=-all", "--", "/runtime/dotnet", "/app/EngineeringCodeStoreContract.dll",
     "/tmp/qa/.runs/code-store-isolated", "/app/schema.sql"
 ]
 # Positive control outside the namespace. Never connect to the actual office.
@@ -43,6 +44,9 @@ lines = child.stdout.decode("utf-8", "replace").splitlines()
 if child.returncode or "PASS workspace isolation probe" not in lines or not lines or not re.fullmatch(
         r"PASS \d+ scoped code store assertions \(disposable fixture only\)", lines[-1]):
     # Never echo arbitrary process output or workflow commands.
+    for line in child.stderr.splitlines():
+        if re.fullmatch(rb"bwrap: [a-zA-Z0-9 /._():,'-]{1,220}",line):
+            print("Namespace setup:",line.decode("ascii"))
     for hint in [b"Creating new namespace", b"Operation not permitted", b"No such file", b"Permission denied",
                  b"FileNotFoundException", b"DllNotFoundException", b"SqliteException", b"globalization", b"libhost", b"Unexpected worker", b"unshare", b"map", b"mount", b"capabilities", b"bwrap:", b"could not be found"]:
         if hint in child.stderr:
