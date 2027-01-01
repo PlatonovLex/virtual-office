@@ -794,6 +794,16 @@ using(var s=OpenStore())
         s.Snapshot().Tasks.Single(t=>t.Id==ticket.Id).Status=="in_progress","plan alone cannot close an escalation");
     Complete(s,PlanRun(s,retry,"squirry"),"""{"analysis":"Verify isolation in CI"}""");
     var leadBack=(BacklogCycle)Call(s,"FinishBacklogPlan",retry,project)!;
+    var interruptedPlan=PlanRun(s,leadBack,"steve");
+    const string unconfirmed="Claude Code не подтвердил ожидаемую сессию и единственный завершённый ответ.";
+    Call(s,"CompleteRun",interruptedPlan.Id,new AgentExecutionResult("failed",unconfirmed));
+    var legacyStop=(BacklogCycle)Call(s,"RecordBacklog",leadBack with {Phase="blocked",Note="Нет подтверждённого решения steve (failed). Повтора нет."})!;
+    Reject(409,()=>Call(s,"ResumeLeadPlan",Guid.NewGuid().ToString("N")),"wrong checkpoint cannot restart a lead plan");
+    var restoredPlan=(BacklogCycle)Call(s,"ResumeLeadPlan",legacyStop.Id)!;
+    Check(restoredPlan.Analysis==leadBack.Analysis && restoredPlan.Repair==leadBack.Repair && restoredPlan.BaseSha is null &&
+        restoredPlan.PreviousPlan==leadBack.Id && restoredPlan.Equals(Call(s,"ResumeLeadPlan",leadBack.Id)) &&
+        s.RuntimeRuns().Single(r=>r.Id==interruptedPlan.Id).Status=="failed","single continuation with failed attempt retained");
+    leadBack=restoredPlan;
     Complete(s,PlanRun(s,leadBack,"steve"),"""{"module":"content","contract":"WorkspaceScopeContract","title":"Isolation","criteria":"Check results"}""");
     var resumed=(BacklogCycle)Call(s,"FinishBacklogPlan",leadBack,project)!;
     Check(resumed.Phase=="delivery" && resumed.ParentId==queuedId && resumed.TaskId!=null,"separate planning lease returns item to engineering");
@@ -804,8 +814,18 @@ using(var s=OpenStore())
     Check(last.Phase=="resolve" && last.ParentId==secondId && last.Repair?.Source==pending.Id &&
         s.Snapshot().Tasks.Where(t=>t.Id==ticket.Id || t.Id==queuedId).Count(t=>t.Status=="done")==2,
         "one verified repair closes both cards and advances to PO escalation");
-    Complete(s,PlanRun(s,last,"steve"),"""{"blocked":"Still no access"}""");
-    var deferred=(BacklogCycle)Call(s,"FinishBacklogPlan",last,project)!;
+    Complete(s,PlanRun(s,last,"steve"),"""{"resume":"Technical path"}""");
+    var reviewItem=(BacklogCycle)Call(s,"FinishBacklogPlan",last,project)!;
+    Complete(s,PlanRun(s,reviewItem,"squirry"),"""{"analysis":"Check technical solution"}""");
+    var secondPlan=(BacklogCycle)Call(s,"FinishBacklogPlan",reviewItem,project)!;
+    var failedPlan=PlanRun(s,secondPlan,"steve");
+    Call(s,"CompleteRun",failedPlan.Id,new AgentExecutionResult("failed",unconfirmed));
+    var automatic=(BacklogCycle)Call(s,"FinishBacklogPlan",secondPlan,project)!;
+    Check(automatic.PreviousPlan==secondPlan.Id && automatic.Phase=="plan" && automatic.TaskId is null,
+        "one automatic replacement only before an engineering task exists");
+    Complete(s,PlanRun(s,automatic,"steve"),"""{"blocked":"Still no access"}""");
+    var deferred=(BacklogCycle)Call(s,"FinishBacklogPlan",automatic,project)!;
+    Reject(409,()=>Call(s,"ResumeLeadPlan",automatic.Id),"an explicit refusal cannot restart");
     Check(!deferred.Active && deferred.Phase=="blocked" && deferred.Assessment=="Still no access" &&
         s.Snapshot().Tasks.Count(t=>t.AssigneeId=="steve" && t.Title=="Разобрать блокировку цикла "+pending.Id[..8])==1,
         "same unresolved ticket stays open without a loop or duplicate");

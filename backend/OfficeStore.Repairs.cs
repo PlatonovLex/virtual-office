@@ -83,6 +83,51 @@ public sealed partial class OfficeStore
         return null;
     }
 
+    // Only the planning lease is replaceable. Preserve its failed run, its card and
+    // all prior decisions. No recovery of a verdict, timeout, code, or external write.
+    private static bool FailedLeadPlan(SqliteConnection db,SqliteTransaction tx,BacklogCycle state)
+    {
+        if(state is not {Phase:"plan" or "blocked",Series:not null,Repair:not null,Pending:not null,
+            Analysis:not null,ParentId:not null,TaskId:null,PreviousPlan:null,PrNumber:null,MergeSha:null} ||
+            state.Repair.Parent!=state.ParentId || !PlannerBound(db,tx,"steve") ||
+            FindTask(db,tx,state.Repair.Ticket) is not {Status:"in_progress",AssigneeId:"steve"} ||
+            Scalar(db,tx,"SELECT value FROM settings WHERE key='stop_queue'") as string==state.Series ||
+            CycleCandidates(db,tx,state) is not [var parent]) return false;
+        return Scalar(db,tx,"""
+            SELECT d.candidates FROM backlog_decisions d
+            JOIN agent_runs r ON r.id=d.run_id AND r.agent_id='steve' AND r.task_id=d.card_id
+            JOIN work_items w ON w.id=r.work_item_id AND w.assignee_id='steve' AND w.task_id=d.card_id
+            JOIN tasks t ON t.id=d.card_id AND t.assignee_id='steve' AND t.status='in_progress'
+            WHERE d.cycle_id=$cycle AND d.employee='steve' AND w.status='blocked'
+              AND r.runtime_id=$runtime AND r.attempt=1 AND r.fence=1 AND r.status='failed'
+              AND r.finished_at IS NOT NULL AND r.output IS NULL AND r.error=$error
+              AND NOT EXISTS(SELECT 1 FROM backlog_cycles WHERE json_extract(snapshot,'$.PreviousPlan')=$cycle)
+            """,("$runtime",RuntimeBindings.Claude),
+            ("$error",ClaudeCodeRuntimeAdapter.UnconfirmedTurn),("$cycle",state.Id)) is string json &&
+            JsonSerializer.Deserialize<TaskView[]>(json) is [var original] && original==parent;
+    }
+
+    private static BacklogCycle ReplaceLeadPlan(SqliteConnection db,SqliteTransaction tx,BacklogCycle prior)
+    {
+        var next=prior with {Id=Guid.NewGuid().ToString("N"),Phase="plan",Revision=0,Retries=0,UpdatedAt=Now(),
+            BaseSha=null,Inventory=null,PreviousPlan=prior.Id,Note="Стив заново формулирует задание по сохранённому анализу. Одна попытка."};
+        Event(db,tx,"backlog.replan",null,"steve",prior.Repair!.Ticket,next.Note,"manual");
+        return InsertCycle(db,tx,next);
+    }
+
+    // Existing stopped series require explicit continuation. Never dispatch at deployment time.
+    internal BacklogCycle ResumeLeadPlan(string cycle) => Write((db,tx) =>
+    {
+        var id=NormalizeEngineeringClientId(cycle);
+        var json=(string?)Scalar(db,tx,"SELECT snapshot FROM backlog_cycles ORDER BY rowid DESC LIMIT 1");
+        var prior=json is null ? null : JsonSerializer.Deserialize<BacklogCycle>(json);
+        if(prior?.PreviousPlan==id) return prior;
+        if(prior is not {Phase:"blocked",Note:"Нет подтверждённого решения steve (failed). Повтора нет."} ||
+           prior.Id!=id || !FailedLeadPlan(db,tx,prior))
+            throw Conflict("Нет подтверждённого сбоя постановки задания.");
+        return ReplaceLeadPlan(db,tx,prior);
+    });
+
     private static BacklogCycle ResolveHold(SqliteConnection db,SqliteTransaction tx,BacklogCycle state,
         TaskView parent,RuntimeRunView run,string plan)
     {

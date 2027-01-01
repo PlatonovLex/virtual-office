@@ -169,6 +169,8 @@ app.MapGet("/api/engineering/backlog", () =>
     var cycle=store.LatestBacklog();
     return Results.Ok(new { cycle, stopping=store.QueueStopping(cycle?.Series) });
 });
+app.MapPost("/api/engineering/backlog/resume", (JsonElement request) =>
+    Results.Ok(store.ResumeLeadPlan(ReadEngineeringFields(request,"cycle")["cycle"])));
 app.MapPost("/api/engineering/backlog/stop", (JsonElement request) =>
     Results.Ok(new { stopping=store.StopQueue(ReadEngineeringFields(request,"series")["series"]) }));
 app.MapPost("/api/engineering/backlog", (JsonElement request, EngineeringWorkspaceProvisioner workspaces,
