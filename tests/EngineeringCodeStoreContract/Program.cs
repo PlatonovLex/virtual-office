@@ -15,7 +15,10 @@ for (var d = new DirectoryInfo(root); d is not null; d = d.Parent)
     if ((d.Attributes & FileAttributes.ReparsePoint) != 0) throw new ArgumentException("Reparse fixture path.");
 if(Environment.GetEnvironmentVariable("VO_ISOLATED")=="1")
 {
-    if(!OperatingSystem.IsLinux() || root!="/tmp/qa/.runs/code-store-isolated" ||
+    if(!OperatingSystem.IsLinux() ||
+        !File.ReadAllLines("/proc/self/status").Any(l=>l.StartsWith("Uid:") && l.Split((char[]?)null,StringSplitOptions.RemoveEmptyEntries).Skip(1).All(u=>u=="65534")) ||
+        !File.ReadAllLines("/proc/self/status").Any(l=>l.StartsWith("CapEff:") && l.Split(':')[1].Trim().All(c=>c=='0')) ||
+        root!="/tmp/qa/.runs/code-store-isolated" ||
         Environment.GetEnvironmentVariables().Keys.Cast<string>().Any(k=>k is not ("HOME" or "DOTNET_EnableDiagnostics" or "VO_ISOLATED" or "PWD")) ||
         Directory.EnumerateFileSystemEntries("/").Any(p=>p is not ("/usr" or "/lib" or "/lib64" or "/runtime" or "/app" or "/tmp" or "/dev" or "/proc")) ||
         File.ReadLines("/proc/net/dev").Skip(2).Any(line=>!line.TrimStart().StartsWith("lo:",StringComparison.Ordinal)) ||

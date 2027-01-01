@@ -17,7 +17,8 @@ for path in payload.rglob("*"):
     if path.is_symlink() or path.name.startswith(".") or path.suffix in {".db", ".sqlite", ".pem", ".key"}:
         raise SystemExit("Unexpected file in bundle")
 command = [
-    "/usr/bin/bwrap", "--unshare-user", "--disable-userns", "--unshare-net", "--unshare-ipc",
+    # Runner bootstrap enters the namespaces before dropping all capabilities.
+    "/usr/bin/sudo", "-n", "/usr/bin/bwrap", "--unshare-user", "--uid", "65534", "--gid", "65534", "--disable-userns", "--unshare-net", "--unshare-ipc",
     "--unshare-pid", "--unshare-uts", "--new-session", "--die-with-parent", "--cap-drop", "ALL",
     "--clearenv", "--ro-bind", "/usr/lib", "/usr/lib", "--symlink", "usr/lib", "/lib",
     "--ro-bind", "/usr/lib64", "/usr/lib64", "--symlink", "usr/lib64", "/lib64",
@@ -43,7 +44,7 @@ if child.returncode or "PASS workspace isolation probe" not in lines or not line
         r"PASS \d+ scoped code store assertions \(disposable fixture only\)", lines[-1]):
     # Never echo arbitrary process output or workflow commands.
     for hint in [b"Creating new namespace", b"Operation not permitted", b"No such file", b"Permission denied",
-                 b"FileNotFoundException", b"DllNotFoundException", b"SqliteException", b"globalization", b"libhost"]:
+                 b"FileNotFoundException", b"DllNotFoundException", b"SqliteException", b"globalization", b"libhost", b"Unexpected worker", b"unshare", b"map", b"mount", b"capabilities", b"bwrap:", b"could not be found"]:
         if hint in child.stderr:
             print("Worker diagnostic:", hint.decode())
     print("Last fixture milestone:", sum(line.startswith("PASS ") for line in lines))
