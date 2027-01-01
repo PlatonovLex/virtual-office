@@ -130,26 +130,74 @@ public sealed partial class OfficeStore
             Backlog:BacklogPrompt.For(employee,candidates,cycle,PriorEvidence(db,tx,cycle))));
     });
 
-    // V8.27 treated the PM's suggested prose length as an authorization boundary.
-    // Reconcile only that legacy stop, never an interrupted request, a refusal, or an edited ticket.
+    // A PM refusal applies to the entire selection. Never invent a choice or start another run.
+    private static BacklogCycle? SelectionHold(SqliteConnection db,SqliteTransaction tx,BacklogCycle state,
+        TaskView[] candidates,JsonElement data)
+    {
+        if(data.ValueKind!=JsonValueKind.Object || data.EnumerateObject().Count()!=1 ||
+           !data.TryGetProperty("blocked",out var field) || field.ValueKind!=JsonValueKind.String ||
+           field.GetString()?.Trim() is not {Length:>0 and <=2000} reason ||
+           !EngineeringCodeGateway.TryCodeBytes(reason,out _,out _) ||
+           candidates.Length==0 || !candidates.SequenceEqual(CycleCandidates(db,tx,state))) return null;
+        var only=candidates.Length==1 ? candidates[0] : null;
+        reason=reason.ReplaceLineEndings(" ").Replace('\t',' ');
+        return state with {Phase="blocked", ParentId=only?.Id, ParentTitle=only?.Title, Assessment=reason,
+            Note="Сэм передал Стиву препятствие. "+reason};
+    }
+
+    // Restore only a confirmed decision behind an untouched, automatically created ticket.
+    // V8.27 rejected long explanations. V8.30 mistook a valid PM refusal for a format error.
     internal bool ReconcileBacklogDecision(BacklogCycle state,EngineeringProject project) => Write((db,tx) =>
     {
-        if(state is not { Phase:"blocked", ParentId:null, TaskId:null, Note:"Не подтверждено обоснование Сэма." } ||
+        var refusal=state is {Series:not null,Note:"Нет однозначного решения sam"};
+        if(state is not { Phase:"blocked", ParentId:null, TaskId:null } ||
+           (!refusal && state.Note!="Не подтверждено обоснование Сэма.") ||
            Scalar(db,tx,"SELECT snapshot FROM backlog_cycles ORDER BY rowid DESC LIMIT 1") is not string snapshot ||
            JsonSerializer.Deserialize<BacklogCycle>(snapshot)!=state) return false;
-        var ticket=Scalar(db,tx,"""
-            SELECT t.id FROM tasks t JOIN backlog_decisions d ON d.cycle_id=$cycle AND d.employee='sam'
+        using var decision=Command(db,tx,"""
+            SELECT t.id,d.candidates,d.card_id,r.output FROM tasks t
+            JOIN backlog_decisions d ON d.cycle_id=$cycle AND d.employee='sam'
             JOIN agent_runs r ON r.id=d.run_id AND r.task_id=d.card_id AND r.agent_id=d.employee
-            JOIN tasks p ON p.id=d.card_id AND p.status='in_progress'
+            JOIN tasks p ON p.id=d.card_id AND p.assignee_id='sam' AND p.status='in_progress'
             WHERE t.status='backlog' AND t.assignee_id='steve' AND t.title=$title AND t.description=$body
-              AND r.status='succeeded' AND r.runtime_id=$runtime AND length(r.output)>500
+              AND r.status='succeeded' AND r.runtime_id=$runtime AND length(r.output)>$min
               AND NOT EXISTS(SELECT 1 FROM work_items w WHERE w.task_id=t.id)
               AND NOT EXISTS(SELECT 1 FROM engineering_tasks e WHERE e.task_id=t.id)
               AND NOT EXISTS(SELECT 1 FROM backlog_decisions WHERE cycle_id=$cycle AND employee='steve')
               AND EXISTS(SELECT 1 FROM events e WHERE e.task_id=t.id AND e.type='task.assigned' AND e.from_agent_id='sam')
             """,("$cycle",state.Id),("$title","Разобрать блокировку цикла "+state.Id[..8]),
-            ("$body",$"Цикл {state.Id} · задача выбор\n{state.Note}"),("$runtime",RuntimeBindings.SamClaude)) as string;
-        if(ticket is null) return false;
+            ("$body",$"Цикл {state.Id} · задача выбор\n{state.Note}"),("$runtime",RuntimeBindings.SamClaude),
+            ("$min",refusal?0:500));
+        using var row=decision.ExecuteReader();
+        if(!row.Read()) return false;
+        var ticket=row.GetString(0);
+        var saved=row.GetString(1);
+        var card=row.GetString(2);
+        var output=row.GetString(3);
+        if(row.Read()) return false;
+        row.Close();
+        if(refusal)
+        {
+            // Leave the original escalation open and the queue inactive, including during recovery.
+            if(!PlannerBound(db,tx,"sam")) return false;
+            var candidates=JsonSerializer.Deserialize<TaskView[]>(saved)!;
+            JsonElement data;
+            try { data=JsonSerializer.Deserialize<JsonElement>(SourceResponseEnvelope.Unwrap(output)); }
+            catch(JsonException) { return false; }
+            if(SelectionHold(db,tx,state,candidates,data) is not { } hold) return false;
+            var restored=hold with {Revision=state.Revision+1,UpdatedAt=Now()};
+            using var update=Command(db,tx,"""
+                UPDATE backlog_cycles SET snapshot=$json,parent_id=$parent,revision=revision+1
+                WHERE id=$id AND active=0 AND revision=$rev
+                """,("$json",JsonSerializer.Serialize(restored)),("$parent",restored.ParentId),("$id",state.Id),("$rev",state.Revision));
+            if(update.ExecuteNonQuery()!=1) return false;
+            Execute(db,tx,"UPDATE tasks SET description=$body,updated_at=$now WHERE id=$id",
+                ("$body",$"Цикл {state.Id} · задача {restored.ParentId ?? "выбор"}\n{restored.Note}"),
+                ("$now",restored.UpdatedAt),("$id",ticket));
+            foreach(var phase in new[]{"review","done"}) UpdateStatus(db,tx,card,phase,"sam","claude-code");
+            Event(db,tx,"backlog.reconciled","sam","steve",ticket,restored.Note,"claude-code");
+            return true;
+        }
         // Consume the original lease under the same transaction. Any failed revalidation
         // rolls back the entire reconciliation, including the active flag.
         Execute(db,tx,"UPDATE backlog_cycles SET active=1 WHERE id=$id AND active=0",("$id",state.Id));
@@ -187,6 +235,11 @@ public sealed partial class OfficeStore
         JsonElement data;
         try { data=JsonSerializer.Deserialize<JsonElement>(SourceResponseEnvelope.Unwrap(run.Output)); }
         catch(JsonException) { return Stop("Ошибка формата решения "+emp); }
+        if(sam && SelectionHold(db,tx,state,candidates,data) is { } hold)
+        {
+            foreach(var phase in new[]{"review","done"}) UpdateStatus(db,tx,run.TaskId,phase,emp,RuntimeBindings.Origin(run.RuntimeId));
+            return SaveCycle(db,tx,hold);
+        }
         var deferred=data.ValueKind==JsonValueKind.Object && !sam && state.Series is not null &&
             data.EnumerateObject().Count()==1 && Field(data,"blocked",2000) is not null;
         if(data.ValueKind!=JsonValueKind.Object || !deferred && data.EnumerateObject().Count()!=(sam || emp=="kitty"?2:emp=="squirry"?1:4))
