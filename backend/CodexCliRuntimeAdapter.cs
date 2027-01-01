@@ -276,7 +276,7 @@ public sealed class CodexCliRuntimeAdapter : IAgentExecutionAdapter
         if (parsed.Outcome != "succeeded") return parsed;
         return CodeProposalProtocol.TryReadResponse(parsed.Output, context, parsed.SessionRef, out var codeJson)
             ? parsed with { Output = codeJson }
-            : new AgentExecutionResult("failed", CodeProposalProtocol.InvalidProposal, Usage: parsed.Usage);
+            : new AgentExecutionResult("failed", CodeProposalProtocol.Rejection(parsed.Output), Usage: parsed.Usage);
     }
 
     internal static AgentExecutionResult ParseEngineeringReview(string stdout, string stderr, int exitCode, string? previous) =>

@@ -3,6 +3,11 @@ namespace VirtualOffice.Api;
 // Called inside the publication transaction with verified IDs and a sanitized error.
 public static class PublicationAudit
 {
+    // Server-owned inputs only. No source, runner output or arbitrary provider text.
+    public static string Rejected(string taskId, string authorId, string safeReason) => safeReason;
+    public static string Tested(string taskId, string authorId, string commit, bool passed) =>
+        passed ? "CI PASS" : "CI FAIL";
+
     public static string Describe(string taskId, string authorId, string? commit, int? verifiedPr, string? error)
     {
         var result = verifiedPr is int number

@@ -253,7 +253,7 @@ public sealed partial class OfficeStore
                       !TryParseCodeProposal(connection, tx, output, run, sessionRef, codeRow!, out codeChanges))))
             {
                 outcome = "failed";
-                output = "Предложение исходников не соответствует разрешённому набору файлов.";
+                output = CodeProposalProtocol.Rejection(output);
             }
             if (engineeringDocument && outcome == "succeeded" &&
                 (!EngineeringDocumentProposalAuthorized(connection, tx, run, engineeringRow!) || originalOutput != output ||
@@ -311,6 +311,7 @@ public sealed partial class OfficeStore
                     "budget" => "Предложение исходников остановлено: лимит бюджета. Автоматический повтор запрещён.",
                     "timeout" => "Предложение исходников не получено до истечения времени. Автоматический повтор запрещён.",
                     "unavailable" => "Провайдер разработчика недоступен. Автоматический повтор запрещён.",
+                    "failed" when output == CodeProposalProtocol.Restricted => CodeProposalProtocol.Restricted,
                     "failed" when output == CodeProposalProtocol.InvalidProposal => CodeProposalProtocol.InvalidProposal,
                     _ => "Предложение исходников не подтверждено. Автоматический повтор запрещён."
                 };

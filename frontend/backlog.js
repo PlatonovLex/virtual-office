@@ -2,7 +2,7 @@
 (() => {
   const el = id => document.getElementById('backlog-' + id);
   const path = '/api/engineering/backlog';
-  const labels = {select:'Выбор задачи', analysis:'Анализ требований', plan:'Критерии подзадачи', delivery:'В работе', sync:'Обновление main', assess:'Приёмка задачи', merged:'В main', blocked:'Передано Стиву'};
+  const labels = {resolve:'Стив разбирает блокировку',resumed:'Возвращено в работу',select:'Выбор задачи', analysis:'Анализ требований', plan:'Критерии подзадачи', delivery:'В работе', sync:'Обновление main', assess:'Приёмка задачи', merged:'В main', blocked:'Передано Стиву'};
   let current, sending = false, pendingId, pendingQueue, serial = 0;
   function render(cycle, stopping=false) {
     current = cycle;
@@ -78,7 +78,7 @@
     pendingQueue ??= Boolean(el('queue').checked);
     el('queue').disabled = true;
     try {
-      const response = await fetch(pendingQueue ? path+'/queue' : path, {method:'POST', headers:{'Content-Type':'application/json'},
+      const response = await fetch(pendingQueue ? path+'/recovery' : path, {method:'POST', headers:{'Content-Type':'application/json'},
         body:JSON.stringify({clientId:pendingId}), signal:AbortSignal.timeout(10000)});
       const data = await response.json();
       if (!response.ok) el('error').textContent = data.error || 'Цикл недоступен.';

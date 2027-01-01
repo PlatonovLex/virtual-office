@@ -304,7 +304,11 @@ public sealed partial class OfficeStore
         error = Bound(error, 500);
         Execute(connection, tx, "UPDATE engineering_code_runs SET status='blocked',error=$error,updated_at=$now WHERE task_id=$task AND status='proposing'",
             ("$error", error), ("$now", Now()), ("$task", taskId));
-        Event(connection, tx, "engineering.code.blocked", null, EngineeringPair(connection, tx, taskId).AuthorId, taskId, error, "manual");
+        var author=EngineeringPair(connection,tx,taskId).AuthorId;
+        Event(connection, tx, "engineering.code.blocked", null, author, taskId, error, "manual");
+        if(error is CodeProposalProtocol.Restricted or CodeProposalProtocol.InvalidProposal)
+            Event(connection,tx,"engineering.code.rejected",author,"steve",taskId,
+                PublicationAudit.Rejected(taskId,author,error),"manual");
     }
 
     private static void RecoverEngineeringCode(SqliteConnection connection, SqliteTransaction tx)

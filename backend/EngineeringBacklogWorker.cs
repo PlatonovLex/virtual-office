@@ -103,7 +103,7 @@ internal sealed class EngineeringBacklogWorker(IServiceProvider services,Runtime
                 Note=$"PR #{c.PrNumber} в main. Китти сверяет требования исходной задачи."});
             return;
         }
-        if(c.Phase is "select" or "analysis" or "plan" or "assess")
+        if(c.Phase is "resolve" or "select" or "analysis" or "plan" or "assess")
         {
             var cap=runtime.CodePublicationCapability(gateway,github);
             if(cap.Busy) return;

@@ -121,7 +121,7 @@ else
     app.MapGet("/", () => Results.Ok(new { name = "Virtual Office", mode = "demo", office = "/api/office" }));
 }
 
-app.MapGet("/api/health", () => Results.Ok(new { status = "ok", mode = "demo", build = "V8.30", managedInstance, pid = Environment.ProcessId }));
+app.MapGet("/api/health", () => Results.Ok(new { status = "ok", mode = "demo", build = "V8.31", managedInstance, pid = Environment.ProcessId }));
 app.MapGet("/api/office", () => store.Snapshot());
 app.MapGet("/api/usage", (string? period) => store.ReportUsage(period));
 // The bounded discussion is launched only by an explicit local JSON POST.
@@ -175,15 +175,17 @@ app.MapPost("/api/engineering/backlog", (JsonElement request, EngineeringWorkspa
     EngineeringCodeGateway code, GitHubPullRequestGateway github) => BeginBacklog(request,workspaces,code,github,false));
 app.MapPost("/api/engineering/backlog/queue", (JsonElement request, EngineeringWorkspaceProvisioner workspaces,
     EngineeringCodeGateway code, GitHubPullRequestGateway github) => BeginBacklog(request,workspaces,code,github,true));
+app.MapPost("/api/engineering/backlog/recovery", (JsonElement request, EngineeringWorkspaceProvisioner workspaces,
+    EngineeringCodeGateway code, GitHubPullRequestGateway github) => BeginBacklog(request,workspaces,code,github,true,true));
 IResult BeginBacklog(JsonElement request, EngineeringWorkspaceProvisioner workspaces,
-    EngineeringCodeGateway code, GitHubPullRequestGateway github,bool queue)
+    EngineeringCodeGateway code, GitHubPullRequestGateway github,bool queue,bool recovery=false)
 {
     var fields=ReadEngineeringFields(request,"clientId");
     var cap=runtime.CodePublicationCapability(code,github);
     if(!workspaces.Enabled || !cap.Available || !runtime.CodeQaCapability(github).Available ||
        !runtime.AcceptanceCapability(github).Available || !runtime.AnalystAvailable)
         throw new OfficeApiException(409,cap.Reason ?? "Не готовы рабочие копии, аналитик, QA или приёмка.");
-    return Results.Ok(queue ? store.StartQueue(fields["clientId"]) : store.StartBacklog(fields["clientId"]));
+    return Results.Ok(recovery ? store.StartRecovery(fields["clientId"]) : queue ? store.StartQueue(fields["clientId"]) : store.StartBacklog(fields["clientId"]));
 }
 app.MapGet("/api/engineering/projects", (EngineeringProjectRegistry projects) => Results.Ok(projects.List()));
 app.MapPost("/api/engineering/projects/{id}/preflight", async (string id, EngineeringProjectRegistry projects,

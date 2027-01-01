@@ -1,4 +1,4 @@
-// V8.30 integration: run only against the identity-verified isolated API and
+// V8.31 integration: run only against the identity-verified isolated API and
 // freshly compiled fake native CLI. This never proves live AI acceptance.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -225,7 +225,7 @@ if (phase === 'migration-v8' || phase === 'migration-product-review-v9') {
 const health = await get('/api/health');
 assert.equal(health.pid, Number(pidArg), 'Do not test an unidentified API');
 assert.equal(health.status, 'ok');
-assert.equal(health.build, 'V8.30');
+assert.equal(health.build, 'V8.31');
 assert.equal((await runtime()).providers.find(p=>p.id==='codex-cli-victor-v1')?.available,false,'Victor is unavailable in the two-provider fixture');
 
 if (phase === 'disabled') {

@@ -1326,6 +1326,14 @@ const engineeringTaskUI = (() => {
           for (const line of q.previousReport.checks) history.append(el('p','',line));
           panel.append(history);
         }
+        if (!stale && typeof q.terminal === 'string' && q.terminal && !q.changedHead) {
+          panel.append(el('strong','', 'Терминал рабочей копии · только чтение'));
+          const output=el('pre','context-muted',q.terminal);
+          output.setAttribute('aria-label','Результат изолированного теста');
+          output.style.whiteSpace='pre-wrap';
+          output.style.overflowWrap='anywhere';
+          panel.append(output);
+        }
         if (q.evidence) panel.append(el('p','context-muted',(q.evidence.startsWith('PASS GitHub Actions') ? 'Проверка CI · ' : 'Изолированный тест · ') + q.evidence));
         if (q.report) {
           panel.append(el('strong','',(stale ? 'На прежнем SHA · ' : '') + qaStates[q.status] + ' · заключение передано Стиву'));

@@ -9,9 +9,10 @@ public sealed record BacklogCycle(string Id, string Phase, string Note, string U
     int Retries = 0, int? PrNumber = null, string? MergeSha = null,
     string? Analysis = null, string? Module = null, string? Series = null,
     string? Remaining = null, int Iteration = 1, string? BaseSha = null, string? Inventory = null,
-    string? Assessment = null, string? ParentSnapshot = null)
+    string? Assessment = null, string? ParentSnapshot = null,
+    TechnicalHold? Repair = null, string? Pending = null)
 {
-    public bool Active => Phase is "select" or "analysis" or "plan" or "delivery" or "sync" or "assess";
+    public bool Active => Phase is "resolve" or "select" or "analysis" or "plan" or "delivery" or "sync" or "assess";
     [System.Text.Json.Serialization.JsonIgnore]
     public string[] Paths => Module is null ? [Path!] : [.. BacklogPrompt.ProductPaths(Module), Path!];
     [System.Text.Json.Serialization.JsonIgnore]
@@ -51,7 +52,7 @@ public sealed record BacklogPrompt(string Employee, string Text)
     internal static bool ProductFile(string path) =>
         EngineeringCodeGateway.ValidPaths([path]) &&
         Regex.IsMatch(path,@"\A(?:backend/[A-Z][A-Za-z0-9.]*\.cs|frontend/[a-z][a-z0-9-]*\.(js|css|html))\z") &&
-        !Regex.IsMatch(path,@"\Abackend/(Program|ManagedHost|Runtime|Backlog|GitBacklog|AgentExecution|.*RuntimeAdapter|.*Merge|.*Review|.*Acceptance|.*CodeQa|.*QaEvidence|.*Settings|.*Worker|.*Recovery|.*Bindings|EngineeringProjectRegistry|EngineeringCodeGateway|OfficeStore\.Backlog|OfficeStore\.Queue)",RegexOptions.IgnoreCase);
+        !Regex.IsMatch(path,@"\Abackend/(Program|ManagedHost|Runtime|Backlog|GitBacklog|AgentExecution|.*RuntimeAdapter|.*Merge|.*Review|.*Acceptance|.*CodeQa|.*QaEvidence|.*Settings|.*Worker|.*Recovery|.*Bindings|EngineeringProjectRegistry|EngineeringCodeGateway|OfficeStore\.Backlog|OfficeStore\.Queue|OfficeStore\.Repairs)",RegexOptions.IgnoreCase);
 
     internal static bool ValidSelection(string module,string? inventory)
     {
@@ -86,8 +87,24 @@ public sealed record BacklogPrompt(string Employee, string Text)
         out byte[] bytes,out string? sha256) — существующий контроль текста, размера и маркеров GitHub, AWS, OpenAI, Anthropic, PEM.
         PublicationContent.Allows вызывается на новых предложениях и исправлениях. PublicationAudit.Describe вызывается только
         при фиксации результата публикации, не при отклонении предложения. События хранит доверенный OfficeStore в SQLite.
-        CI на Windows GitHub Actions, checkout persist-credentials=false, тестовый хост с временной SQLite и DeterministicDemoAdapter.
-        Не считай сетевую изоляцию, полный аудит или OS-политику доказанными только на основании CI.
+        Инфраструктура V8.31. Для раннего отказа адаптер и сервис распознают маркер в декодированном content,
+        сохраняют только фиксированную безопасную причину. В транзакции до создания коммита вызывается
+        PublicationAudit.Rejected(taskId,authorId,safeReason) для события engineering.code.rejected.
+        Для результатов перед QA вызывается PublicationAudit.Tested(taskId,authorId,commit,passed) для engineering.code.tests.
+        SHA не существует до коммита. Оба формата доступны в backend/PublicationAudit.cs. Не меняй Describe без необходимости.
+        Доверенный сервис проверяет job, SHA и точные строки PASS, сырой вывод не передаётся форматтеру и не пишется.
+        Встроенный тест EngineeringCodeStoreContract проверяет фактическую запись обоих событий в SQLite через
+        CompleteRun с фиктивным маркером и ClaimCodeQa. Он сравнивает тексты с результатом форматтеров и отсутствие
+        исходного маркера и вывода. Новому контракту нужно проверить сами форматы по публичным методам.
+        Среда исполнения тестов workspace — отдельный процесс GitHub Actions workspace-verify на Linux, без Docker.
+        qa/isolated-workspace.py запускает пакет .NET через bwrap, временную SQLite и DeterministicDemoAdapter.
+        Отдельная сеть, нет монтирования рабочих каталогов, БД и ключей, окружение очищено, uid 65534 без полномочий.
+        Проба сверяет корень и переменные, недоступность контрольного 127.0.0.1:5187 изнутри при доступности снаружи.
+        Это проверяет именно hosted workspace, а не произвольный процесс Windows. Локальный checkout не выполняет код.
+        Для подтверждённого теста этого SHA сервис передаёт SHA, PR, имя теста и isolated=true в
+        backend/WorkspaceReport.cs. Его результат CodeQaView.Terminal показан сотруднику в read-only терминале
+        рабочей копии в карточке кода. Без доказательства или при смене SHA терминал скрыт. На входе нет сырого вывода.
+        Данные из прошлой серии могут описывать старые ограничения. Оцени текущий код и доказательства, не подменяй ими решение.
         """;
 
     internal static BacklogPrompt For(string employee, TaskView[] candidates, BacklogCycle cycle, string evidence)
@@ -95,7 +112,13 @@ public sealed record BacklogPrompt(string Employee, string Text)
         var data = JsonSerializer.Serialize(new { cycle.Reason, cycle.Analysis, cycle.Inventory, cycle.Iteration, evidence, tasks = candidates.Select((t,i) =>
             new { number=i+1,t.Priority,t.Title,t.Description,t.AssigneeId }) }, new JsonSerializerOptions
             { Encoder=System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
-        var role = employee switch
+        var role = cycle.Phase=="resolve" ? """
+            Ты Стив, технический руководитель. Разбери назначенную тебе блокировку по единственной задаче.
+            Проверь, открывают ли новые возможности проверяемый путь к результату. Укажи подходящие файлы,
+            способ интеграции, критерий успеха и тесты. Существующую инфраструктуру можно использовать.
+            Не выдавай план за исполнение. Верни только {"resume":"конкретное решение для Сквирри, до 1100 символов"}
+            либо {"blocked":"какой возможности всё ещё нет"}. Не выдавай себе прав и не проси повторять без изменений.
+            """ : employee switch
         {
             "sam" => """
                 Ты Сэм, PM. Выбери одну наиболее важную готовую задачу из массива по приоритету, зависимостям и проверяемости.
@@ -147,6 +170,8 @@ public sealed record BacklogPrompt(string Employee, string Text)
         Без Main, ModuleInitializer, reflection, инструментов, процессов, сети, файлов, переменных окружения и реальных данных.
         Не включай буквальные маркеры токенов или ключей даже в исходники и комментарии. Собирай синтетические примеры из частей.
         Тестовый хост сам вызывает Verify и только при успехе печатает PASS backlog contract {name}.
-        Приёмка по diff и этой строке в успешном office-verify на SHA. Китти проверит родителя отдельно.
+        V8.31. OfficeStore сам сохраняет Rejected при отказе до коммита и Tested перед QA. Входы уже безопасны.
+        WorkspaceReport.Describe уже подключён к терминалу кода только для проверенного job и SHA. Проверяй публичный форматтер.
+        Приёмка по diff, строке PASS в изолированном workspace-verify и успешному office-verify на SHA. Родителя оценивают отдельно.
         """;
 }

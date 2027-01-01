@@ -348,7 +348,7 @@ if (mode === 'disabled') {
   assertEmptyWorkspace(await get(`${engineering}/${task.id}`));
   assert(!fs.existsSync(workspaceRoot));
   console.log('PASS default opt-out, ordinary task compatibility, project allowlist, legacy execution/done guards, origin/JSON gates');
-  assert.equal(health.build, 'V8.30', 'Engineering binding regression requires V8.30');
+  assert.equal(health.build, 'V8.31', 'Engineering binding regression requires V8.31');
   await bindExistingTests();
 } else if (mode === 'bind-hidden-guard') {
   const { hidden, attached } = readState();

@@ -1,4 +1,4 @@
-// Isolated V8.30: four fixed roles, product review, bounded decomposition, no actual providers.
+// Isolated V8.31: four fixed roles, product review, bounded decomposition, no actual providers.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -34,7 +34,7 @@ const bind=(route,agent,s=200)=>post('/api/runtime/'+route+'/bind',{agentId:agen
 const availability=(r,id)=>r.providers.find(p=>p.id===id)?.available;
 async function note(agent,text) { const c=await get('/api/agents/'+agent+'/context'); await post('/api/agents/'+agent+'/context',{expectedRevision:c.revision,kind:'note',text}); }
 async function chat(agent,text) { return post('/api/chat/'+agent,{clientTurnId:randomUUID(),text}); }
-const health=await get('/api/health'); assert.equal(health.build,'V8.30'); assert.equal(health.pid,Number(pid));
+const health=await get('/api/health'); assert.equal(health.build,'V8.31'); assert.equal(health.pid,Number(pid));
 assert.equal(availability(await runtime(),'codex-cli-victor-v1'),false,'Victor remains explicitly unavailable in the four-role fixture');
 
 if (phase==='missing-auth') {

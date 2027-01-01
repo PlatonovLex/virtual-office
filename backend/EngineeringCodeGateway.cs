@@ -116,14 +116,17 @@ public sealed class EngineeringCodeGateway(IConfiguration configuration, GitRepo
     private static bool SensitiveCodeName(string name) => new[] { "appsettings", "privatekey", "apikey", "credential", "secret", "password" }
         .Any(marker => name.Contains(marker, StringComparison.OrdinalIgnoreCase));
 
+    internal static bool ContainsRestrictedMarker(string content) =>
+        content.Contains("PRIVATE KEY-----", StringComparison.OrdinalIgnoreCase) ||
+        new[] { "github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "sk-proj-", "sk-ant-", "AKIA", "ASIA" }
+            .Any(marker => content.Contains(marker, StringComparison.Ordinal));
+
     public static bool TryCodeBytes(string? content, out byte[] bytes, out string? sha256)
     {
         bytes = []; sha256 = null;
         if (content is null || content.Length > MaxTotalChars ||
             content.Any(c => (char.IsControl(c) && c is not ('\n' or '\r' or '\t')) || c is '\uFFFD' or '\uFEFF') ||
-            content.Contains("PRIVATE KEY-----", StringComparison.OrdinalIgnoreCase) ||
-            new[] { "github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "sk-proj-", "sk-ant-", "AKIA", "ASIA" }
-                .Any(marker => content.Contains(marker, StringComparison.Ordinal))) return false;
+            ContainsRestrictedMarker(content)) return false;
         try { bytes = new UTF8Encoding(false, true).GetBytes(content); }
         catch (EncoderFallbackException) { return false; }
         sha256 = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
