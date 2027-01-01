@@ -8,6 +8,7 @@ public static class PublicationAudit
         var result = verifiedPr is int number
             ? $"PR #{number} опубликован. Коммит {commit} ожидает независимого ревью."
             : error ?? "Публикация не подтверждена.";
-        return $"{result} Сотрудник: {authorId}. Задача: {taskId}.";
+        var commitDetail = verifiedPr is null && commit is not null ? $" SHA: {commit}." : "";
+        return $"{result} Сотрудник: {authorId}. Задача: {taskId}. Ветка: vo/task-{taskId}.{commitDetail}";
     }
 }
