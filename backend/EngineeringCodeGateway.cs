@@ -57,6 +57,11 @@ public sealed class EngineeringCodeGateway(IConfiguration configuration, GitRepo
         ? git.PushCodePublicationAsync(project, task, dataDirectory, code.Baselines, code.Changes, commit, ct)
         : Task.FromResult(new EngineeringPublicationGitResult(false, null, "code_publication_disabled"));
 
+    internal Task<EngineeringPublicationGitResult> VerifyBranchAsync(EngineeringProject project, EngineeringTaskView task,
+        EngineeringCodeView code, string commit, CancellationToken ct) => PublicationEnabled && code.Changes is not null
+        ? git.VerifyPublishedBranchAsync(project, task, dataDirectory, code.Baselines, code.Changes, commit, ct)
+        : Task.FromResult(new EngineeringPublicationGitResult(false, null, "code_publication_disabled"));
+
     internal Task<EngineeringPublicationGitResult> ReviseAsync(EngineeringProject project, EngineeringTaskView task,
         EngineeringCodeView current, EngineeringCodeView next, string[] previousCommits, CancellationToken ct) =>
         PublicationEnabled ? git.ReviseCodeAsync(project, task, dataDirectory, current, next, previousCommits, ct)

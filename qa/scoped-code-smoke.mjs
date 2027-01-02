@@ -66,6 +66,6 @@ if(phase==='source'){
   }else if(phase==='restart'){
     for(let i=0;i<s.tasks.length;i++){const t=s.tasks[i],result=s.results[i];assert.deepEqual((await get(code(t))).code,result);assert.deepEqual(await propose(t,body(t)),result);if(result.status==='applied'){assert.deepEqual(await apply(t,evidence(result)),result);applied(t,s);}assert.equal(git(ws(t),'rev-parse','HEAD'),s.commit);}
     assert.equal(logs().length,s.tasks.length);assert.notEqual(logs().find(l=>l.author==='victor').session,logs().find(l=>l.author==='foxy').session);checkSource(s);
-    const db=new DatabaseSync(dbPath,{readOnly:true});try{assert.equal(db.prepare("SELECT value FROM settings WHERE key='schema_version'").get().value,'35');assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check,'ok');assert.equal(db.prepare('PRAGMA foreign_key_check').all().length,0);}finally{db.close();}console.log('PASS durable scoped workflow, no duplicate native calls, independent sessions and SQLite V35 integrity.');
+    const db=new DatabaseSync(dbPath,{readOnly:true});try{assert.equal(db.prepare("SELECT value FROM settings WHERE key='schema_version'").get().value,'36');assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check,'ok');assert.equal(db.prepare('PRAGMA foreign_key_check').all().length,0);}finally{db.close();}console.log('PASS durable scoped workflow, no duplicate native calls, independent sessions and SQLite V36 integrity.');
   }else throw new Error('Unknown phase');
 }

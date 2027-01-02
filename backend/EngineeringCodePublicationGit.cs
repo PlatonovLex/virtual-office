@@ -159,9 +159,14 @@ public sealed partial class GitRepositoryGateway
         string expectedCommit, CancellationToken ct) =>
         PushCodeCoreAsync(project, task, dataDirectory, baselines, changes, expectedCommit, ct, null);
 
+    internal Task<EngineeringPublicationGitResult> VerifyPublishedBranchAsync(EngineeringProject project,
+        EngineeringTaskView task, string dataDirectory, EngineeringCodeBaseline[] baselines, EngineeringCodeChange[] changes,
+        string expectedCommit, CancellationToken ct) =>
+        PushCodeCoreAsync(project, task, dataDirectory, baselines, changes, expectedCommit, ct, null, verifyOnly:true);
+
     private async Task<EngineeringPublicationGitResult> PushCodeCoreAsync(EngineeringProject project,
         EngineeringTaskView task, string dataDirectory, EngineeringCodeBaseline[] baselines, EngineeringCodeChange[] changes,
-        string expectedCommit, CancellationToken ct, string[]? previousCommits)
+        string expectedCommit, CancellationToken ct, string[]? previousCommits, bool verifyOnly=false)
     {
         static EngineeringPublicationGitResult Block(string error) => new(false, null, error);
         if (!PublicationProjectAllowed(project)) return Block("code_publication_remote_not_allowed");
@@ -190,11 +195,12 @@ public sealed partial class GitRepositoryGateway
             if (!Succeeded(refs) || !TryPublicationRemoteRefs(refs.Output, taskRef, out var main, out var branch))
                 return Block("code_publication_remote_unverified");
             if (main != task.BaseCommit) return Block("code_publication_remote_main_changed");
-            if (previousCommits is null ? branch is not null && branch != expectedCommit : branch != previousCommits[^1])
+            if (verifyOnly && branch != expectedCommit ||
+                (previousCommits is null ? branch is not null && branch != expectedCommit : branch != previousCommits[^1]))
                 return Block("code_publication_remote_branch_conflict");
             // Only the first publication may create a ref or reconcile a matching SHA.
             // Revisions require the exact existing parent both before and after local inspection.
-            if (branch is null || previousCommits is not null)
+            if (!verifyOnly && (branch is null || previousCommits is not null))
             {
                 check = await Inspect();
                 if (check.Error is not null || check.Destination != repo) return Block("code_publication_head_invalid");

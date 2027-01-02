@@ -192,7 +192,7 @@ if (phase === 'migration-v8' || phase === 'migration-product-review-v9') {
   const { DatabaseSync } = await import('node:sqlite');
   const sql = new DatabaseSync(db);
   try {
-    assert.equal(sql.prepare("SELECT value FROM settings WHERE key='schema_version'").get().value, '35');
+    assert.equal(sql.prepare("SELECT value FROM settings WHERE key='schema_version'").get().value, '36');
     for (const table of ['engineering_document_publications','engineering_document_reviews','engineering_document_runs','agent_run_product_outputs','agent_run_failure_kinds','product_revision_tasks','product_revision_steps','product_revision_rounds','product_workflow_tasks','product_workflow_steps','product_workflows']) {
       assert.equal(sql.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n,0);
       sql.exec(`DROP TABLE ${table}`);
@@ -389,7 +389,7 @@ if (phase === 'disabled') {
       assertSqlClean(sql);
       assert.deepEqual(reviewWitness(sql,previous.success.id),previous.v9ReviewWitness,
         'Historical run/step/work/message evidence changed on product review migration');
-      assert.equal(sql.prepare("SELECT value FROM settings WHERE key='schema_version'").get().value,'35');
+      assert.equal(sql.prepare("SELECT value FROM settings WHERE key='schema_version'").get().value,'36');
     } finally { sql.close(); }
   }
   assert.equal((await get(endpoint)).length,3);
@@ -411,7 +411,7 @@ if (phase === 'disabled') {
   const {DatabaseSync} = await import('node:sqlite');
   const sql = new DatabaseSync(db,{readOnly:true});
   try {
-    assert.equal(sql.prepare("SELECT value FROM settings WHERE key='schema_version'").get().value,'35');
+    assert.equal(sql.prepare("SELECT value FROM settings WHERE key='schema_version'").get().value,'36');
     assertSqlClean(sql);
     assert.deepEqual(oldTables(sql),before.v8Snapshot,'Existing V8 rows changed on additive migration');
     assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM team_workflows').get().n,0);
