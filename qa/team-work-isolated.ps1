@@ -1,6 +1,6 @@
 param([ValidateRange(1024,65535)][int]$Port = 15230, [string]$ApiDll)
 
-# V8.31: isolated SQLite and newly compiled synthetic provider fixture.
+# V8.32: isolated SQLite and newly compiled synthetic provider fixture.
 # Never calls a real AI CLI, uses the production database, or runs on port 5187.
 $ErrorActionPreference = 'Stop'
 if ($Port -eq 5187) { throw 'QA refuses the production office port.' }
@@ -104,7 +104,7 @@ function Start-Office([string]$phase,[bool]$enabled,[string]$db) {
         if ($script:server.HasExited) { throw "QA API exited $($script:server.ExitCode); inspect $run." }
         try {
             $health = Invoke-RestMethod "$base/api/health" -TimeoutSec 1 -ErrorAction Stop
-            if ($health.status -eq 'ok' -and $health.pid -eq $script:server.Id -and $health.build -eq 'V8.31') { return }
+            if ($health.status -eq 'ok' -and $health.pid -eq $script:server.Id -and $health.build -eq 'V8.32') { return }
         } catch {}
         Start-Sleep -Milliseconds 120
     } while ((Get-Date) -lt $deadline)
@@ -137,7 +137,7 @@ function Stop-OwnedFake {
 function Run-Phase([string]$phase,[string]$db) {
     $pidArg = if ($null -ne $script:server) {[string]$script:server.Id} else {'offline'}
     & $node $smoke $base $phase $claudeLog $codexLog $db $witness $pidArg
-    if ($LASTEXITCODE -ne 0) { throw "V8.31 QA phase $phase failed; artifacts $run." }
+    if ($LASTEXITCODE -ne 0) { throw "V8.32 QA phase $phase failed; artifacts $run." }
 }
 
 try {
@@ -183,7 +183,7 @@ try {
     Start-Office 'migration-check' $false $migrationDb
     Run-Phase 'migration-check' $migrationDb
     Stop-Office
-    Write-Output "PASS V8.31 isolated team-work fixture, PO routing, recovery and migration. No real model calls. Artifacts: $run"
+    Write-Output "PASS V8.32 isolated team-work fixture, PO routing, recovery and migration. No real model calls. Artifacts: $run"
 } finally {
     Stop-Office
     Stop-OwnedFake

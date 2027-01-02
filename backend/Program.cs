@@ -121,7 +121,7 @@ else
     app.MapGet("/", () => Results.Ok(new { name = "Virtual Office", mode = "demo", office = "/api/office" }));
 }
 
-app.MapGet("/api/health", () => Results.Ok(new { status = "ok", mode = "demo", build = "V8.31", managedInstance, pid = Environment.ProcessId }));
+app.MapGet("/api/health", () => Results.Ok(new { status = "ok", mode = "demo", build = "V8.32", managedInstance, pid = Environment.ProcessId }));
 app.MapGet("/api/office", () => store.Snapshot());
 app.MapGet("/api/usage", (string? period) => store.ReportUsage(period));
 // The bounded discussion is launched only by an explicit local JSON POST.
@@ -167,7 +167,19 @@ app.MapPost("/api/team-work", async (TeamWorkRequest request, CancellationToken 
 app.MapGet("/api/engineering/backlog", () =>
 {
     var cycle=store.LatestBacklog();
-    return Results.Ok(new { cycle, stopping=store.QueueStopping(cycle?.Series) });
+    return Results.Ok(new { cycle, stopping=store.QueueStopping(cycle?.Series), pickup=store.Pickup() });
+});
+app.MapGet("/api/engineering/backlog/reports", () =>
+    Results.Text(store.DeliveryReports(),"text/plain; charset=utf-8"));
+app.MapPost("/api/engineering/backlog/pickup", (JsonElement request,EngineeringWorkspaceProvisioner workspaces,
+    EngineeringCodeGateway code,GitHubPullRequestGateway github) =>
+{
+    var fields=ReadEngineeringFields(request,"mode","revision");
+    var enable=fields["mode"] switch {"on"=>true,"off"=>false,_=>throw new OfficeApiException(400,"Неверный режим.")};
+    if(enable && (!workspaces.Enabled || !runtime.CodePublicationCapability(code,github).Available ||
+       !runtime.CodeQaCapability(github).Available || !runtime.AcceptanceCapability(github).Available ||
+       !runtime.AnalystAvailable)) throw new OfficeApiException(409,"Проверьте доступность команды и публикации.");
+    return Results.Ok(store.SetPickup(enable,fields["revision"]));
 });
 app.MapPost("/api/engineering/backlog/resume", async (JsonElement request, EngineeringProjectRegistry projects,
     GitHubPullRequestGateway github, CancellationToken ct) =>

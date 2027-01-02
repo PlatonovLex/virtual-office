@@ -226,7 +226,7 @@ if (offline) {
   const db = new DatabaseSync(dbPath);
   try {
     const targetVersion = db.prepare("SELECT value FROM settings WHERE key='schema_version'").get().value;
-    assert(['8','9','10','11','12','13','14','15','16','17','18','19','20','21','22','23','24','27','28','29','30'].includes(targetVersion),'Expected an additive V8 through V27 engineering-compatible schema');
+    assert(['8','9','10','11','12','13','14','15','16','17','18','19','20','21','22','23','24','27','28','29','30','35'].includes(targetVersion),'Expected an additive V8 through V35 engineering-compatible schema');
     if (mode === 'bind-hidden-fixture') {
       const { hidden, hiddenWork } = readState();
       assert.equal(db.prepare('SELECT status FROM tasks WHERE id=?').get(hidden.id).status, 'backlog');
@@ -348,7 +348,7 @@ if (mode === 'disabled') {
   assertEmptyWorkspace(await get(`${engineering}/${task.id}`));
   assert(!fs.existsSync(workspaceRoot));
   console.log('PASS default opt-out, ordinary task compatibility, project allowlist, legacy execution/done guards, origin/JSON gates');
-  assert.equal(health.build, 'V8.31', 'Engineering binding regression requires V8.31');
+  assert.equal(health.build, 'V8.32', 'Engineering binding regression requires V8.32');
   await bindExistingTests();
 } else if (mode === 'bind-hidden-guard') {
   const { hidden, attached } = readState();
@@ -436,6 +436,21 @@ if (mode === 'disabled') {
   assert.equal(aborted.workspaceId, state.interruptedId);
   assert.deepEqual(await prep(state.interrupted), aborted);
   assert.deepEqual(treeWitness(path.join(workspaceRoot, state.interruptedId)), state.residual);
+  if (mode === 'restart') {
+    // Tear down only the pristine synthetic clone. Preserve the dirty sibling,
+    // interrupted directory and original object store, including their contents.
+    const target = inspectReady(state.lead, state.leadView);
+    assert.equal(disposable(target), path.join(data, 'engineering-workspaces', state.leadView.workspaceId));
+    assert.equal(path.dirname(data), path.dirname(fixture));
+    assert.equal(path.basename(data), 'enabled');
+    assert.deepEqual(treeWitness(target), state.leadWitness);
+    fs.rmSync(target, { recursive: true });
+    assert(!fs.existsSync(target));
+    assert.deepEqual(treeWitness(path.join(workspaceRoot, state.devView.workspaceId)), state.devWitness);
+    assert.deepEqual(treeWitness(path.join(workspaceRoot, state.interruptedId)), state.residual);
+    assert.deepEqual(treeWitness(fixture), before);
+    console.log('PASS native workspace: independent clones, recovery and scoped cleanup');
+  }
   console.log(`PASS ${mode}: preparing recovers to blocked, never retries or overwrites partial directory`);
 } else if (mode === 'drift') {
   const state = readState();

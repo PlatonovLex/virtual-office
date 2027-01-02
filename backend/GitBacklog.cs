@@ -33,7 +33,7 @@ public sealed partial class GitRepositoryGateway
             var source = await ReadSourceBlobAsync(exe,repo,m.Groups[1].Value,ct);
             if (!EngineeringCodeGateway.TryCodeBytes(source,out _,out _)) continue;
             files.Add(path);
-            if (path.StartsWith("backend/Publication", StringComparison.Ordinal) || path=="backend/WorkspaceReport.cs")
+            if (path.StartsWith("backend/Publication", StringComparison.Ordinal) || path is "backend/WorkspaceReport.cs" or "backend/WorkspaceGuidance.cs" or "backend/RepositoryPolicy.cs")
                 details.AppendLine(path).AppendLine(source);
             if (files.Count > 200 || details.Length > 32000) return null;
         }

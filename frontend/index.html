@@ -231,6 +231,13 @@
   <dialog id="backlog-dialog" class="dialog engineering-dialog" aria-labelledby="backlog-label">
     <div class="dialog-header"><h2 id="backlog-label">Задача из бэклога</h2><button class="button icon dialog-close" aria-label="Закрыть" type="button">×</button></div>
     <div class="backlog-body">
+      <section class="backlog-pickup" aria-labelledby="backlog-mode">
+        <strong id="backlog-mode" role="status">Проверяем режим очереди…</strong>
+        <p>Офис берёт по одной задаче из продуктового плана, пока работает сервер. Настройка сохранится после перезапуска.</p>
+        <label class="team-work-consent" id="backlog-confirm"><input type="checkbox" id="backlog-continuous"><span>Разрешаю постоянный подхват, реальные вызовы AI, публикацию PR и слияние после проверок.</span></label>
+        <button class="button secondary" type="button" id="backlog-toggle" disabled>Включить автоподхват</button>
+      </section>
+      <a href="/api/engineering/backlog/reports" target="_blank" rel="noopener noreferrer">Отчёты о рабочих копиях и защите GitHub ↗</a>
       <strong id="backlog-choice"></strong>
       <p id="backlog-reason"></p>
       <p id="backlog-note" role="status"></p>

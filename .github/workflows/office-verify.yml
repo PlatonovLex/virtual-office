@@ -72,3 +72,6 @@ jobs:
             node $test.FullName
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
+      - name: Verify native workspace
+        shell: pwsh
+        run: ./qa/workspace-isolated.ps1 -CiBundle -Port 15392

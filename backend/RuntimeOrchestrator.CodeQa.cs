@@ -123,7 +123,8 @@ public sealed partial class RuntimeOrchestrator
                 if(existing.Length>1) return null;
                 return await github.ReadBuildEvidenceAsync(qa,timeout.Token,
                     "PASS backlog contract "+Path.GetFileNameWithoutExtension(test.Path),
-                    existing is [var earlier] ? "PASS backlog contract "+Path.GetFileNameWithoutExtension(earlier.Path) : null);
+                    existing is [var earlier] ? "PASS backlog contract "+Path.GetFileNameWithoutExtension(earlier.Path) : null,
+                    code.Changes!.Any(c=>c.Path=="backend/WorkspaceGuidance.cs"));
             }
             if(code.Changes is [var change])
             {

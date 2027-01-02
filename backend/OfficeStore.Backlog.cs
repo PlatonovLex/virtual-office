@@ -308,11 +308,25 @@ public sealed partial class OfficeStore
                Field(data,"criteria",2000) is not string criteria) return Stop("Стив не подтвердил допустимый объём и критерии.");
             if(state.Followup is {} scope && (scope.Module!=module || scope.Contract!=name))
                 return Stop("План выходит за границы проверенной доработки.");
+            if(state.Delivery?.Module is string exact && (module!=exact || state.Proof is null))
+                return Stop("План не соответствует подтверждённому заданию.");
             var description=BacklogPrompt.Assignment(parent.Id,module,name!,criteria);
+            if(state.Delivery?.Module!=null)
+                description=$"""
+                    Подзадача {parent.Id}. Критерии приёмки: {criteria}
+                    {BacklogPrompt.DeliveryContext(state)}
+                    Измени {module} и добавь исполняемый тест .NET 10. Обязательны ровно оба файла. LF, без зависимостей.
+                    Сохрани сигнатуру. Тест с using VirtualOffice.Api; в глобальном пространстве, public sealed class {name} : IBacklogContract
+                    с public void Verify(OfficeStore store, EngineeringProject project, Func<OfficeStore> reopen).
+                    Интерфейс уже есть. Вызывай публичную функцию, при несоответствии бросай исключение. Без Main, инструментов,
+                    reflection, файлов, процессов, сети, переменных окружения, секретов, кода инициализации и реальных данных.
+                    Отчёт предназначен для пользователя, на русском языке. Хост сам печатает PASS backlog contract {name}.
+                    """;
+
             if(state.Followup is {} replacement) description=replacement.Instructions+"\n"+description;
             if(description.Length>3900 || !EngineeringCodeGateway.TryCodeBytes(title,out _,out _) || !EngineeringCodeGateway.TryCodeBytes(description,out _,out _))
                 return Stop("Описание не прошло проверку объёма или содержимого.");
-            parent=UpdateStatus(db,tx,parent.Id,"in_progress",emp,"claude-code");
+            if(state.Delivery?.Kind!="policy") parent=UpdateStatus(db,tx,parent.Id,"in_progress",emp,"claude-code");
             var child=BindEngineeringTask(db,tx,InsertTask(db,tx,Guid.NewGuid().ToString("N"),title,
                 description,"victor",parent.Priority),project);
             Event(db,tx,"task.assigned",emp,child.AssigneeId,child.Id,child.Title,"claude-code");

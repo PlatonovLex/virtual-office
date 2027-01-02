@@ -52,7 +52,7 @@ public sealed partial class GitHubPullRequestGateway
     }
 
     internal async Task<string?> ReadBuildEvidenceAsync(CodeQaView qa, CancellationToken ct, string signal=AllowlistSignal,
-        string? earlier=null)
+        string? earlier=null,bool native=false)
     {
         if (!_codeEnabled || !Available || !LowerHex(qa.CommitSha,40) || qa.PrNumber<1 || !LowerHex(qa.TaskId,32)) return null;
         bool Passed(JsonElement data) => StringEquals(data,"head_sha",qa.CommitSha) &&
@@ -87,13 +87,14 @@ public sealed partial class GitHubPullRequestGateway
         if(earlier!=null && (!workspace || earlier==signal || !HasBuildSignal(logs.Output,start,end,earlier))) return null;
         if(workspace && (!HasBuildSignal(logs.Output,start,end,WorkspaceSignal) ||
             !HasBuildSignal(logs.Output,start,end,"PASS verified store integration: rejection, test event and terminal"))) return null;
+        if(native && (!workspace || !await NativeProbeAsync(runs,runId,qa.CommitSha,ct))) return null;
         var proof=workspace ? WorkspaceSignal+" · workspace-verify. "+
             "Отдельная сеть и корень, тест не достиг контрольного 127.0.0.1:5187, нет Git-переменных, рабочей БД и домашних каталогов. " +
             "Временная SQLite, DeterministicDemoAdapter. Чтение событий отказа с фиктивным маркером и проверки CI в SQLite, " +
             "сравнение с Rejected и Tested, отсутствие маркера и вывода тестов в этих записях, привязка терминала к SHA. " : "";
         return $"PASS GitHub Actions · office-verify · {qa.CommitSha} · job {jobId} · PR #{qa.PrNumber}. " +
             $"{proof}{step} · success. Строка stdout из лога GitHub за время этого шага: {signal}\n"+
-            (earlier is null ? "" : earlier+"\n")+
+            (earlier is null ? "" : earlier+"\n")+(native ? NativeSignal+"\n" : "")+
             $"https://github.com/{Repository}/actions/runs/{runId}/job/{jobId}";
     }
 }

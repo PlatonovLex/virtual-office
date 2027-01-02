@@ -49,11 +49,25 @@ internal sealed class EngineeringBacklogWorker(IServiceProvider services,Runtime
             catch(Exception e) { logger.LogWarning("Saved backlog decision remains blocked ({Type})",e.GetType().Name); }
         }
         using var timer=new PeriodicTimer(TimeSpan.FromSeconds(4));
+        var nextScan=DateTimeOffset.MinValue;
         while(await timer.WaitForNextTickAsync(stop))
         {
             try
             {
-                if(store.LatestBacklog() is not {Active:true} cycle) continue;
+                if(store.LatestBacklog() is not {Active:true} cycle)
+                {
+                    if(DateTimeOffset.UtcNow<nextScan) continue;
+                    nextScan=DateTimeOffset.UtcNow.AddSeconds(12);
+                    if(!store.Pickup().Enabled || !runtime.AnalystAvailable) continue;
+                    var cli=services.GetRequiredService<GitHubPullRequestGateway>();
+                    if(runtime.CodePublicationCapability(services.GetRequiredService<EngineeringCodeGateway>(),cli)
+                        is not {Available:true,Busy:false} || !runtime.CodeQaCapability(cli).Available ||
+                        !runtime.AcceptanceCapability(cli).Available ||
+                        !services.GetRequiredService<EngineeringWorkspaceProvisioner>().Enabled) continue;
+                    var registry=services.GetRequiredService<EngineeringProjectRegistry>();
+                    store.PickupNext(registry.Get("virtual-office"));
+                    continue;
+                }
                 var elapsed=DateTimeOffset.UtcNow-DateTimeOffset.Parse(cycle.UpdatedAt);
                 if(cycle.Retries>0 && elapsed.TotalSeconds<cycle.Retries*15) continue;
                 try { await Advance(cycle,stop); }
@@ -118,7 +132,25 @@ internal sealed class EngineeringBacklogWorker(IServiceProvider services,Runtime
             if(catalog is null) { Wait(c,"Не подтверждён состав исходников."); return; }
             if(c.BaseSha is null || c.Inventory!=catalog.Value.Inventory)
                 c=store.RecordBacklog(c with {BaseSha=source.Head,Inventory=catalog.Value.Inventory,Retries=0});
-            await runtime.PlanBacklogAsync(c with {SourceContext=catalog.Value.Context},project,stop);
+            var context=catalog.Value.Context;
+            if(c.Delivery?.Module is string module)
+            {
+                if(!catalog.Value.Inventory.Split(',').Contains(module)) { Block(c,"Исходник задания недоступен."); return; }
+                if(c.Proof is null || c.Phase=="assess")
+                {
+                    var facts=c.Delivery.Kind=="policy" ? await github.PolicyProofAsync(c.ParentId!,c.Delivery,stop) :
+                        new DeliveryProof($"PR #{c.Delivery.PriorPr} · {c.Delivery.PriorSha} подтверждён. "+
+                            "WorkspaceLifecycleContract проверяет резерв, ветку, SHA, восстановление и блокировку.");
+                    if(facts is null) { Wait(c,"GitHub не подтвердил старый PR и действующие настройки."); return; }
+                    if(c.Proof!=null && c.Proof!=facts) { Block(c,"Условия изменились после анализа."); return; }
+                    if(c.Proof is null) c=store.RecordBacklog(c with {Proof=facts,Retries=0});
+                }
+                var marker=module+"\n";
+                var part=context.ReplaceLineEndings("\n").Split(marker,StringSplitOptions.None);
+                if(part.Length!=2) { Block(c,"Не подтверждён текст исходника."); return; }
+                context=marker+part[1].Split("\nbackend/",StringSplitOptions.None)[0];
+            }
+            await runtime.PlanBacklogAsync(c with {SourceContext=context},project,stop);
             return;
         }
 

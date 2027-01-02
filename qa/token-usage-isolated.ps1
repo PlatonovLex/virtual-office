@@ -95,7 +95,7 @@ function Start-Office([string]$phase) {
         if ($script:server.HasExited) { throw "QA API exited $($script:server.ExitCode); inspect $run." }
         try {
             $health = Invoke-RestMethod "$base/api/health" -TimeoutSec 1 -ErrorAction Stop
-            if ($health.status -eq 'ok' -and $health.pid -eq $script:server.Id -and $health.build -eq 'V8.31') { return }
+            if ($health.status -eq 'ok' -and $health.pid -eq $script:server.Id -and $health.build -eq 'V8.32') { return }
         } catch {}
         Start-Sleep -Milliseconds 120
     } while ((Get-Date) -lt $deadline)
@@ -151,7 +151,7 @@ try {
     Start-Office 'overflow'
     Run-Phase 'overflow'
     Stop-Office
-    Write-Output "PASS V8.31 token usage isolation, migration and restart. No real model calls. Evidence: $run"
+    Write-Output "PASS V8.32 token usage isolation, migration and restart. No real model calls. Evidence: $run"
 } finally {
     Stop-Office
     Stop-OwnedFake

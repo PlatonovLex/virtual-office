@@ -3,17 +3,27 @@
   const el = id => document.getElementById('backlog-' + id);
   const path = '/api/engineering/backlog';
   const labels = {resolve:'Стив разбирает блокировку',resumed:'Возвращено в работу',select:'Выбор задачи', analysis:'Анализ требований', plan:'Критерии подзадачи', delivery:'В работе', sync:'Обновление main', assess:'Приёмка задачи', merged:'В main', blocked:'Передано Стиву'};
-  let current, sending = false, pendingId, pendingQueue, serial = 0;
-  function render(cycle, stopping=false) {
+  let pickup, current, sending = false, pendingId, pendingQueue, serial = 0;
+  function render(cycle, stopping=false, mode=pickup) {
+    if (mode?.revision !== pickup?.revision) el('continuous').checked=false;
+    pickup=mode;
+    const watching=Boolean(pickup?.enabled);
+    el('mode').textContent=watching
+      ? (cycle?.active ? 'Автоподхват включён' : 'Автоподхват включён · ожидание задач')
+      : 'Автоподхват выключен';
+    el('confirm').hidden=watching;
+    el('toggle').textContent=watching ? 'Выключить автоподхват' : 'Включить автоподхват';
+    el('toggle').disabled=sending || !pickup || (!watching && !el('continuous').checked);
     current = cycle;
     el('panel').hidden = false;
     el('heading').textContent = 'Бэклог · ' + (labels[cycle?.phase] || 'Один цикл');
+    if (watching && !cycle?.active) el('heading').textContent='Бэклог · Ожидание задач';
     const note = cycle?.note || 'Сэм может выбрать следующую задачу для команды.';
     el('state').textContent = note;
     el('note').textContent = note;
     el('choice').textContent = cycle?.parentTitle || '';
     el('reason').textContent = [cycle?.reason, cycle?.analysis && 'Анализ Сквирри. ' + cycle.analysis].filter(Boolean).join(' ');
-    el('form').hidden = Boolean(cycle?.active);
+    el('form').hidden = watching || Boolean(cycle?.active);
     el('stop').hidden = !cycle?.series || !cycle?.active || stopping;
     el('progress').textContent = cycle?.series && cycle.active
       ? (stopping ? 'Остановка после текущей доработки.' : 'Автономная очередь · доработка ' + cycle.iteration + ' из 3')
@@ -33,15 +43,35 @@
       const response = await fetch(path, {cache:'no-store', signal:AbortSignal.timeout(5000)});
       if (!response.ok) throw new Error();
       const data = await response.json();
-      if (stamp === serial) render(data.cycle, data.stopping);
+      if (stamp === serial) render(data.cycle, data.stopping, data.pickup);
     } catch {
       if (stamp === serial) {
         el('state').textContent = el('note').textContent = 'Состояние цикла недоступно.';
         el('form').hidden = true;
+        el('toggle').disabled = true;
       }
     }
   }
+  el('continuous').addEventListener('change',()=>{
+    el('toggle').disabled=sending || !pickup || (!pickup.enabled && !el('continuous').checked);
+  });
+  el('toggle').addEventListener('click',async()=>{
+    if(sending || !pickup || (!pickup.enabled && !el('continuous').checked)) return;
+    sending=true;
+    serial++;
+    el('toggle').disabled=true;
+    el('error').textContent='';
+    try {
+      const response=await fetch(path+'/pickup',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({mode:pickup.enabled?'off':'on',revision:pickup.revision}),signal:AbortSignal.timeout(10000)});
+      const data=await response.json();
+      if(!response.ok) el('error').textContent=data.error || 'Режим не изменён.';
+    } catch { el('error').textContent='Проверяем, сохранилось ли изменение.'; }
+    finally { sending=false; el('continuous').checked=false; await refresh(); }
+  });
   el('details').addEventListener('click', () => {
+    el('continuous').checked=false;
+    el('toggle').disabled=!pickup?.enabled;
     el('queue').checked = pendingQueue ?? false;
     el('start').textContent=el('queue').checked ? 'Начать очередь' : 'Начать один цикл';
     el('allow').checked = false;
@@ -69,7 +99,7 @@
   el('allow').addEventListener('change', () => { el('start').disabled = sending || !el('allow').checked; });
   el('form').addEventListener('submit', async event => {
     event.preventDefault();
-    if (sending || current?.active || !el('allow').checked) return;
+    if (sending || pickup?.enabled || current?.active || !el('allow').checked) return;
     sending = true;
     serial++;
     el('start').disabled = true;
