@@ -49,7 +49,7 @@ const snapInitial=(db,id)=>json({
   runs:db.prepare('SELECT r.* FROM agent_runs r JOIN (SELECT run_id FROM team_workflow_steps WHERE workflow_id=? UNION SELECT run_id FROM product_workflow_steps WHERE workflow_id=?) s ON s.run_id=r.id ORDER BY r.id').all(id,id)
 });
 function dbCheck(db) {
-  assert.equal(db.prepare("SELECT value FROM settings WHERE key='schema_version'").get().value,'35');
+  assert.equal(db.prepare("SELECT value FROM settings WHERE key='schema_version'").get().value,'36');
   assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check,'ok');
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);
 }

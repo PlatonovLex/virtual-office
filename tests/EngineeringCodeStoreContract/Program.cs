@@ -98,7 +98,7 @@ var recovery = Seed("foxy"); var publishing = Seed("victor");
 var a = Seed("victor"); var b = Seed("foxy"); var rejected = Seed("victor"); var interrupted = Seed("victor"); var partial = Seed("foxy");
 using (var store = OpenStore())
 {
-    using (var migration = OpenDb()) Check((string?)Scalar(migration,"SELECT value FROM settings WHERE key='schema_version'") == "35", "additive V23 to V35 migration");
+    using (var migration = OpenDb()) Check((string?)Scalar(migration,"SELECT value FROM settings WHERE key='schema_version'") == "36", "additive V23 to V36 migration");
     Check(View(store,a) is null, "new task initially has no code run");
     var first = Start(store,a);
     Check(first.Run is { AgentId: "victor", RuntimeId:"codex-cli-victor-v1" } && first.View is { Status:"proposing", AuthorId:"victor", ReviewerId:"foxy" }, "immutable Victor/Foxy author/reviewer and claimed native run");
@@ -660,7 +660,7 @@ using(var old=OpenDb())
 using(var s=OpenStore())
 {
     using(var migrated=OpenDb())
-        Check((string?)Scalar(migrated,"SELECT value FROM settings WHERE key='schema_version'")=="35" &&
+        Check((string?)Scalar(migrated,"SELECT value FROM settings WHERE key='schema_version'")=="36" &&
             Scalar(migrated,"PRAGMA foreign_key_check") is null,"V33 planning upgrade preserves references");
     Check(cycle.Equals(Call(s,"LatestBacklog")) && Call(s,"ClaimBacklog",cycle)==null,"restart never resends a paid planning request");
     var countBefore=s.RuntimeRuns().Length;
@@ -917,6 +917,87 @@ using(var s=OpenStore())
     Check(Call(s,"PickupNext",project)==null && s.RuntimeRuns().Length==before+1,
         "no repeated requests after stop and restart");
     Call(s,"SetPickup",false,on.Revision);
+}
+// A lost POST response leaves an immutable blocked publication, then one
+// recovery receipt for that same task, scope and commit. No provider or Git calls.
+BacklogCycle lost;
+object receipt;
+using(var s=OpenStore())
+{
+    AddProduct(Guid.NewGuid().ToString("N"));
+    var off=(PickupMode)Call(s,"Pickup")!;
+    Call(s,"SetPickup",true,off.Revision);
+    var pick=(BacklogCycle)Call(s,"PickupNext",project)!;
+    var work=(BacklogCycle)Call(s,"RecordBacklog",pick with {BaseSha=baseCommit})!;
+    foreach(var (employee,answer) in new[]{
+        ("sam","""{"number":1,"reason":"ready"}"""),
+        ("squirry","""{"analysis":"Test PR delivery"}"""),
+        ("steve","""{"module":"content","contract":"ReceiptFixtureContract","title":"Receipt","criteria":"Check receipt"}""")})
+    {
+        Complete(s,PlanRun(s,work,employee),answer);
+        work=(BacklogCycle)Call(s,"FinishBacklogPlan",work,project)!;
+    }
+    var id=work.TaskId!;
+    var ws=s.ReserveEngineeringWorkspace(id,project).Task.WorkspaceId!;
+    s.FinishEngineeringWorkspace(id,ws,true,"vo/task-"+id,baseCommit,null);
+    var src=new EngineeringCodeBaseline("backend/PublicationContent.cs",Hash("before"),"before");
+    var claim=Start(s,(id,ws,id),[src,new(work.Path!,null,null)]).Run!;
+    var body=JsonSerializer.Serialize(new {changes=new[]{new {path=src.Path,content="after"},new {path=work.Path!,content="test"}}});
+    Complete(s,claim,body);
+    var proposed=View(s,(id,ws,id))!;
+    Reserve(s,proposed);
+    var applied=Finish(s,proposed,true);
+    Call(s,"ReserveCodePublication",project,id,ws,applied.RunId,applied.ProposalSha256);
+    var committed=(EngineeringCodeView)Call(s,"RecordCodeCommit",project,applied,new string('4',40))!;
+    var failure=new EngineeringPullRequestResult(false,null,null,"github_pull_request_creation_unconfirmed");
+    var blocked=(EngineeringCodeView)Call(s,"FinishCodePublication",project,committed,failure,true,true)!;
+    lost=(BacklogCycle)Call(s,"RecordBacklog",work with {Phase="blocked",Note=blocked.Publication!.Error!})!;
+}
+// Reopen an actual blocked record without the V36 receipt table or view.
+using(var fixture=OpenDb())
+{
+    Exec(fixture,"""
+        DROP TRIGGER engineering_code_review_grant;
+        DROP VIEW effective_code_publications;
+        DROP TABLE backlog_pr_receipts;
+        CREATE TRIGGER engineering_code_review_grant BEFORE INSERT ON engineering_code_reviews
+            BEGIN SELECT RAISE(ABORT,'V35 cannot consume receipt'); END;
+        UPDATE settings SET value='35' WHERE key='schema_version';
+        """);
+}
+using(var s=OpenStore())
+{
+    Check(Call(s,"PendingPrRecovery",project,lost with {BaseSha=new string('5',40)})==null &&
+        Call(s,"PendingPrRecovery",project,lost with {Automatic=false})==null,"no stale or manual PR repair");
+    var mode=(PickupMode)Call(s,"Pickup")!;
+    var paused=(PickupMode)Call(s,"SetPickup",false,mode.Revision)!;
+    Check(Call(s,"PendingPrRecovery",project,lost)==null,"off prevents PR recovery");
+    Call(s,"SetPickup",true,paused.Revision);
+    receipt=Call(s,"PendingPrRecovery",project,lost) ?? throw new Exception("Missing receipt");
+    var races=Enumerable.Range(0,2).Select(i=>Task.Run(()=>(bool)Call(s,"ReservePrRecovery",project,lost,receipt)!)).ToArray();
+    Task.WaitAll(races);
+    Check(races.Count(r=>r.Result)==1,"only one publication recovery across simultaneous ticks");
+}
+using(var s=OpenStore())
+{
+    var countBefore=s.RuntimeRuns().Length;
+    Check(Call(s,"PendingPrRecovery",project,lost)==null && !(bool)Call(s,"ReservePrRecovery",project,lost,receipt)!,
+        "reservation survives restart and does not resend POST");
+    var ok=new EngineeringPullRequestResult(true,303,"https://github.com/PlatonovLex/virtual-office/pull/303",null);
+    Check(!(bool)Call(s,"ConfirmPrRecovery",project,lost,receipt,ok with {Number=304})! &&
+        !(bool)Call(s,"ConfirmPrRecovery",project,lost,receipt,ok with {Success=false})! &&
+        s.GetEngineeringTask(lost.TaskId!).TaskStatus=="in_progress","unverified receipt cannot advance the task");
+    Check((bool)Call(s,"ConfirmPrRecovery",project,lost,receipt,ok)! &&
+        !(bool)Call(s,"ConfirmPrRecovery",project,lost,receipt,ok)! &&
+        Call(s,"LatestBacklog") is BacklogCycle {Phase:"delivery",PrNumber:303} &&
+        Call(s,"GetEngineeringCode",lost.TaskId) is EngineeringCodeView {Review.Status:"queued",CorrectionEnabled:true} &&
+        s.RuntimeRuns().Length==countBefore,"verified recovery queues independent review exactly once without repeating the proposal");
+    using var proof=OpenDb();
+    Check((string?)Scalar(proof,"SELECT status FROM engineering_code_publications WHERE task_id='"+lost.TaskId+"'")=="blocked" &&
+        (string?)Scalar(proof,"SELECT status FROM tasks WHERE id=(SELECT ticket FROM backlog_pr_receipts)")=="done" &&
+        Scalar(proof,"PRAGMA foreign_key_check")==null,"first failure is immutable and Steve's ticket is closed");
+    SqlReject(proof,"UPDATE backlog_pr_receipts SET pr_number=304","cannot replace confirmed PR");
+    SqlReject(proof,"DELETE FROM backlog_pr_receipts","cannot erase receipt");
 }
 BacklogContracts.Run(root,schema,project);
 Console.WriteLine($"PASS {count} scoped code store assertions (disposable fixture only)");

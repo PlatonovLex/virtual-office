@@ -33,9 +33,11 @@ public sealed partial class OfficeStore
             var history=new List<BacklogCycle>();
             while(reader.Read()) history.Add(JsonSerializer.Deserialize<BacklogCycle>(reader.GetString(0))!);
             reader.Close();
+            var reported=new HashSet<string>();
             foreach(var item in history)
             {
-                if(!MergedSlice(db,tx,item) || item.ParentId==null || FindTask(db,tx,item.ParentId).Status!="done") continue;
+                if(!MergedSlice(db,tx,item) || item.ParentId==null || FindTask(db,tx,item.ParentId).Status!="done" ||
+                   !reported.Add(item.ParentId)) continue;
                 var summary=item.Delivery!.Kind=="policy"
                     ? RepositoryPolicy.Describe(item.Proof!.Approvals!.Value,item.Proof.DismissStale!.Value)+
                       "\nhttps://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches"

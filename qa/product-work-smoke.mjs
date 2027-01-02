@@ -174,6 +174,6 @@ if (phase==='missing-auth') {
   const snapshots=await office(); assert(snapshots.ownerChatTurns.some(x=>x.id===saved.kittyChat)); assert(snapshots.ownerChatTurns.some(x=>x.id===saved.samChat));
   assert.deepEqual(snapshots.tasks.map(t=>t.id).sort(),crash.beforeTasks,'Crash cannot create PM backlog tasks');
   const db=new DatabaseSync(dbPath,{readOnly:true});
-  try { assert.equal(db.prepare("SELECT value FROM settings WHERE key='schema_version'").get().value,'35'); assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check,'ok'); assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]); } finally { db.close(); }
+  try { assert.equal(db.prepare("SELECT value FROM settings WHERE key='schema_version'").get().value,'36'); assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check,'ok'); assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]); } finally { db.close(); }
   console.log('PASS durable product results and backlog survive restart; interrupted PM blocked, no partial cards or replay; SQLite integrity/FK clean.');
 } else assert.fail('Unknown test phase: '+phase);

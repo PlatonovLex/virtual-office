@@ -226,7 +226,7 @@ if (offline) {
   const db = new DatabaseSync(dbPath);
   try {
     const targetVersion = db.prepare("SELECT value FROM settings WHERE key='schema_version'").get().value;
-    assert(['8','9','10','11','12','13','14','15','16','17','18','19','20','21','22','23','24','27','28','29','30','35'].includes(targetVersion),'Expected an additive V8 through V35 engineering-compatible schema');
+    assert(['8','9','10','11','12','13','14','15','16','17','18','19','20','21','22','23','24','27','28','29','30','31','32','33','34','35','36'].includes(targetVersion),'Expected an additive V8 through V36 engineering-compatible schema');
     if (mode === 'bind-hidden-fixture') {
       const { hidden, hiddenWork } = readState();
       assert.equal(db.prepare('SELECT status FROM tasks WHERE id=?').get(hidden.id).status, 'backlog');

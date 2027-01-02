@@ -99,7 +99,7 @@ public sealed partial class OfficeStore
     {
         using var cmd = Command(db, tx, """
             SELECT status, commit_sha, pr_number, error, run_id, proposal_sha256
-            FROM engineering_code_publications WHERE task_id=$task
+            FROM effective_code_publications WHERE task_id=$task
             """, ("$task", code.TaskId));
         using var reader = cmd.ExecuteReader();
         if (!reader.Read()) return null;

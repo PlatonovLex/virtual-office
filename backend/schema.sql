@@ -913,9 +913,41 @@ CREATE TABLE IF NOT EXISTS engineering_code_reviews (
     CHECK((status='commented')=(review_id IS NOT NULL))
 );
 CREATE UNIQUE INDEX IF NOT EXISTS ux_code_review_active ON engineering_code_reviews((1)) WHERE status IN ('running','posting');
+-- V36. A lost PR response never changes the original terminal publication.
+-- Record one attempt and, only after a fresh remote check, one verified result.
+CREATE TABLE IF NOT EXISTS backlog_pr_receipts (
+    task_id TEXT PRIMARY KEY REFERENCES engineering_code_publications(task_id),
+    cycle_id TEXT NOT NULL UNIQUE REFERENCES backlog_cycles(id),
+    ticket TEXT NOT NULL UNIQUE REFERENCES tasks(id),
+    commit_sha TEXT NOT NULL,
+    pr_number INTEGER UNIQUE CHECK(pr_number>0),
+    created_at TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS backlog_pr_reserve BEFORE INSERT ON backlog_pr_receipts
+WHEN NEW.pr_number IS NOT NULL OR NOT EXISTS (
+    SELECT 1 FROM engineering_code_publications p JOIN backlog_cycles b ON b.task_id=p.task_id
+    WHERE p.task_id=NEW.task_id AND p.status='blocked' AND p.commit_sha=NEW.commit_sha
+        AND b.id=NEW.cycle_id AND b.active=0 AND json_extract(b.snapshot,'$.Automatic')=1
+        AND json_extract(b.snapshot,'$.Phase')='blocked' AND json_extract(b.snapshot,'$.Note')=p.error
+        AND p.error LIKE '% github_pull_request_creation_unconfirmed'
+) BEGIN SELECT RAISE(ABORT,'Invalid PR receipt'); END;
+CREATE TRIGGER IF NOT EXISTS backlog_pr_confirm BEFORE UPDATE ON backlog_pr_receipts
+WHEN OLD.pr_number IS NOT NULL OR NEW.pr_number IS NULL OR NEW.task_id<>OLD.task_id
+    OR NEW.cycle_id<>OLD.cycle_id OR NEW.ticket<>OLD.ticket OR NEW.commit_sha<>OLD.commit_sha
+    OR NEW.created_at<>OLD.created_at OR EXISTS(SELECT 1 FROM engineering_code_publications WHERE pr_number=NEW.pr_number)
+BEGIN SELECT RAISE(ABORT,'Invalid PR confirmation'); END;
+CREATE TRIGGER IF NOT EXISTS backlog_pr_no_delete BEFORE DELETE ON backlog_pr_receipts
+BEGIN SELECT RAISE(ABORT,'Immutable PR receipt'); END;
+CREATE VIEW IF NOT EXISTS effective_code_publications AS
+    SELECT p.task_id,p.run_id,p.proposal_sha256,p.commit_sha,
+           CASE WHEN r.pr_number IS NULL THEN p.status ELSE 'published' END AS status,
+           COALESCE(r.pr_number,p.pr_number) AS pr_number,
+           CASE WHEN r.pr_number IS NULL THEN p.error END AS error
+    FROM engineering_code_publications p LEFT JOIN backlog_pr_receipts r
+      ON r.task_id=p.task_id AND r.commit_sha=p.commit_sha AND p.status='blocked';
 CREATE TRIGGER IF NOT EXISTS engineering_code_review_grant BEFORE INSERT ON engineering_code_reviews
 WHEN NEW.status<>'queued' OR EXISTS(SELECT 1 FROM engineering_code_reviews WHERE (task_id=NEW.task_id AND round_number>=NEW.round_number) OR (task_id<>NEW.task_id AND pr_number=NEW.pr_number))
-    OR NOT EXISTS(SELECT 1 FROM engineering_code_publications p JOIN engineering_code_current c USING(task_id)
+    OR NOT EXISTS(SELECT 1 FROM effective_code_publications p JOIN engineering_code_current c USING(task_id)
             JOIN tasks t ON t.id=p.task_id JOIN engineering_peer_assignments a ON a.task_id=p.task_id
         WHERE p.task_id=NEW.task_id AND p.status='published' AND c.status='applied' AND t.status='review'
             AND t.assignee_id=a.author_id AND a.author_id<>a.reviewer_id AND c.workspace_id=NEW.workspace_id

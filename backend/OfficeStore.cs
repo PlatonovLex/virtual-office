@@ -160,7 +160,7 @@ public sealed partial class OfficeStore : IDisposable
             // The author may be waiting for confirmation or for a correction after review.
             using (var cmd = Command(connection, tx, """
                 SELECT p.author_id,c.task_id,COALESCE(rd.status,pub.status,c.status),COALESCE(rd.error,pub.error,c.error)
-                FROM engineering_code_current c LEFT JOIN engineering_code_publications pub ON pub.task_id=c.task_id
+                FROM engineering_code_current c LEFT JOIN effective_code_publications pub ON pub.task_id=c.task_id
                 LEFT JOIN engineering_code_rounds rd ON rd.task_id=c.task_id AND rd.number=(
                     SELECT MAX(number) FROM engineering_code_rounds WHERE task_id=c.task_id)
                 JOIN engineering_peer_assignments p ON p.task_id=c.task_id
@@ -309,6 +309,8 @@ public sealed partial class OfficeStore : IDisposable
                 """);
         if(Scalar(connection,tx,"SELECT name FROM sqlite_master WHERE type='table' AND name='backlog_review_retries'") is null)
             Execute(connection,tx,"DROP TRIGGER IF EXISTS engineering_code_review_fence");
+        if(Scalar(connection,tx,"SELECT name FROM sqlite_master WHERE type='table' AND name='backlog_pr_receipts'") is null)
+            Execute(connection,tx,"DROP TRIGGER IF EXISTS engineering_code_review_grant");
         var migrateCodeReviews = Scalar(connection, tx, "SELECT name FROM sqlite_master WHERE type='table' AND name='engineering_code_reviews'") is not null &&
             Scalar(connection, tx, "SELECT name FROM pragma_table_info('engineering_code_reviews') WHERE name='round_number'") is null;
         if (migrateCodeReviews)
@@ -361,7 +363,7 @@ public sealed partial class OfficeStore : IDisposable
                 """);
             Execute(connection, tx, schema);
         }
-        Execute(connection, tx, "INSERT OR IGNORE INTO settings(key,value) VALUES('schema_version','35')");
+        Execute(connection, tx, "INSERT OR IGNORE INTO settings(key,value) VALUES('schema_version','36')");
         var version = Scalar(connection, tx, "SELECT value FROM settings WHERE key='schema_version'") as string;
         if (version is "1" or "2" or "3" or "4" or "5")
         {
@@ -389,9 +391,9 @@ public sealed partial class OfficeStore : IDisposable
             // Renamed tables carried original index names until removed; restore indexes now.
             Execute(connection, tx, schema);
         }
-        else if (version is not ("6" or "7" or "8" or "9" or "10" or "11" or "12" or "13" or "14" or "15" or "16" or "17" or "18" or "19" or "20" or "21" or "22" or "23" or "24" or "25" or "26" or "27" or "28" or "29" or "30" or "31" or "32" or "33" or "34" or "35"))
+        else if (version is not ("6" or "7" or "8" or "9" or "10" or "11" or "12" or "13" or "14" or "15" or "16" or "17" or "18" or "19" or "20" or "21" or "22" or "23" or "24" or "25" or "26" or "27" or "28" or "29" or "30" or "31" or "32" or "33" or "34" or "35" or "36"))
             throw new InvalidOperationException("Unsupported office schema version.");
-        Execute(connection, tx, "UPDATE settings SET value='35' WHERE key='schema_version'");
+        Execute(connection, tx, "UPDATE settings SET value='36' WHERE key='schema_version'");
 
         Execute(connection, tx, "INSERT OR IGNORE INTO settings(key,value) VALUES('demo_step','0')");
         SeedAgent(connection, tx, "kitty", "Китти", "Product Owner",

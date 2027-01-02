@@ -65,7 +65,11 @@ internal sealed class EngineeringBacklogWorker(IServiceProvider services,Runtime
                         !runtime.AcceptanceCapability(cli).Available ||
                         !services.GetRequiredService<EngineeringWorkspaceProvisioner>().Enabled) continue;
                     var registry=services.GetRequiredService<EngineeringProjectRegistry>();
-                    store.PickupNext(registry.Get("virtual-office"));
+                    var project=registry.Get("virtual-office");
+                    if(store.LatestBacklog() is {} hold && OfficeStore.UnconfirmedPull(hold) &&
+                       await runtime.ReconcilePullAsync(hold,project,services.GetRequiredService<EngineeringCodeGateway>(),cli,stop))
+                        continue;
+                    store.PickupNext(project);
                     continue;
                 }
                 var elapsed=DateTimeOffset.UtcNow-DateTimeOffset.Parse(cycle.UpdatedAt);
