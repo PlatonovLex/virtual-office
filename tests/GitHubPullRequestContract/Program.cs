@@ -84,6 +84,26 @@ static (GitHubPullRequestGateway Gateway, List<string[]> Calls) Fixture(params C
         !await Verified(commit,branch+"-other",15368,step) && !await Verified(commit,branch,36,step) &&
         !await Verified(commit,branch,15368,"Checkout"),"review follow-up requires exact SHA, task, job and failed test step");
 }
+{
+    async Task<DeliveryProof?> ReadPolicy(string head,int rules,bool stale,bool force)
+    {
+        var (api,calls)=Fixture(Ok(Pull(shaOverride:head).Insert(1,"\"merged\":false,\"changed_files\":1,")),
+            Ok(JsonSerializer.Serialize(new{id=777L,commit_id=commit,state="COMMENTED"})),
+            Ok(JsonSerializer.Serialize(new[]{new {filename=EngineeringDocumentGateway.DocumentPath}})),
+            Ok(rules==0 ? "[]" : "[{}]"),
+            Ok(JsonSerializer.Serialize(new {enforce_admins=new {enabled=true},allow_force_pushes=new {enabled=force},
+                allow_deletions=new {enabled=false},required_pull_request_reviews=new {dismiss_stale_reviews=stale,
+                    required_approving_review_count=0,require_last_push_approval=false,require_code_owner_reviews=false}})));
+        var result=await api.PolicyProofAsync(taskId,new ParentDelivery("policy","test",42,commit,777),default);
+        Check(calls.All(a=>a.Contains("GET")),"policy assessment cannot change GitHub");
+        return result;
+    }
+    Check(await ReadPolicy(commit,0,true,false) is {Approvals:0,DismissStale:true} &&
+        await ReadPolicy(commit,0,false,false) is {DismissStale:false} &&
+        await ReadPolicy(baseCommit,0,true,false)==null && await ReadPolicy(commit,1,true,false)==null &&
+        await ReadPolicy(commit,0,true,true)==null,"actual settings, head drift and unassessed rules fail closed");
+    Pass("read-only policy report on original review and unchanged head");
+}
 static GitHubPullRequestGateway Configure(bool enabled, string? exe) => new(new ConfigurationBuilder().AddInMemoryCollection(
     new Dictionary<string, string?> { ["VirtualOffice:Engineering:AllowDocumentPublication"] = enabled.ToString(),
         ["VirtualOffice:Engineering:GitHubCliExecutable"] = exe }).Build());

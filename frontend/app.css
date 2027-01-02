@@ -279,4 +279,7 @@ body:has(.employee-dialog[open]){overflow:hidden}
 .backlog-body label{margin:14px 0}
 .backlog-body p:empty,.backlog-body strong:empty{display:none}
 .backlog-body a{color:var(--green)}
+.backlog-pickup{border-bottom:1px solid var(--line);padding-bottom:14px}
+.backlog-pickup p{margin:5px 0 12px}
+.backlog-pickup [hidden]{display:none}
 #backlog-error{color:#a55146}

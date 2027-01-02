@@ -54,7 +54,7 @@ public sealed partial class OfficeStore
                 throw Conflict("Карточка уже привязана к проекту; изменить её этим действием нельзя.");
             }
             var role = Scalar(connection, tx, "SELECT role FROM agents WHERE id=$agent", ("$agent", task.AssigneeId)) as string;
-            if (IsQaCard(connection, tx, taskId) || !string.Equals(task.UpdatedAt, expectedUpdatedAt, StringComparison.Ordinal) || task.Status != "backlog" ||
+            if (BacklogManaged(connection,tx,taskId) || IsQaCard(connection, tx, taskId) || !string.Equals(task.UpdatedAt, expectedUpdatedAt, StringComparison.Ordinal) || task.Status != "backlog" ||
                 role is not ("Developer" or "Tech Lead") || IsOwnerChatTask(connection, tx, taskId) ||
                 IsTeamWorkTask(connection, tx, taskId) ||
                 Scalar(connection, tx, "SELECT id FROM work_items WHERE task_id=$task", ("$task", taskId)) is not null)
@@ -126,6 +126,8 @@ public sealed partial class OfficeStore
             if (!string.Equals(project.Id, task.ProjectId, StringComparison.Ordinal) ||
                 !string.Equals(ProjectFingerprint(project), fingerprint, StringComparison.Ordinal))
                 throw Conflict("Конфигурация проекта задачи изменилась; подготовка рабочего пространства запрещена.");
+            if (Scalar(connection,tx,"SELECT 1 FROM backlog_cycles WHERE active=1 AND parent_id=$id",("$id",taskId)) is not null)
+                throw Conflict("Родительская задача уже зарезервирована очередью.");
             if (WorkspacePolicyError(connection, tx, task) is string policyError) throw Conflict(policyError);
             // Duplicate requests—including blocked or still preparing—never create another
             // reservation. Only the request which durably reserved it may provision files.

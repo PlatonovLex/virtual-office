@@ -1,6 +1,7 @@
 param(
     [ValidateRange(1024,65535)][int]$Port = 15229,
     [switch]$NegativeOnly,
+    [switch]$CiBundle,
     [string]$ApiDll
 )
 
@@ -8,8 +9,13 @@ param(
 $ErrorActionPreference = 'Stop'
 if ($Port -eq 5187) { throw 'Never run workspace QA on the production port.' }
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
-. (Join-Path $root 'scripts\Initialize-LocalSdk.ps1')
-$dotnet = $env:VIRTUAL_OFFICE_DOTNET_EXE
+if ($CiBundle) {
+    if ($ApiDll -or $NegativeOnly) { throw 'Expected a full disposable build.' }
+    $dotnet = (Get-Command dotnet.exe -CommandType Application -ErrorAction Stop).Source
+} else {
+    . (Join-Path $root 'scripts\Initialize-LocalSdk.ps1')
+    $dotnet = $env:VIRTUAL_OFFICE_DOTNET_EXE
+}
 $base = "http://127.0.0.1:$Port"
 $run = Join-Path $PSScriptRoot ('.runs\workspace-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [Guid]::NewGuid().ToString('N').Substring(0,8))
 New-Item -ItemType Directory -Path $run | Out-Null
@@ -23,7 +29,9 @@ $baseCommit = 'not-created'
 New-Item -ItemType Directory -Path $fixture | Out-Null
 
 if (-not $ApiDll) {
-    & $dotnet restore $project --artifacts-path $artifacts --configfile $env:VIRTUAL_OFFICE_NUGET_CONFIG -p:NuGetAudit=false --nologo
+    $options = @()
+    if (-not $CiBundle) { $options = @('--configfile',$env:VIRTUAL_OFFICE_NUGET_CONFIG) }
+    & $dotnet restore $project --artifacts-path $artifacts @options -p:NuGetAudit=false --nologo
     if ($LASTEXITCODE -ne 0) { throw 'Offline workspace QA restore failed.' }
     & $dotnet build $project --artifacts-path $artifacts --no-restore --nologo
     if ($LASTEXITCODE -ne 0) { throw 'Workspace QA build failed.' }
@@ -172,6 +180,7 @@ try {
     Invoke-Offline 'enabled' 'seed-interruption'
     if ($NegativeOnly) { Invoke-Phase 'enabled' 'negative-restart' }
     else { Invoke-Phase 'enabled' 'restart' }
+    if ($CiBundle) { return }
     Set-Registry $expectedRemote 'other'
     Invoke-Phase 'enabled' 'drift'
     Set-Registry $otherRemote

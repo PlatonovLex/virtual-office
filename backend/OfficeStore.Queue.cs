@@ -25,7 +25,8 @@ public sealed partial class OfficeStore
             q.PrNumber==pr && q.Report.CommitSha==q.CommitSha && FindTask(db,tx,q.CardId).Status=="done" &&
             q.Evidence?.Contains("PASS backlog contract "+cycle.Contract,StringComparison.Ordinal)==true &&
             (cycle.Followup is null || q.Evidence.Contains("\nPASS backlog contract "+cycle.Followup.Earlier+"\n",StringComparison.Ordinal)) &&
-            (cycle.Repair is null ||
+            (cycle.Delivery?.Kind!="workspace" || q.Evidence.Contains(GitHubPullRequestGateway.NativeSignal+"\n",StringComparison.Ordinal)) &&
+            (cycle.Repair is null && !cycle.Automatic ||
                 q.Evidence.StartsWith("PASS GitHub Actions · office-verify · "+q.CommitSha+" · job ",StringComparison.Ordinal) &&
                 q.Evidence.Contains(GitHubPullRequestGateway.WorkspaceSignal,StringComparison.Ordinal) &&
                 q.Evidence.Contains("PASS backlog contract "+cycle.Contract+"\n",StringComparison.Ordinal)) &&
@@ -82,6 +83,7 @@ public sealed partial class OfficeStore
         if(Scalar(db,tx,"SELECT snapshot FROM backlog_cycles WHERE active=1") is not string current ||
             JsonSerializer.Deserialize<BacklogCycle>(current)?.Series!=NormalizeEngineeringClientId(series))
             throw Conflict("Очередь изменилась.");
+        if(ReadPickup(db,tx).Enabled) SavePickup(db,tx,false);
         Execute(db,tx,"INSERT OR REPLACE INTO settings(key,value) VALUES('stop_queue',$id)",("$id",NormalizeEngineeringClientId(series)));
         return true;
     });
@@ -99,6 +101,15 @@ public sealed partial class OfficeStore
 
     private static TaskView[] CycleCandidates(SqliteConnection db,SqliteTransaction tx,BacklogCycle cycle)
     {
+        if(cycle.Automatic && cycle.ParentId is string chosen && cycle.ParentSnapshot!=null)
+        {
+            var item=FindTask(db,tx,chosen);
+            if(JsonSerializer.Serialize(item)!=cycle.ParentSnapshot) return [];
+            if(cycle.Delivery!=null) return BoundCurrent(db,tx,cycle,chosen) ? [item] : [];
+            if(item.Status=="backlog" && item.ProjectId is null && ProductCard(db,tx,chosen) &&
+                Scalar(db,tx,"SELECT 1 FROM work_items WHERE task_id=$id",("$id",chosen)) is null) return [item];
+            return EligibleParent(db,tx,chosen) ? [item] : [];
+        }
         if(cycle.ParentId is string id && cycle.Series is not null && cycle.ParentSnapshot is string snapshot &&
            (EligibleParent(db,tx,id) || (cycle.Repair?.Parent==id && BacklogCandidates(db,tx).Any(t=>t.Id==id))))
         {
@@ -137,7 +148,7 @@ public sealed partial class OfficeStore
         var more=decision=="continue" && state.Iteration<3;
         if(done)
         {
-            if(state.Phase!="assess" || !MergedSlice(db,tx,state) || !EligibleParent(db,tx,parent.Id))
+            if(state.Phase!="assess" || !MergedSlice(db,tx,state) || !(EligibleParent(db,tx,parent.Id) || BoundCurrent(db,tx,state,parent.Id)))
                 throw Conflict("Нет подтверждения результата по родительской задаче.");
             if(state.Followup is {} scope)
             {
@@ -147,7 +158,7 @@ public sealed partial class OfficeStore
                     $"PR #{scope.Pr} не принят. Замена в PR #{state.PrNumber} · {state.MergeSha}.","codex-cli");
             }
             UpdateStatus(db,tx,parent.Id,"review","kitty","codex-cli");
-            UpdateStatus(db,tx,parent.Id,"done","kitty","codex-cli");
+            UpdateStatus(db,tx,parent.Id,"done","kitty","codex-cli",state);
             if(state.Repair is { } hold)
             {
                 if(hold.Parent!=parent.Id || FindTask(db,tx,hold.Ticket) is not {Status:"in_progress",AssigneeId:"steve"})
@@ -166,7 +177,7 @@ public sealed partial class OfficeStore
         var next=new BacklogCycle(Guid.NewGuid().ToString("N"),"select","Сэм выбирает следующую задачу.",Now(),
             Series:state.Series,Remaining:remaining,Pending:state.Pending);
         if(more)
-            next=next with {Phase="analysis",Repair=state.Repair,Iteration=state.Iteration+1,Reason=reason,Note="Сквирри проверяет оставшиеся критерии.",
+            next=next with {Phase="analysis",Automatic=state.Automatic,Delivery=state.Delivery,Proof=state.Proof,Repair=state.Repair,Iteration=state.Iteration+1,Reason=reason,Note="Сквирри проверяет оставшиеся критерии.",
                 ParentId=parent.Id,ParentTitle=parent.Title,ParentSnapshot=JsonSerializer.Serialize(parent)};
         else
         {

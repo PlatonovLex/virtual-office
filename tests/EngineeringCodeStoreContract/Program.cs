@@ -864,5 +864,59 @@ using(var s=OpenStore())
         s.Snapshot().Tasks.Count(t=>t.AssigneeId=="steve" && t.Title=="Разобрать блокировку цикла "+pending.Id[..8])==1,
         "same unresolved ticket stays open without a loop or duplicate");
 }
+// Persistent pickup is opt-in. Office restart, simultaneous ticks, negative
+// decisions and unrelated cards must not cause extra paid turns.
+var fresh=Guid.NewGuid().ToString("N");
+var later=Guid.NewGuid().ToString("N");
+void AddProduct(string id)
+{
+    using var proof=OpenDb();
+    Exec(proof,"""
+        INSERT INTO tasks VALUES($source,'Fixture backlog pickup','test scope','backlog','anna','high','now','now');
+        INSERT INTO tasks VALUES($flow,'Epic','','review','steve','medium','now','now');
+        INSERT INTO team_workflows VALUES($flow,$flow,'completed',3,NULL,'now','now');
+        INSERT INTO product_workflows VALUES($flow,'planned',NULL,'now','now');
+        INSERT INTO product_workflow_tasks VALUES($flow,1,$source);
+        """,("$source",id),("$flow",Guid.NewGuid().ToString("N")));
+}
+using(var s=OpenStore())
+{
+    var off=(PickupMode)Call(s,"Pickup")!;
+    Check(!off.Enabled && Call(s,"PickupNext",project)==null,"idle by default");
+    Reject(409,()=>Call(s,"SetPickup",true,"stale"),"reject stale consent");
+    var on=(PickupMode)Call(s,"SetPickup",true,off.Revision)!;
+    Check(on.Enabled && on.Equals(Call(s,"SetPickup",true,off.Revision)) &&
+        Call(s,"PickupNext",project)==null,"empty scan skips demo, holds and non-product tasks");
+    AddProduct(fresh);
+}
+using(var s=OpenStore())
+{
+    var before=s.RuntimeRuns().Length;
+    Check(((PickupMode)Call(s,"Pickup")!).Enabled && Call(s,"PickupNext",project with {BaseBranch="other"})==null,
+        "consent survives restart and cannot target another branch");
+    var attempts=Enumerable.Range(0,2).Select(i=>Task.Run(()=>Call(s,"PickupNext",project))).ToArray();
+    Task.WaitAll(attempts);
+    var picked=attempts.Select(t=>t.Result).OfType<BacklogCycle>().Single();
+    Check(picked.Automatic && picked.ParentId==fresh && picked.Phase=="select" && s.RuntimeRuns().Length==before,
+        "a single durable reservation precedes any call");
+    AddProduct(later);
+    Check(Call(s,"PickupNext",project)==null,"new work cannot overlap the current task");
+    Complete(s,PlanRun(s,picked,"sam"),"""{"number":1,"reason":"Ready"}""");
+    var analyzed=(BacklogCycle)Call(s,"FinishBacklogPlan",picked,project)!;
+    Check(analyzed.Phase=="analysis" && analyzed.ParentId==fresh,"new arrivals cannot change the frozen candidate");
+    Call(s,"RecordBacklog",analyzed with {Phase="blocked",Note="test failure"});
+    var next=(BacklogCycle)Call(s,"PickupNext",project)!;
+    Check(next.ParentId==later && next.Series!=picked.Series,"failed card stays parked and next arrival is picked");
+    var token=((PickupMode)Call(s,"Pickup")!).Revision;
+    Check((bool)Call(s,"StopQueue",next.Series)! && !((PickupMode)Call(s,"Pickup")!).Enabled,
+        "stop also prevents a new automatic series");
+    Reject(409,()=>Call(s,"SetPickup",true,token),"stale dashboard cannot re-enable pickup");
+    Call(s,"RecordBacklog",next with {Phase="blocked",Note="stopped"});
+    var off=(PickupMode)Call(s,"Pickup")!;
+    var on=(PickupMode)Call(s,"SetPickup",true,off.Revision)!;
+    Check(Call(s,"PickupNext",project)==null && s.RuntimeRuns().Length==before+1,
+        "no repeated requests after stop and restart");
+    Call(s,"SetPickup",false,on.Revision);
+}
 BacklogContracts.Run(root,schema,project);
 Console.WriteLine($"PASS {count} scoped code store assertions (disposable fixture only)");

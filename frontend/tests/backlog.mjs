@@ -7,6 +7,7 @@ const nodes = {};
 const posts = [];
 let tick;
 let cycle = null;
+let pickup = {enabled:false,revision:'initial'};
 const node = key => nodes[key] ??= {
   addEventListener(type,fn) { this[type]=fn; }, showModal() {}
 };
@@ -15,6 +16,13 @@ vm.runInNewContext(readFileSync(new URL('../backlog.js',import.meta.url),'utf8')
   document:{getElementById:id=>node(id.slice(8))},
   crypto:{randomUUID}, AbortSignal, setInterval(fn) { tick=fn; },
   async fetch(url,opts) {
+    if (url==='/api/engineering/backlog/pickup') {
+      const value=JSON.parse(opts.body);
+      assert.equal(value.revision,pickup.revision);
+      posts.push(value);
+      pickup={enabled:value.mode==='on',revision:randomUUID()};
+      return {ok:true,json:async()=>pickup};
+    }
     if (url==='/api/engineering/backlog/recovery') {
       posts.push(JSON.parse(opts.body));
       cycle={series:'batch',phase:'assess',active:true,iteration:2,note:'PO review'};
@@ -31,7 +39,7 @@ vm.runInNewContext(readFileSync(new URL('../backlog.js',import.meta.url),'utf8')
       cycle={phase:'select',active:true,note:'Planning'};
       return {ok:true,json:async()=>cycle};
     }
-    return {ok:true,json:async()=>({cycle})};
+    return {ok:true,json:async()=>({cycle,pickup})};
   }
 });
 await settle();
@@ -70,4 +78,18 @@ assert.equal(node('stop').hidden,false);
 assert.match(node('progress').textContent,/2 из 3/);
 await node('stop').click();
 assert.deepEqual(posts[3],{series:'batch'});
+cycle=null;
+await node('toggle').click();
+assert.equal(posts.length,4);
+node('continuous').checked=true;
+node('continuous').change();
+await Promise.all([node('toggle').click(),node('toggle').click()]);
+assert.deepEqual(posts[4],{mode:'on',revision:'initial'});
+assert.equal(posts.length,5);
+assert.equal(node('form').hidden,true);
+assert.match(node('heading').textContent,/Ожидание задач/);
+await node('toggle').click();
+assert.equal(posts[5].mode,'off');
+assert.equal(node('form').hidden,false);
+assert.equal(node('toggle').disabled,true);
 console.log('PASS backlog UI consent, idempotent submission and merge status');

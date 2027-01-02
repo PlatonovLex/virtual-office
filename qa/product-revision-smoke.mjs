@@ -1,4 +1,4 @@
-// Isolated V8.31: product revision, V11-V22 migration and PM recovery, no actual providers.
+// Isolated V8.32: product revision, V11-V22 migration and PM recovery, no actual providers.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -250,7 +250,7 @@ if(phase==='downgrade') {
   } finally {db.close();}
   console.log('PASS prepared V13 legacy clipped Sam response; old rows and run preserved.');
 } else {
-const health=await get('/api/health'); assert.equal(health.build,'V8.31'); assert.equal(health.pid,Number(pid));
+const health=await get('/api/health'); assert.equal(health.build,'V8.32'); assert.equal(health.pid,Number(pid));
 assert.equal(availability(await runtime(),'codex-cli-victor-v1'),false,'Victor remains explicitly unavailable in the four-role fixture');
 if (phase==='seed') {
   const r=await runtime(); assert.equal(availability(r,kittyRuntime),true); assert.equal(availability(r,samRuntime),true);

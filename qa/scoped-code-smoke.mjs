@@ -1,4 +1,4 @@
-// V8.31 isolated scoped-code acceptance. No production DB/source, actual provider or remote operation.
+// V8.32 isolated scoped-code acceptance. No production DB/source, actual provider or remote operation.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -38,7 +38,7 @@ if(phase==='source'){
     assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check,'ok');assert.equal(db.prepare('PRAGMA foreign_key_check').all().length,0);
   }finally{db.close();}save(s);console.log('FIXTURE: isolated prepared Git copies and offline ready rows; clone provisioning not exercised.');
 }else{
-  const health=await get('/api/health');assert.equal(health.build,'V8.31');assert.equal(health.pid,Number(backendPid));const s=load();checkSource(s);
+  const health=await get('/api/health');assert.equal(health.build,'V8.32');assert.equal(health.pid,Number(backendPid));const s=load();checkSource(s);
   if(phase==='tasks'){
     assert.equal((await get('/api/engineering/backlog')).cycle,null);
     await post('/api/engineering/backlog',{clientId:uuid(),paths:['backend/File.cs']},400);
